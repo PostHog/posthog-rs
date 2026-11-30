@@ -474,16 +474,18 @@ mod blocking {
                 "requestId": "req-recordings"
             }));
         });
-        let capture_mock = capture_events_mock(
-            &server,
-            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
-        );
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
         let unexpected_error = server.mock(|when, then| {
             when.method(POST)
                 .path(CAPTURE_PATH)
                 .body_includes("$feature_flag_error");
             then.status(200).json_body(json!({"results": {}}));
         });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
         let client = create_test_client(server.base_url());
 
         let snapshot = client
@@ -1360,16 +1362,18 @@ mod async_tests {
                 "requestId": "req-recordings"
             }));
         });
-        let capture_mock = capture_events_mock(
-            &server,
-            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
-        );
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
         let unexpected_error = server.mock(|when, then| {
             when.method(POST)
                 .path(CAPTURE_PATH)
                 .body_includes("$feature_flag_error");
             then.status(200).json_body(json!({"results": {}}));
         });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
         let client = create_test_client(server.base_url()).await;
 
         let snapshot = client
