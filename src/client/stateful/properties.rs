@@ -41,6 +41,11 @@ impl Client {
     /// Register owned context for future events without emitting an event. Each
     /// supplied top-level value replaces the stored value; null is not removal.
     /// Per-event properties win using the ordinary Rust property-fill rules.
+    /// A registered `$process_person_profile` is kept off identity events
+    /// (`$identify`, `$create_alias`, `$set`, `$set_once`, `$groupidentify`,
+    /// `$merge_dangerously`) and overrides [`Config::person_profiles`](super::Config::person_profiles)
+    /// on other events unless the event sets `process_person_profile` or
+    /// `$process_person_profile` itself.
     /// Available while opted out. An update containing a value nested more than
     /// 100 levels deep is rejected as a whole.
     /// Memory changes immediately; persistence is asynchronous.

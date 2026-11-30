@@ -39,7 +39,10 @@ pub struct Capture {
     /// enable it. When needed, set
     /// `capture.options.insert("process_person_profile".into(), true.into())`.
     pub groups: HashMap<String, String>,
-    /// Capture-time override, normalized to UTC on the wire.
+    /// Capture-time override, normalized to UTC on the wire. Session attribution
+    /// and idle/max-age checks still use the client's current wall-clock time
+    /// (as in Android), so a backdated event joins the live session rather than
+    /// evaluating session boundaries at its custom timestamp.
     pub timestamp: Option<DateTime<Utc>>,
     /// Deduplication override. Otherwise a UUIDv7 is generated for this capture.
     pub uuid: Option<Uuid>,
@@ -120,6 +123,8 @@ fn fill_person_profile_option(event: &mut crate::Event, process: bool) {
 #[non_exhaustive]
 pub enum CaptureOutcome {
     /// Admitted with this final event UUID; delivery and persistence are asynchronous.
+    /// With a persistent event store, an event whose background disk write fails is
+    /// reported through `on_error` and dropped.
     Accepted { uuid: Uuid },
     /// Configuration or local startup disabled the client.
     Disabled,
@@ -271,6 +276,9 @@ impl Producer {
             }
         }
         for (key, value) in &self.context {
+            if identity_event && key == "$process_person_profile" {
+                continue;
+            }
             event.insert_prop_default(key.clone(), value.clone());
         }
         if let Some(id) = session_id {
