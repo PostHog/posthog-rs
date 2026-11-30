@@ -191,7 +191,7 @@ fn unresolved_definitions_fixture() -> Value {
                 "key": "needs-checkout",
                 "active": true,
                 "filters": {"groups": [{
-                    "properties": [{"key": "$feature/checkout", "type": "flag", "operator": "exact", "value": true}],
+                    "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
                     "rollout_percentage": 100
                 }]}
             },

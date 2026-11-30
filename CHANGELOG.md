@@ -1,5 +1,17 @@
 # posthog-rs
 
+## 1.8.1 — 2026-11-30
+
+### Patch changes
+
+- [e26443e](https://github.com/posthog/posthog-rs/commit/e26443e3c4e8a2b6b50c3e8bc3213a8419867071) Local flag evaluation now evaluates flag dependencies in the format `/flags/definitions` sends (`type: "flag"`, operator `flag_evaluates_to`). Before, every flag that depended on another flag fell back to the server. The referenced flag is evaluated with the same person and group context, and its value is compared as the flags service compares it. A `flag` filter inside a cohort, and a `$feature/<key>` filter, now match the way the flags service matches them. — Thanks @marandaneto!
+
+## 1.8.0 — 2026-11-30
+
+### Minor changes
+
+- [c64c8e1](https://github.com/posthog/posthog-rs/commit/c64c8e16d17813b68ca3c4b1c70b6ce1460b3c49) MCP analytics groups sessions by the conversation ids that Claude (`com.anthropic/session`), Cursor (`gen_ai.conversation.id`) and other `openai-mcp/` clients (`openai/session`) send in a tool call's `_meta`. These clients still get the `conversation_id` handle when they send no id. Their calls that carry an id move to a new `$session_id` on upgrade and no longer set `$mcp_conversation_id`. A request with an `openai-mcp/` User-Agent now reads only `openai/session`, so it no longer reads Codex's `sessionId` or VS Code's `vscode.conversationId` when its client name is `codex-mcp-client` or `Visual Studio Code`. — Thanks @lucasheriques!
+
 ## 1.7.1 — 2026-11-26
 
 ### Patch changes

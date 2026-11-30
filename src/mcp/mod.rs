@@ -35,9 +35,11 @@
 //!
 //! 1. `"host"`: [`McpOptionsBuilder::session_resolver`].
 //! 2. `"client_metadata"`: the conversation id a recognized client sends in a
-//!    tool call's `_meta`: ChatGPT's `openai/session`, Codex's `sessionId`,
-//!    or VS Code's `vscode.conversationId`. ChatGPT sends one on every call,
-//!    so it is offered no `conversation_id` argument.
+//!    tool call's `_meta`: `openai/session` from ChatGPT and other
+//!    `openai-mcp/` clients, Codex's `sessionId`, VS Code's
+//!    `vscode.conversationId`, Claude's `com.anthropic/session`, or Cursor's
+//!    `gen_ai.conversation.id`. ChatGPT sends one on every call, so it is
+//!    offered no `conversation_id` argument.
 //! 3. `"conversation"`: the conversation handle the agent echoes as
 //!    `conversation_id`.
 //! 4. `"transport"`: a replayed `Mcp-Session-Id`.

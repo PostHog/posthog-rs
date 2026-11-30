@@ -1,5 +1,17 @@
 # posthog-rs
 
+## 1.8.1 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@1.8.1
+
+## 1.8.0 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@1.8.0
+
 ## 1.7.1 — 2026-11-26
 
 ### Patch changes

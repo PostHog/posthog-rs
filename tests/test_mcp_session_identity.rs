@@ -19,6 +19,9 @@ const CODEX: &str = "codex-mcp-client/0.50.0";
 const CHATGPT_SESSION: &str = "ses_2f5d35b7108d17c807766f2f769a1e8c";
 const CODEX_SESSION: &str = "ses_0fdf126b8e2c1f9689ca12f3dd3383e6";
 const VSCODE_SESSION: &str = "ses_0571acb894e6753d33e37e5c2b327c59";
+const OPENAI_SESSION: &str = "ses_2f5d376a108d1c81981437baef65d7fd";
+const CLAUDE_SESSION: &str = "ses_c17a08a8c1b6d9f73938338cab87f78f";
+const CURSOR_SESSION: &str = "ses_881d659a466ca5f7ff38c86ae42f638f";
 const HANDLE: &str = "0190f0e8-7a6b-7c3d-9e4f-5a6b7c8d9e0f";
 
 fn anchoring(enabled: bool) -> McpOptions {
@@ -59,6 +62,11 @@ async fn a_client_conversation_id_sets_the_session_and_adds_no_handle() {
     let codex_uppercase = json!({ "sessionId": "019A4F2E-1C3D-7B8A-9E0F-1A2B3C4D5E6F" });
     let mut vscode = modern_meta("Visual Studio Code", "1.99.0");
     vscode["vscode.conversationId"] = json!("3f1c2b7e-8d4a-4c6b-9a1e-5f2d7c8b9a0e");
+    let mut claude_code = modern_meta("claude-code", "2.1.0");
+    claude_code["com.anthropic/session"] = json!("conv-example-0003");
+    let openai = json!({ "openai/session": "v1/conv-example-0002" });
+    let claude = json!({ "com.anthropic/session": "conv-example-0003" });
+    let cursor = json!({ "gen_ai.conversation.id": "conv-example-0004" });
     let cases = [
         (
             "chatgpt",
@@ -73,6 +81,37 @@ async fn a_client_conversation_id_sets_the_session_and_adds_no_handle() {
             vscode,
             VSCODE_SESSION,
         ),
+        (
+            "openai-mcp",
+            Some("openai-mcp/1.0.0"),
+            openai.clone(),
+            OPENAI_SESSION,
+        ),
+        (
+            "codex on openai-mcp",
+            Some("openai-mcp/1.0.0 (Codex)"),
+            openai,
+            OPENAI_SESSION,
+        ),
+        (
+            "claude.ai",
+            Some("Claude-User"),
+            claude.clone(),
+            CLAUDE_SESSION,
+        ),
+        (
+            "claude code",
+            Some("claude-code/2.0.0"),
+            claude,
+            CLAUDE_SESSION,
+        ),
+        (
+            "claude code on 2026-07-28, by client name",
+            None,
+            claude_code,
+            CLAUDE_SESSION,
+        ),
+        ("cursor", Some("Cursor/2.0.0"), cursor, CURSOR_SESSION),
     ];
     for anchoring_enabled in [true, false] {
         for (case, user_agent, meta, expected) in cases.clone() {
@@ -157,6 +196,31 @@ async fn an_unusable_client_id_falls_back_by_its_clients_handle_rule() {
             false,
         ),
         ("chatgpt without id", Some(CHATGPT), json!({}), false),
+        (
+            "openai-mcp without id",
+            Some("openai-mcp/1.0.0"),
+            json!({}),
+            true,
+        ),
+        ("claude without id", Some("Claude-User"), json!({}), true),
+        (
+            "claude id too long",
+            Some("Claude-User"),
+            json!({ "com.anthropic/session": "x".repeat(129) }),
+            true,
+        ),
+        (
+            "cursor sending claude's key",
+            Some("Cursor/2.0.0"),
+            json!({ "com.anthropic/session": "conv-example-0003" }),
+            true,
+        ),
+        (
+            "claude sending cursor's key",
+            Some("Claude-User"),
+            json!({ "gen_ai.conversation.id": "conv-example-0004" }),
+            true,
+        ),
     ];
     for (case, user_agent, meta, gets_handle) in cases {
         let recorder = Recorder::new().await;
@@ -175,7 +239,13 @@ async fn an_unusable_client_id_falls_back_by_its_clients_handle_rule() {
         assert_ne!(sessions[0], sessions[1], "{case}");
         for session in &sessions {
             assert!(
-                ![CHATGPT_SESSION, CODEX_SESSION].contains(session),
+                ![
+                    CHATGPT_SESSION,
+                    CODEX_SESSION,
+                    CLAUDE_SESSION,
+                    CURSOR_SESSION
+                ]
+                .contains(session),
                 "{}",
                 case
             );
@@ -260,6 +330,7 @@ async fn a_resolver_that_does_not_answer_falls_through() {
 async fn only_a_handle_free_clients_listing_leaves_out_conversation_id() {
     let cases = [
         (CHATGPT, false),
+        ("openai-mcp/1.0.0", true),
         ("example-client/1.0", true),
         (CODEX, true),
     ];
