@@ -285,6 +285,15 @@ pub(crate) struct DefinitionMetadata {
     pub(crate) feature_enrollment: bool,
     /// The flag's value is persisted per person, so only the server knows it.
     pub(crate) ensure_experience_continuity: bool,
+    /// Person-aggregated conditions hash the device ID instead of the distinct
+    /// ID. Set only by a `bucketing_identifier` of exactly `"device_id"`.
+    pub(crate) device_bucketing: bool,
+}
+
+const DEVICE_ID_BUCKETING_IDENTIFIER: &str = "device_id";
+
+fn is_device_bucketing_identifier(value: Option<&serde_json::Value>) -> bool {
+    value.and_then(serde_json::Value::as_str) == Some(DEVICE_ID_BUCKETING_IDENTIFIER)
 }
 
 /// [`DefinitionMetadata`] by flag key. Flags without any are left out.
@@ -301,6 +310,10 @@ pub(crate) struct WireFlag {
     has_experiment: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ensure_experience_continuity: Option<bool>,
+    // Any JSON value, so an unexpected one means distinct ID bucketing rather
+    // than an unreadable flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucketing_identifier: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -317,6 +330,9 @@ struct WireFilters {
     early_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feature_enrollment: Option<bool>,
+    /// Older definitions carry the bucketing identifier here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucketing_identifier: Option<serde_json::Value>,
 }
 
 impl WireFlag {
@@ -345,16 +361,26 @@ impl WireFlag {
                 aggregation_group_type_index,
                 early_exit,
                 feature_enrollment: metadata.feature_enrollment.then_some(true),
+                bucketing_identifier: None,
             },
             has_experiment,
             ensure_experience_continuity: metadata.ensure_experience_continuity.then_some(true),
+            bucketing_identifier: metadata
+                .device_bucketing
+                .then(|| serde_json::Value::from(DEVICE_ID_BUCKETING_IDENTIFIER)),
         }
     }
 
     pub(crate) fn into_parts(self) -> (FeatureFlag, DefinitionMetadata) {
+        let bucketing_identifier = self
+            .bucketing_identifier
+            .as_ref()
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
+            .or(self.filters.bucketing_identifier.as_ref());
         let metadata = DefinitionMetadata {
             feature_enrollment: self.filters.feature_enrollment.unwrap_or(false),
             ensure_experience_continuity: self.ensure_experience_continuity.unwrap_or(false),
+            device_bucketing: is_device_bucketing_identifier(bucketing_identifier),
         };
         let flag = FeatureFlag {
             key: self.key,
@@ -857,10 +883,12 @@ enum ConditionTarget<'a> {
 /// fall through with `distinct_id` and `person_properties`. Group conditions
 /// (either flag-level or per-condition aggregation) require the corresponding
 /// group key and group properties to be present.
+#[allow(clippy::too_many_arguments)]
 fn resolve_condition_target<'a>(
+    flag: &FeatureFlag,
     condition: &FeatureFlagCondition,
     flag_aggregation: Option<i32>,
-    distinct_id: &str,
+    person_bucketing_id: Option<&str>,
     person_properties: &'a HashMap<String, serde_json::Value>,
     groups: &HashMap<String, String>,
     group_properties: &'a HashMap<String, HashMap<String, serde_json::Value>>,
@@ -871,9 +899,20 @@ fn resolve_condition_target<'a>(
     let effective_aggregation = condition.aggregation_group_type_index.or(flag_aggregation);
 
     match effective_aggregation {
-        None => ConditionTarget::Use {
-            bucketing: distinct_id.to_string(),
-            properties: person_properties,
+        None => match person_bucketing_id {
+            Some(bucketing) => ConditionTarget::Use {
+                bucketing: bucketing.to_string(),
+                properties: person_properties,
+            },
+            // Hashing the distinct ID instead could disagree with the flags
+            // service, so only a condition the hash can't decide is evaluated.
+            None if condition_needs_bucketing_hash(flag, condition) => {
+                ConditionTarget::Inconclusive
+            }
+            None => ConditionTarget::Use {
+                bucketing: String::new(),
+                properties: person_properties,
+            },
         },
         Some(idx) => {
             let key = idx.to_string();
@@ -929,7 +968,7 @@ pub fn match_feature_flag(
 ) -> Result<FlagValue, InconclusiveMatchError> {
     evaluate_feature_flag(
         flag,
-        distinct_id,
+        Some(distinct_id),
         person_properties,
         groups,
         group_properties,
@@ -938,10 +977,75 @@ pub fn match_feature_flag(
     )
 }
 
+/// The condition's valid variant override, which decides its variant without
+/// the hash.
+fn variant_override<'a>(
+    flag: &FeatureFlag,
+    condition: &'a FeatureFlagCondition,
+) -> Option<&'a str> {
+    let variant_override = condition.variant.as_deref()?;
+    flag.filters
+        .multivariate
+        .as_ref()?
+        .variants
+        .iter()
+        .any(|variant| variant.key == variant_override)
+        .then_some(variant_override)
+}
+
+/// Whether the bucketing hash can change this condition's outcome, as the flags
+/// service's `condition_needs_bucketing_hash` decides it.
+fn condition_needs_bucketing_hash(flag: &FeatureFlag, condition: &FeatureFlagCondition) -> bool {
+    if condition.rollout_percentage.unwrap_or(100.0) < 100.0 {
+        return true;
+    }
+    let first_live_variant = flag.filters.multivariate.as_ref().and_then(|multivariate| {
+        multivariate
+            .variants
+            .iter()
+            .find(|variant| variant.rollout_percentage > 0.0)
+    });
+    first_live_variant.is_some_and(|variant| variant.rollout_percentage < 100.0)
+        && variant_override(flag, condition).is_none()
+}
+
+/// The device ID to bucket on: the explicit one, else a `$device_id` person
+/// property, as the flags service reads it. Empty strings are missing.
+pub(crate) fn resolve_device_id<'a>(
+    device_id: Option<&'a str>,
+    person_properties: &'a HashMap<String, serde_json::Value>,
+) -> Option<&'a str> {
+    device_id.filter(|id| !id.is_empty()).or_else(|| {
+        person_properties
+            .get("$device_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+    })
+}
+
+/// The identifier the flag's person-aggregated conditions hash. `None` when the
+/// flag buckets on a device ID and there is none.
+pub(crate) fn person_bucketing_id<'a>(
+    flag: &FeatureFlag,
+    metadata: &DefinitionMetadataMap,
+    distinct_id: &'a str,
+    device_id: Option<&'a str>,
+) -> Option<&'a str> {
+    if metadata
+        .get(&flag.key)
+        .is_some_and(|metadata| metadata.device_bucketing)
+    {
+        device_id
+    } else {
+        Some(distinct_id)
+    }
+}
+
+/// `person_bucketing_id` is from [`person_bucketing_id`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn match_feature_flag_with_version(
     flag: &FeatureFlag,
-    distinct_id: &str,
+    person_bucketing_id: Option<&str>,
     person_properties: &HashMap<String, serde_json::Value>,
     groups: &HashMap<String, String>,
     group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
@@ -950,7 +1054,7 @@ pub(crate) fn match_feature_flag_with_version(
 ) -> Result<FlagValue, InconclusiveMatchError> {
     evaluate_feature_flag(
         flag,
-        distinct_id,
+        person_bucketing_id,
         person_properties,
         groups,
         group_properties,
@@ -1033,15 +1137,17 @@ pub fn match_feature_flag_with_context(
     person_properties: &HashMap<String, serde_json::Value>,
     ctx: &EvaluationContext,
 ) -> Result<FlagValue, InconclusiveMatchError> {
-    match_flag_definition(flag, person_properties, ctx, &HashMap::new())
+    match_flag_definition(flag, person_properties, ctx, &HashMap::new(), None)
 }
 
 /// [`match_feature_flag_with_context`] with the metadata of loaded definitions.
+/// `device_id` is from [`resolve_device_id`].
 pub(crate) fn match_flag_definition(
     flag: &FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
     ctx: &EvaluationContext,
     metadata: &DefinitionMetadataMap,
+    device_id: Option<&str>,
 ) -> Result<FlagValue, InconclusiveMatchError> {
     if let Some(result) = metadata_result(flag, person_properties, metadata) {
         return result;
@@ -1050,10 +1156,11 @@ pub(crate) fn match_flag_definition(
         ctx,
         person_properties,
         metadata,
+        device_id,
     };
     evaluate_feature_flag(
         flag,
-        ctx.distinct_id,
+        person_bucketing_id(flag, metadata, ctx.distinct_id, device_id),
         person_properties,
         ctx.groups,
         ctx.group_properties,
@@ -1107,6 +1214,8 @@ struct EvaluationScope<'a> {
     /// The person's properties, also where the condition targets a group.
     person_properties: &'a HashMap<String, serde_json::Value>,
     metadata: &'a DefinitionMetadataMap,
+    /// From [`resolve_device_id`], so flag dependencies bucket on it too.
+    device_id: Option<&'a str>,
 }
 
 /// Shared feature flag evaluation engine. Public entry points differ only in
@@ -1114,7 +1223,7 @@ struct EvaluationScope<'a> {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_feature_flag<F>(
     flag: &FeatureFlag,
-    distinct_id: &str,
+    person_bucketing_id: Option<&str>,
     person_properties: &HashMap<String, serde_json::Value>,
     groups: &HashMap<String, String>,
     group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
@@ -1134,9 +1243,10 @@ where
 
     for condition in &flag.filters.groups {
         let (effective_bucketing, effective_properties) = match resolve_condition_target(
+            flag,
             condition,
             flag_aggregation,
-            distinct_id,
+            person_bucketing_id,
             person_properties,
             groups,
             group_properties,
@@ -1161,20 +1271,8 @@ where
             &property_matcher,
         ) {
             Ok(ConditionMatch::Match) => {
-                if let Some(variant_override) = &condition.variant {
-                    let is_valid = flag
-                        .filters
-                        .multivariate
-                        .as_ref()
-                        .is_some_and(|multivariate| {
-                            multivariate
-                                .variants
-                                .iter()
-                                .any(|variant| variant.key == *variant_override)
-                        });
-                    if is_valid {
-                        return Ok(FlagValue::String(variant_override.clone()));
-                    }
+                if let Some(variant_override) = variant_override(flag, condition) {
+                    return Ok(FlagValue::String(variant_override.to_string()));
                 }
 
                 if let Some(variant) = get_matching_variant(flag, &effective_bucketing) {
@@ -1223,6 +1321,7 @@ pub fn match_property_with_context(
         // Not read without metadata.
         person_properties: properties,
         metadata: &HashMap::new(),
+        device_id: None,
     };
     match_property_in_scope(property, properties, scope)
 }
@@ -1560,7 +1659,7 @@ fn match_flag_dependency_property(
         Some(result) => result?,
         None => match_feature_flag_with_version(
             flag,
-            ctx.distinct_id,
+            person_bucketing_id(flag, scope.metadata, ctx.distinct_id, scope.device_id),
             &HashMap::new(),
             ctx.groups,
             ctx.group_properties,

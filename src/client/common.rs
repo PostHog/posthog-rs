@@ -435,6 +435,7 @@ impl EvaluationState {
             &person_properties,
             &groups,
             &group_properties,
+            self.options.device_id.as_deref(),
         );
 
         // Pin the gate from the definitions snapshot that produced each local

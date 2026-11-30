@@ -738,6 +738,34 @@ mod blocking {
     }
 
     #[test]
+    fn device_id_forwarded_to_request_body_only_when_supplied() {
+        let server = MockServer::start();
+        let with_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .json_body_includes(json!({"device_id": "device-1"}).to_string());
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let without_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .is_true(|request| !request.body_string().contains("device_id"));
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = create_test_client(server.base_url());
+
+        let mut opts = EvaluateFlagsOptions::default();
+        opts.device_id = Some("device-1".into());
+        client.evaluate_flags("user-1", opts).unwrap();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .unwrap();
+
+        with_device.assert_calls(1);
+        without_device.assert_calls(1);
+    }
+
+    #[test]
     fn explicit_empty_flag_keys_skip_local_and_remote_evaluation() {
         let server = MockServer::start();
         let definitions_mock = server.mock(|when, then| {
@@ -1375,6 +1403,35 @@ mod async_tests {
         opts.flag_keys = Some(vec!["alpha".into()]);
         let _ = client.evaluate_flags("user-1", opts).await.unwrap();
         flags_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn device_id_forwarded_to_request_body_only_when_supplied() {
+        let server = MockServer::start();
+        let with_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .json_body_includes(json!({"device_id": "device-1"}).to_string());
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let without_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .is_true(|request| !request.body_string().contains("device_id"));
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = create_test_client(server.base_url()).await;
+
+        let mut opts = EvaluateFlagsOptions::default();
+        opts.device_id = Some("device-1".into());
+        client.evaluate_flags("user-1", opts).await.unwrap();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .unwrap();
+
+        with_device.assert_calls(1);
+        without_device.assert_calls(1);
     }
 
     #[tokio::test]

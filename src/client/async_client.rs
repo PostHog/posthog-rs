@@ -1269,6 +1269,9 @@ impl Client {
         if let Some(flag_keys) = &options.flag_keys {
             payload["flag_keys_to_evaluate"] = json!(flag_keys);
         }
+        if let Some(device_id) = options.device_id.as_deref().filter(|id| !id.is_empty()) {
+            payload["device_id"] = json!(device_id);
+        }
 
         let response = self
             .send_feature_flags_request(&flags_endpoint, &payload)

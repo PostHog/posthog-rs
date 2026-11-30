@@ -1,8 +1,8 @@
 use crate::client::{apply_on_error_hooks, OnErrorHook, SdkIdentity};
 use crate::feature_flags::{
-    match_feature_flag_with_version, match_flag_definition, metadata_result, CohortDefinition,
-    DefinitionMetadata, DefinitionMetadataMap, EvaluationContext, FeatureFlag, FlagValue,
-    InconclusiveMatchError, WireFlag,
+    match_feature_flag_with_version, match_flag_definition, metadata_result, person_bucketing_id,
+    resolve_device_id, CohortDefinition, DefinitionMetadata, DefinitionMetadataMap,
+    EvaluationContext, FeatureFlag, FlagValue, InconclusiveMatchError, WireFlag,
 };
 use crate::{Error, LocalEvaluationFailure, PostHogError};
 use reqwest::header::{HeaderMap, ETAG, IF_NONE_MATCH, USER_AGENT};
@@ -1076,8 +1076,13 @@ impl LocalEvaluator {
                     property_matching_version: snapshot.property_matching_version,
                 };
 
-                let result =
-                    match_flag_definition(flag, person_properties, &ctx, &snapshot.flag_metadata);
+                let result = match_flag_definition(
+                    flag,
+                    person_properties,
+                    &ctx,
+                    &snapshot.flag_metadata,
+                    resolve_device_id(None, person_properties),
+                );
                 trace!(key, ?result, "Local flag evaluation");
                 result.map(Some)
             }
@@ -1122,7 +1127,12 @@ impl LocalEvaluator {
                     .unwrap_or_else(|| {
                         match_feature_flag_with_version(
                             flag,
-                            distinct_id,
+                            person_bucketing_id(
+                                flag,
+                                &snapshot.flag_metadata,
+                                distinct_id,
+                                resolve_device_id(None, person_properties),
+                            ),
                             person_properties,
                             groups,
                             group_properties,
@@ -1161,18 +1171,21 @@ impl LocalEvaluator {
             person_properties,
             groups,
             group_properties,
+            None,
         )
         .into_iter()
         .map(|(key, evaluation)| (key, evaluation.result))
         .collect()
     }
 
+    /// `device_id` is the caller's explicit device ID, if any.
     pub(crate) fn evaluate_all_flags_with_details(
         &self,
         distinct_id: &str,
         person_properties: &HashMap<String, serde_json::Value>,
         groups: &HashMap<String, String>,
         group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
+        device_id: Option<&str>,
     ) -> HashMap<String, LocalFlagEvaluation> {
         let mut results = HashMap::new();
 
@@ -1190,9 +1203,15 @@ impl LocalEvaluator {
             property_matching_version: snapshot.property_matching_version,
         };
 
+        let device_id = resolve_device_id(device_id, person_properties);
         for flag in snapshot.flags.values() {
-            let result =
-                match_flag_definition(flag, person_properties, &ctx, &snapshot.flag_metadata);
+            let result = match_flag_definition(
+                flag,
+                person_properties,
+                &ctx,
+                &snapshot.flag_metadata,
+                device_id,
+            );
             let payload = result
                 .as_ref()
                 .ok()
@@ -1295,6 +1314,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            None,
         );
         cache.update(definitions(false, json!({"snapshot": "new"}), false));
 
@@ -1302,5 +1322,451 @@ mod tests {
         assert!(matches!(evaluation.result, Ok(FlagValue::Boolean(true))));
         assert_eq!(evaluation.payload, Some(json!({"snapshot": "old"})));
         assert_eq!(evaluation.has_experiment, Some(true));
+    }
+
+    mod device_bucketing {
+        //! Hashes used below, from `hash_key`:
+        //! - rollout of "device-flag": user-1 0.2536, user-2 0.8285,
+        //!   device-2 0.1331, device-3 0.7171, fallback-device 0.3211,
+        //!   acme 0.7743
+        //! - variant of "device-variant-flag": user-1 0.9454, device-1 0.3674
+        //! - rollout of "device-parent": user-1 0.4077, device-1 0.6172,
+        //!   device-3 0.0894
+        use super::*;
+
+        fn evaluator(flags: serde_json::Value) -> LocalEvaluator {
+            let definitions: LocalEvaluationResponse = serde_json::from_value(json!({
+                "flags": flags,
+                "group_type_mapping": {"0": "company"},
+                "cohorts": {}
+            }))
+            .unwrap();
+            let cache = FlagCache::new();
+            cache.update(definitions);
+            LocalEvaluator::new(cache)
+        }
+
+        fn rollout_flag(
+            bucketing_identifier: serde_json::Value,
+            rollout: f64,
+        ) -> serde_json::Value {
+            json!({
+                "key": "device-flag",
+                "active": true,
+                "bucketing_identifier": bucketing_identifier,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": rollout}]}
+            })
+        }
+
+        struct Inputs<'a> {
+            distinct_id: &'a str,
+            device_id: Option<&'a str>,
+            person_properties: HashMap<String, serde_json::Value>,
+            groups: HashMap<String, String>,
+            group_properties: HashMap<String, HashMap<String, serde_json::Value>>,
+        }
+
+        impl<'a> Inputs<'a> {
+            fn new(distinct_id: &'a str, device_id: Option<&'a str>) -> Self {
+                Self {
+                    distinct_id,
+                    device_id,
+                    person_properties: HashMap::new(),
+                    groups: HashMap::new(),
+                    group_properties: HashMap::new(),
+                }
+            }
+
+            fn device_id_property(mut self, value: &str) -> Self {
+                self.person_properties
+                    .insert("$device_id".to_string(), json!(value));
+                self
+            }
+
+            fn company(mut self, key: &str) -> Self {
+                self.groups.insert("company".to_string(), key.to_string());
+                self.group_properties
+                    .insert("company".to_string(), HashMap::new());
+                self
+            }
+        }
+
+        fn evaluate(
+            evaluator: &LocalEvaluator,
+            key: &str,
+            inputs: &Inputs,
+        ) -> Result<FlagValue, InconclusiveMatchError> {
+            evaluator
+                .evaluate_all_flags_with_details(
+                    inputs.distinct_id,
+                    &inputs.person_properties,
+                    &inputs.groups,
+                    &inputs.group_properties,
+                    inputs.device_id,
+                )
+                .remove(key)
+                .unwrap()
+                .result
+        }
+
+        #[test]
+        fn a_device_bucketed_rollout_hashes_the_device_id() {
+            let evaluator = evaluator(json!([rollout_flag(json!("device_id"), 50.0)]));
+
+            let inside = evaluate(
+                &evaluator,
+                "device-flag",
+                &Inputs::new("user-2", Some("device-2")),
+            );
+            assert!(
+                matches!(inside, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                inside
+            );
+            let outside = evaluate(
+                &evaluator,
+                "device-flag",
+                &Inputs::new("user-1", Some("device-3")),
+            );
+            assert!(
+                matches!(outside, Ok(FlagValue::Boolean(false))),
+                "{:?}",
+                outside
+            );
+        }
+
+        #[test]
+        fn a_device_bucketed_variant_hashes_the_device_id() {
+            let evaluator = evaluator(json!([{
+                "key": "device-variant-flag",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {
+                    "groups": [{"properties": [], "rollout_percentage": 100}],
+                    "multivariate": {"variants": [
+                        {"key": "control", "rollout_percentage": 50},
+                        {"key": "test", "rollout_percentage": 50}
+                    ]}
+                }
+            }]));
+
+            let result = evaluate(
+                &evaluator,
+                "device-variant-flag",
+                &Inputs::new("user-1", Some("device-1")),
+            );
+            assert!(
+                matches!(result, Ok(FlagValue::String(ref v)) if v == "control"),
+                "{:?}",
+                result
+            );
+        }
+
+        #[test]
+        fn filters_bucketing_identifier_is_read_when_the_top_level_field_is_absent() {
+            let evaluator = evaluator(json!([{
+                "key": "device-flag",
+                "active": true,
+                "filters": {
+                    "bucketing_identifier": "device_id",
+                    "groups": [{"properties": [], "rollout_percentage": 50}]
+                }
+            }]));
+
+            let result = evaluate(
+                &evaluator,
+                "device-flag",
+                &Inputs::new("user-2", Some("device-2")),
+            );
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                result
+            );
+        }
+
+        #[test]
+        fn other_bucketing_identifiers_hash_the_distinct_id() {
+            for identifier in [json!(null), json!("distinct_id"), json!("device"), json!(7)] {
+                let evaluator = evaluator(json!([rollout_flag(identifier.clone(), 50.0)]));
+
+                let result = evaluate(
+                    &evaluator,
+                    "device-flag",
+                    &Inputs::new("user-2", Some("device-2")),
+                );
+                assert!(
+                    matches!(result, Ok(FlagValue::Boolean(false))),
+                    "{}: {:?}",
+                    identifier,
+                    result
+                );
+            }
+        }
+
+        #[test]
+        fn a_group_condition_keeps_hashing_the_group_key() {
+            let evaluator = evaluator(json!([{
+                "key": "device-flag",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {
+                    "aggregation_group_type_index": 0,
+                    "groups": [{"properties": [], "rollout_percentage": 50}]
+                }
+            }]));
+
+            // Both user-1 and device-2 fall inside the rollout; only acme does not.
+            let inputs = Inputs::new("user-1", Some("device-2")).company("acme");
+            let result = evaluate(&evaluator, "device-flag", &inputs);
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(false))),
+                "{:?}",
+                result
+            );
+        }
+
+        #[test]
+        fn the_device_id_person_property_is_the_fallback() {
+            let evaluator = evaluator(json!([rollout_flag(json!("device_id"), 50.0)]));
+
+            let from_property = Inputs::new("user-2", None).device_id_property("fallback-device");
+            let result = evaluate(&evaluator, "device-flag", &from_property);
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                result
+            );
+
+            let empty_explicit =
+                Inputs::new("user-2", Some("")).device_id_property("fallback-device");
+            let result = evaluate(&evaluator, "device-flag", &empty_explicit);
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                result
+            );
+
+            let explicit_wins =
+                Inputs::new("user-1", Some("device-3")).device_id_property("device-2");
+            let result = evaluate(&evaluator, "device-flag", &explicit_wins);
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(false))),
+                "{:?}",
+                result
+            );
+        }
+
+        #[test]
+        fn the_public_evaluators_read_the_device_id_person_property() {
+            let evaluator = evaluator(json!([rollout_flag(json!("device_id"), 50.0)]));
+            let inputs = Inputs::new("user-2", None).device_id_property("fallback-device");
+
+            let full = evaluator.evaluate_flag(
+                "device-flag",
+                inputs.distinct_id,
+                &inputs.person_properties,
+                &inputs.groups,
+                &inputs.group_properties,
+            );
+            assert!(
+                matches!(full, Ok(Some(FlagValue::Boolean(true)))),
+                "{:?}",
+                full
+            );
+            let simple = evaluator.evaluate_flag_simple(
+                "device-flag",
+                inputs.distinct_id,
+                &inputs.person_properties,
+                &inputs.groups,
+                &inputs.group_properties,
+            );
+            assert!(
+                matches!(simple, Ok(Some(FlagValue::Boolean(true)))),
+                "{:?}",
+                simple
+            );
+            let all = evaluator.evaluate_all_flags(
+                inputs.distinct_id,
+                &inputs.person_properties,
+                &inputs.groups,
+                &inputs.group_properties,
+            );
+            assert!(matches!(all["device-flag"], Ok(FlagValue::Boolean(true))));
+        }
+
+        #[test]
+        fn a_missing_device_id_makes_a_hashed_person_condition_inconclusive() {
+            let evaluator = evaluator(json!([rollout_flag(json!("device_id"), 50.0)]));
+
+            for inputs in [
+                Inputs::new("user-1", None),
+                Inputs::new("user-1", Some("")),
+                Inputs::new("user-1", None).device_id_property(""),
+            ] {
+                let result = evaluate(&evaluator, "device-flag", &inputs);
+                assert!(result.is_err(), "{:?}", result);
+            }
+        }
+
+        #[test]
+        fn a_missing_device_id_makes_a_hashed_variant_inconclusive() {
+            let evaluator = evaluator(json!([{
+                "key": "device-variant-flag",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {
+                    "groups": [{"properties": [], "rollout_percentage": 100}],
+                    "multivariate": {"variants": [
+                        {"key": "control", "rollout_percentage": 50},
+                        {"key": "test", "rollout_percentage": 50}
+                    ]}
+                }
+            }]));
+
+            let result = evaluate(
+                &evaluator,
+                "device-variant-flag",
+                &Inputs::new("user-1", None),
+            );
+            assert!(result.is_err(), "{:?}", result);
+        }
+
+        #[test]
+        fn a_person_condition_the_hash_cannot_change_resolves_without_a_device_id() {
+            let evaluator = evaluator(json!([
+                rollout_flag(json!("device_id"), 100.0),
+                {
+                    "key": "device-variant-flag",
+                    "active": true,
+                    "bucketing_identifier": "device_id",
+                    "filters": {
+                        "groups": [{"properties": [], "rollout_percentage": 100, "variant": "test"}],
+                        "multivariate": {"variants": [
+                            {"key": "control", "rollout_percentage": 50},
+                            {"key": "test", "rollout_percentage": 50}
+                        ]}
+                    }
+                }
+            ]));
+            let inputs = Inputs::new("user-1", None);
+
+            let result = evaluate(&evaluator, "device-flag", &inputs);
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                result
+            );
+            let result = evaluate(&evaluator, "device-variant-flag", &inputs);
+            assert!(
+                matches!(result, Ok(FlagValue::String(ref v)) if v == "test"),
+                "{:?}",
+                result
+            );
+        }
+
+        #[test]
+        fn a_missing_device_id_leaves_a_later_group_condition_to_decide() {
+            let evaluator = evaluator(json!([{
+                "key": "device-flag",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {"groups": [
+                    {"properties": [], "rollout_percentage": 50},
+                    {"properties": [], "rollout_percentage": 100, "aggregation_group_type_index": 0}
+                ]}
+            }]));
+
+            let with_group = Inputs::new("user-1", None).company("acme");
+            let result = evaluate(&evaluator, "device-flag", &with_group);
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                result
+            );
+
+            let without_group = Inputs::new("user-1", None);
+            let result = evaluate(&evaluator, "device-flag", &without_group);
+            assert!(result.is_err(), "{:?}", result);
+        }
+
+        #[test]
+        fn a_flag_dependency_uses_the_same_device_id() {
+            let evaluator = evaluator(json!([
+                {
+                    "key": "device-parent",
+                    "active": true,
+                    "bucketing_identifier": "device_id",
+                    "filters": {"groups": [{"properties": [], "rollout_percentage": 50}]}
+                },
+                {
+                    "key": "child",
+                    "active": true,
+                    "filters": {"groups": [{
+                        "properties": [{
+                            "key": "$feature/device-parent",
+                            "value": true,
+                            "operator": "exact"
+                        }],
+                        "rollout_percentage": 100
+                    }]}
+                }
+            ]));
+
+            // device-parent is inside the rollout for user-1 and device-3, not device-1.
+            let excluded = evaluate(
+                &evaluator,
+                "child",
+                &Inputs::new("user-1", Some("device-1")),
+            );
+            assert!(
+                matches!(excluded, Ok(FlagValue::Boolean(false))),
+                "{:?}",
+                excluded
+            );
+            let from_property = Inputs::new("user-1", None).device_id_property("device-1");
+            let excluded = evaluate(&evaluator, "child", &from_property);
+            assert!(
+                matches!(excluded, Ok(FlagValue::Boolean(false))),
+                "{:?}",
+                excluded
+            );
+            let included = evaluate(
+                &evaluator,
+                "child",
+                &Inputs::new("user-1", Some("device-3")),
+            );
+            assert!(
+                matches!(included, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                included
+            );
+            let missing = evaluate(&evaluator, "child", &Inputs::new("user-1", None));
+            assert!(missing.is_err(), "{:?}", missing);
+        }
+
+        #[test]
+        fn the_bucketing_identifier_survives_serialization() {
+            let definitions: LocalEvaluationResponse = serde_json::from_value(json!({
+                "flags": [rollout_flag(json!("device_id"), 50.0)]
+            }))
+            .unwrap();
+            let round_trip: LocalEvaluationResponse =
+                serde_json::from_value(serde_json::to_value(definitions).unwrap()).unwrap();
+            let cache = FlagCache::new();
+            cache.update(round_trip);
+            let evaluator = LocalEvaluator::new(cache);
+
+            let result = evaluate(
+                &evaluator,
+                "device-flag",
+                &Inputs::new("user-2", Some("device-2")),
+            );
+            assert!(
+                matches!(result, Ok(FlagValue::Boolean(true))),
+                "{:?}",
+                result
+            );
+        }
     }
 }
