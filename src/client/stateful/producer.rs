@@ -12,6 +12,7 @@ use crate::capture_event::CaptureEvent;
 use crate::client::common::apply_before_send_hooks;
 use crate::client::transport::Admission;
 use crate::constants::PROCESS_PERSON_PROFILE_OPT;
+use crate::event::IDENTIFY_STYLE_EVENTS;
 use crate::{BeforeSendHook, Event};
 
 #[cfg(test)]
@@ -118,6 +119,8 @@ fn fill_person_profile_option(event: &mut crate::Event, process: bool) {
 #[non_exhaustive]
 pub enum CaptureOutcome {
     /// Admitted with this final event UUID; delivery and persistence are asynchronous.
+    /// With a persistent event store, an event whose background disk write fails is
+    /// reported through `on_error` and dropped.
     Accepted { uuid: Uuid },
     /// Configuration or local startup disabled the client.
     Disabled,
@@ -206,7 +209,11 @@ impl Producer {
         );
         event.ensure_timestamp(now);
         event.ensure_uuid();
+        let identity_event = IDENTIFY_STYLE_EVENTS.contains(&event.event_name());
         for (key, value) in &self.context {
+            if identity_event && key == "$process_person_profile" {
+                continue;
+            }
             event.insert_prop_default(key.clone(), value.clone());
         }
         // Paired as the server client pairs them.
