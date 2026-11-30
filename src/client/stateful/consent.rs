@@ -19,7 +19,9 @@ impl Client {
 
     /// Block new collection immediately, persisting the choice asynchronously.
     /// Captures permitted before this transition and previously queued requests
-    /// may still complete, persist, retry and deliver. Reset clears this choice.
+    /// may still complete, persist, retry and deliver. [`Client::reset`] clears
+    /// this choice immediately and restores [`Config::opt_out`](super::Config::opt_out),
+    /// which re-enables collection at once under the default (`false`).
     pub fn opt_out(&self) {
         self.set_opt_out(true);
     }
