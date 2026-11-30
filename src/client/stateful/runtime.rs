@@ -107,8 +107,11 @@ impl DrainReport {
 ///
 /// Setup always returns this type. Invalid configuration or local delivery
 /// startup failure disables the client and reports through `on_error`.
-/// Storage failures instead allow enabled memory-backed operation. No network
-/// request is required to establish readiness.
+/// Startup storage failures instead allow enabled memory-backed operation; once
+/// running with a persistent event store, a failed event disk write reports
+/// through `on_error` and drops that event while client-state write failures
+/// keep live state in memory for retry. No network request is required to
+/// establish readiness.
 ///
 /// Persistent namespaces permit only one live owner. A second client with the
 /// same storage scope uses a generated or bootstrap identity in memory instead
@@ -432,8 +435,12 @@ impl Client {
 
     /// Close admission and wait for SDK workers until the first selected deadline.
     /// `None` uses Config::shutdown_timeout; `Some` overrides it (at most one day).
-    /// Repeated calls share that deadline. Already-started work owns its resources
-    /// through completion; return does not promise every event reached disk.
+    /// Repeated calls share that deadline. The wait stops at that deadline even if
+    /// local writes have not finished; dropping the client afterward waits up to
+    /// about 1 s for pending local writes, whereas exiting immediately without
+    /// dropping can lose events not yet written to disk. Already-started work owns
+    /// its resources through completion; return does not promise every event
+    /// reached disk.
     /// Application callback-capture destructors may run synchronously and block
     /// outside the SDK-controlled waiting bound. Worker callbacks and synchronous
     /// capture hooks request closure but return Deferred instead of waiting.
