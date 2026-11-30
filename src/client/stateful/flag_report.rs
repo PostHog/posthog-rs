@@ -161,12 +161,13 @@ impl Client {
                 .as_ref()
                 .is_some_and(|cache| cache.errors_while_computing),
             false,
-            flag.is_none()
+            (flag.is_none()
                 && snapshot
                     .flags
                     .cache
                     .as_ref()
-                    .is_some_and(|cache| cache.failed.contains(key)),
+                    .is_some_and(|cache| cache.failed.contains(key)))
+            .then_some("evaluation_failed"),
         );
         if let Some(bootstrap) = snapshot
             .flag_load
