@@ -344,10 +344,10 @@ impl Client {
     /// identified and person-processing state, and the last screen name, so
     /// `$screen_name` is no longer added until the next `screen`. Emits no event
     /// and preserves queued events. Clears registered properties, groups, and
-    /// explicit consent immediately (both in memory and on disk), restoring
-    /// [`Config::opt_out`](super::Config::opt_out): with the default (`false`),
-    /// an opted-out user who calls `reset` is tracked again at once. Setup
-    /// bootstrap is not
+    /// explicit consent immediately in memory (and asynchronously on disk),
+    /// restoring [`Config::opt_out`](super::Config::opt_out): with the default
+    /// (`false`), an opted-out user who calls `reset` is tracked again at once.
+    /// Setup bootstrap is not
     /// reapplied. A hook may reset:
     /// its already-snapshotted outer event retains the old identity.
     pub fn reset(&self) {
