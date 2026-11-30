@@ -163,7 +163,10 @@ pub type posthog::mcp::SessionResolver = alloc::sync::Arc<(dyn core::ops::functi
 pub mod posthog::tower
 pub struct posthog::tower::PostHogLayer
 impl posthog::tower::PostHogLayer
+pub fn posthog::tower::PostHogLayer::capture_tracing_headers(self, bool) -> Self
 pub fn posthog::tower::PostHogLayer::new() -> Self
+impl core::default::Default for posthog::tower::PostHogLayer
+pub fn posthog::tower::PostHogLayer::default() -> Self
 impl<S> tower_layer::Layer<S> for posthog::tower::PostHogLayer
 pub type posthog::tower::PostHogLayer::Service = posthog::tower::PostHogService<S>
 pub fn posthog::tower::PostHogLayer::layer(&self, S) -> Self::Service

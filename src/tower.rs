@@ -12,12 +12,30 @@ use crate::RequestContext;
 ///
 /// Tracing headers are untrusted. An existing RequestContext extension takes priority.
 /// Streaming response bodies and spawned tasks need explicit context propagation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PostHogLayer;
+#[derive(Clone, Copy, Debug)]
+pub struct PostHogLayer {
+    capture_tracing_headers: bool,
+}
 
 impl PostHogLayer {
     pub fn new() -> Self {
-        Self
+        Self {
+            capture_tracing_headers: true,
+        }
+    }
+
+    /// Whether to read `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id`
+    /// into the request context. Defaults to `true`. With `false`, the layer
+    /// still adds request metadata and an application `RequestContext`.
+    pub fn capture_tracing_headers(mut self, enabled: bool) -> Self {
+        self.capture_tracing_headers = enabled;
+        self
+    }
+}
+
+impl Default for PostHogLayer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -25,13 +43,17 @@ impl<S> Layer<S> for PostHogLayer {
     type Service = PostHogService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        PostHogService { inner }
+        PostHogService {
+            inner,
+            capture_tracing_headers: self.capture_tracing_headers,
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct PostHogService<S> {
     inner: S,
+    capture_tracing_headers: bool,
 }
 
 impl<S, B> Service<Request<B>> for PostHogService<S>
@@ -49,7 +71,7 @@ where
     }
 
     fn call(&mut self, mut request: Request<B>) -> Self::Future {
-        let context = request_context(&request);
+        let context = request_context(&request, self.capture_tracing_headers);
         request.extensions_mut().insert(context.clone());
         let replacement = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, replacement);
@@ -71,13 +93,15 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
     })
 }
 
-fn request_context<B>(request: &Request<B>) -> RequestContext {
+fn request_context<B>(request: &Request<B>, capture_tracing_headers: bool) -> RequestContext {
     let mut context = RequestContext::new();
-    if let Some(value) = header_value(request.headers(), "x-posthog-distinct-id") {
-        context = context.distinct_id(value);
-    }
-    if let Some(value) = header_value(request.headers(), "x-posthog-session-id") {
-        context = context.session_id(value);
+    if capture_tracing_headers {
+        if let Some(value) = header_value(request.headers(), "x-posthog-distinct-id") {
+            context = context.distinct_id(value);
+        }
+        if let Some(value) = header_value(request.headers(), "x-posthog-session-id") {
+            context = context.session_id(value);
+        }
     }
     context
         .properties

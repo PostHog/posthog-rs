@@ -135,3 +135,52 @@ async fn middleware_preserves_body_response_errors_and_concurrent_context() {
     assert_eq!(error.unwrap_err(), "application error");
     assert!(RequestContext::current().is_none());
 }
+
+#[tokio::test]
+async fn tracing_headers_are_read_by_default_and_can_be_turned_off() {
+    for (layer, reads_headers) in [
+        (PostHogLayer::new(), true),
+        (PostHogLayer::default(), true),
+        (PostHogLayer::new().capture_tracing_headers(false), false),
+    ] {
+        let app = layer.layer(service_fn(move |_: Request<()>| async move {
+            let context = RequestContext::current().unwrap();
+            assert_eq!(
+                context.get_distinct_id(),
+                reads_headers.then_some("header-user")
+            );
+            assert_eq!(
+                context.get_session_id(),
+                reads_headers.then_some("header-session")
+            );
+            let event = serde_json::to_value(context.event("work")).unwrap();
+            assert_eq!(event["properties"]["$request_path"], "/work");
+            Ok::<_, Infallible>(Response::new(()))
+        }));
+        let request = Request::builder()
+            .uri("/work")
+            .header("x-posthog-distinct-id", "header-user")
+            .header("x-posthog-session-id", "header-session")
+            .body(())
+            .unwrap();
+        app.oneshot(request).await.unwrap();
+    }
+
+    let app = PostHogLayer::new()
+        .capture_tracing_headers(false)
+        .layer(service_fn(|_: Request<()>| async {
+            let context = RequestContext::current().unwrap();
+            assert_eq!(context.get_distinct_id(), Some("authenticated-user"));
+            assert_eq!(context.get_session_id(), None);
+            Ok::<_, Infallible>(Response::new(()))
+        }));
+    let mut request = Request::builder()
+        .header("x-posthog-distinct-id", "header-user")
+        .header("x-posthog-session-id", "header-session")
+        .body(())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(RequestContext::new().distinct_id("authenticated-user"));
+    app.oneshot(request).await.unwrap();
+}
