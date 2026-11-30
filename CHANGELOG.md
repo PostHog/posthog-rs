@@ -1,5 +1,58 @@
 # posthog-rs
 
+## 1.9.0 — 2026-11-30
+
+### Minor changes
+
+- [ea46ad1](https://github.com/posthog/posthog-rs/commit/ea46ad1e7920ee151a3d048bce0d62d2b0a9faec) `FeatureFlagEvaluations::unresolved_flags()` lists the flags that have a local definition but no value after `evaluate_flags`, each with an `UnresolvedFlagReason`: `ExperienceContinuity`, `UnsupportedDefinition`, `UnresolvedDependency` or `MissingContext`. This tells a flag that local evaluation couldn't decide apart from one that doesn't exist. A flag the `/flags` fallback resolves isn't listed, and neither is a flag outside `flag_keys`. Reading the map makes no request and sends no event. When several causes apply, the reason is the first of experience continuity, unsupported definition, unresolved dependency and missing context, as the evaluate-flags spec requires. Reading an unresolved flag with `is_enabled` or `get_flag` now reports `local_evaluation_inconclusive` instead of `flag_missing` in `$feature_flag_called`. — Thanks @marandaneto!
+
+## 1.8.1 — 2026-11-30
+
+### Patch changes
+
+- [e26443e](https://github.com/posthog/posthog-rs/commit/e26443e3c4e8a2b6b50c3e8bc3213a8419867071) Local flag evaluation now evaluates flag dependencies in the format `/flags/definitions` sends (`type: "flag"`, operator `flag_evaluates_to`). Before, every flag that depended on another flag fell back to the server. The referenced flag is evaluated with the same person and group context, and its value is compared as the flags service compares it. A `flag` filter inside a cohort, and a `$feature/<key>` filter, now match the way the flags service matches them. — Thanks @marandaneto!
+
+## 1.8.0 — 2026-11-30
+
+### Minor changes
+
+- [c64c8e1](https://github.com/posthog/posthog-rs/commit/c64c8e16d17813b68ca3c4b1c70b6ce1460b3c49) MCP analytics groups sessions by the conversation ids that Claude (`com.anthropic/session`), Cursor (`gen_ai.conversation.id`) and other `openai-mcp/` clients (`openai/session`) send in a tool call's `_meta`. These clients still get the `conversation_id` handle when they send no id. Their calls that carry an id move to a new `$session_id` on upgrade and no longer set `$mcp_conversation_id`. A request with an `openai-mcp/` User-Agent now reads only `openai/session`, so it no longer reads Codex's `sessionId` or VS Code's `vscode.conversationId` when its client name is `codex-mcp-client` or `Visual Studio Code`. — Thanks @lucasheriques!
+
+## 1.7.1 — 2026-11-26
+
+### Patch changes
+
+- [89f6e47](https://github.com/posthog/posthog-rs/commit/89f6e47ac8861a9ada64210c06f6e7ef13f36c35) Local flag evaluation treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as inconclusive so the flag falls back to the server, instead of matching it against a person property with the same key. — Thanks @srednoff888-art for your first contribution 🎉!
+
+## 1.7.0 — 2026-11-26
+
+### Minor changes
+
+- [f167359](https://github.com/posthog/posthog-rs/commit/f167359494c0d27dc76163de7c177a1d7027f179) The MCP manual API gains what the automatic path already uses: `McpAnalytics::list_tools_for_request` reads the listing's headers so ChatGPT is offered no `conversation_id`, `ToolCallRequest::client_info` and `ToolCallRequest::protocol_version` pass the bound handshake's client and negotiated revision so a client is recognized by name, and `StartedToolCall::request_context` gives the tool a context whose custom events carry the call's session and identity. — Thanks @lucasheriques!
+
+### Patch changes
+
+- [6efc296](https://github.com/posthog/posthog-rs/commit/6efc2965b318691cda90f8bb805bd18ffe4c5709) MCP analytics no longer starts a new stdio session while a tool call is still running: the 30-minute inactivity rotation now counts from the end of the last call only once no call is in flight, and a cancelled call counts as ended even when its tool keeps running. — Thanks @lucasheriques!
+
+## 1.6.0 — 2026-11-25
+
+### Minor changes
+
+- [8baa8e2](https://github.com/posthog/posthog-rs/commit/8baa8e223911935794b5a0cfe86bc8a26874b818) Events an MCP tool captures through `Client::capture` while its call runs carry that call's `$session_id`, `$mcp_session_source` and, when `identify` resolves one, its distinct ID and `$groups`, even when other calls run on the same server meanwhile. — Thanks @lucasheriques!
+- [3c24aeb](https://github.com/posthog/posthog-rs/commit/3c24aeb063a352248a6fd7804c4808e7e8c3a9e8) MCP analytics groups ChatGPT, Codex and VS Code tool calls by the conversation id each client sends in `_meta`, adds a `session_resolver` option that ranks ahead of every other session source, and sends `$mcp_session_source` on every MCP event. ChatGPT is no longer offered a `conversation_id` argument. — Thanks @lucasheriques!
+
+## 1.5.0 — 2026-11-25
+
+### Minor changes
+
+- [eaead37](https://github.com/posthog/posthog-rs/commit/eaead370109b7ac832b4ab8291380c34cb8414c4) Local flag evaluation supports early-access feature enrollment. For a flag with `feature_enrollment`, the person property `$feature_enrollment/<flag key>` decides the flag before its release conditions: `true` or `"true"` is enrolled, any other value is opted out, and without it the flag is inconclusive and falls back to the server. Flags with experience continuity are also inconclusive locally, since only the server knows their persisted value. — Thanks @srednoff888-art for your first contribution 🎉!
+
+## 1.4.0 — 2026-11-24
+
+### Minor changes
+
+- [5f0633b](https://github.com/posthog/posthog-rs/commit/5f0633b6536df22cf92df0c687c90d0eebbfcae1) Add persistent event delivery for stateful clients and report storage failures through `on_error`. — Thanks @dustinbyrne!
+
 ## 1.3.0 — 2026-11-20
 
 ### Minor changes
