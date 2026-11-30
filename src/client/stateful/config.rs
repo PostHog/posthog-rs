@@ -75,6 +75,8 @@ pub struct Config {
     pub preload_feature_flags: bool,
     /// Report completed single-flag lookups through `$feature_flag_called` by
     /// default. Individual lookups can override this; consent still applies.
+    /// Flag reads do not start or extend a session, so `$feature_flag_called`
+    /// attaches `$session_id` only if a session is already active.
     pub send_feature_flag_event: bool,
     /// Optional initial flags snapshot, replacing restored values before preload.
     /// Only true and nonempty variants are served. None preserves restored values;

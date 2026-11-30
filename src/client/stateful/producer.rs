@@ -458,6 +458,9 @@ impl Client {
             .and_then(|(_, token)| token)
     }
 
+    /// Report a flag read without starting or extending a session, so startup or
+    /// background flag checks do not open empty sessions before user activity.
+    /// When a session is already active, its `$session_id` is attached.
     pub(super) fn capture_flag_snapshot(
         &self,
         input: Capture,
