@@ -1236,9 +1236,21 @@ struct DependencyResults {
 }
 
 /// The flag keys a definition references, in its conditions and in the
-/// cohorts they use, that have a loaded definition. Cohorts can nest deeply,
-/// so they're walked without recursion.
-fn flag_references<'a>(flag: &FeatureFlag, ctx: &EvaluationContext<'a>) -> Vec<&'a str> {
+/// cohorts they use, that have a definition: a loaded one, or `root`, the flag
+/// being evaluated, which needn't be loaded. Cohorts can nest deeply, so
+/// they're walked without recursion.
+fn flag_references<'a>(
+    flag: &FeatureFlag,
+    root: &'a str,
+    ctx: &EvaluationContext<'a>,
+) -> Vec<&'a str> {
+    let known = |key: &str| -> Option<&'a str> {
+        if key == root {
+            Some(root)
+        } else {
+            ctx.flags.get_key_value(key).map(|(key, _)| key.as_str())
+        }
+    };
     let mut references = Vec::new();
     if !flag.active {
         return references;
@@ -1256,12 +1268,8 @@ fn flag_references<'a>(flag: &FeatureFlag, ctx: &EvaluationContext<'a>) -> Vec<&
 
     for condition in &flag.filters.groups {
         for property in &condition.properties {
-            if let Some((key, _)) = property
-                .key
-                .strip_prefix("$feature/")
-                .and_then(|key| ctx.flags.get_key_value(key))
-            {
-                references.push(key.as_str());
+            if let Some(key) = property.key.strip_prefix("$feature/").and_then(known) {
+                references.push(key);
             }
             if property.property_type.as_deref() == Some("cohort") {
                 add_cohort(cohort_id_to_string(&property.value), &mut pending);
@@ -1282,13 +1290,13 @@ fn flag_references<'a>(flag: &FeatureFlag, ctx: &EvaluationContext<'a>) -> Vec<&
                             object.get("value").and_then(cohort_id_to_string),
                             &mut pending,
                         );
-                    } else if let Some((key, _)) = object
+                    } else if let Some(key) = object
                         .get("key")
                         .and_then(|key| key.as_str())
                         .and_then(|key| key.strip_prefix("$feature/"))
-                        .and_then(|key| ctx.flags.get_key_value(key))
+                        .and_then(known)
                     {
-                        references.push(key.as_str());
+                        references.push(key);
                     }
                 }
             },
@@ -1302,13 +1310,13 @@ fn flag_references<'a>(flag: &FeatureFlag, ctx: &EvaluationContext<'a>) -> Vec<&
 /// service does. Cycles are found up front with Tarjan's algorithm, which
 /// also yields the dependencies-first order, so evaluation doesn't recurse and
 /// each flag is evaluated once.
-fn evaluate_dependencies(
-    flag: &FeatureFlag,
+fn evaluate_dependencies<'a>(
+    flag: &'a FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
-    ctx: &EvaluationContext,
+    ctx: &EvaluationContext<'a>,
     metadata: &DefinitionMetadataMap,
 ) -> DependencyResults {
-    let definition = |key: &str| -> &FeatureFlag {
+    let definition = |key: &str| -> &'a FeatureFlag {
         if key == flag.key {
             flag
         } else {
@@ -1317,20 +1325,20 @@ fn evaluate_dependencies(
     };
 
     // Iterative Tarjan over the flags reachable from `flag`.
-    let mut index_of: HashMap<&str, usize> = HashMap::new();
-    let mut low_link: HashMap<&str, usize> = HashMap::new();
-    let mut on_stack: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = Vec::new();
-    let mut order: Vec<&str> = Vec::new();
+    let mut index_of: HashMap<&'a str, usize> = HashMap::new();
+    let mut low_link: HashMap<&'a str, usize> = HashMap::new();
+    let mut on_stack: HashSet<&'a str> = HashSet::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    let mut order: Vec<&'a str> = Vec::new();
     let mut cyclic: HashSet<String> = HashSet::new();
-    let mut work: Vec<(&str, Vec<&str>, usize)> = Vec::new();
+    let mut work: Vec<(&'a str, Vec<&'a str>, usize)> = Vec::new();
 
-    let root: &str = &flag.key;
+    let root: &'a str = &flag.key;
     index_of.insert(root, 0);
     low_link.insert(root, 0);
     stack.push(root);
     on_stack.insert(root);
-    work.push((root, flag_references(flag, ctx), 0));
+    work.push((root, flag_references(flag, root, ctx), 0));
     let mut next_index = 1;
 
     while let Some((key, references, position)) = work.last_mut() {
@@ -1351,7 +1359,7 @@ fn evaluate_dependencies(
                 next_index += 1;
                 stack.push(reference);
                 on_stack.insert(reference);
-                let reference_references = flag_references(definition(reference), ctx);
+                let reference_references = flag_references(definition(reference), root, ctx);
                 work.push((reference, reference_references, 0));
             }
             continue;
@@ -7176,5 +7184,36 @@ mod tests {
         let error =
             context_flag(&flag, &HashMap::new(), &cohorts, &flags, &HashMap::new()).unwrap_err();
         assert_eq!(error.reason, UnresolvedFlagReason::MissingContext);
+    }
+
+    #[test]
+    fn a_cycle_through_a_root_missing_from_the_cache_is_found() {
+        let root = dependency_flag("a", &[&["b"]]);
+        let cohort_root = flag_with_groups(json!([{
+            "properties": [{"key": "id", "type": "cohort", "value": 7}],
+            "rollout_percentage": 100
+        }]));
+        let cohorts = cohort_7(json!([
+            {"key": "$feature/b", "type": "flag", "operator": "exact", "value": true}
+        ]));
+        let flags = HashMap::from([(
+            "b".to_string(),
+            dependency_flag("b", &[&["a", "first-seen-flag"]]),
+        )]);
+        for (flag, cohorts) in [(&root, HashMap::new()), (&cohort_root, cohorts)] {
+            let mut flags = flags.clone();
+            flags.insert(
+                "b".to_string(),
+                dependency_flag("b", &[&[flag.key.as_str()]]),
+            );
+            let error =
+                context_flag(flag, &HashMap::new(), &cohorts, &flags, &HashMap::new()).unwrap_err();
+            assert_eq!(
+                error.reason,
+                UnresolvedFlagReason::UnsupportedDefinition,
+                "{}",
+                flag.key
+            );
+        }
     }
 }
