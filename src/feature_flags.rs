@@ -1135,6 +1135,9 @@ pub(crate) fn match_flag_definition(
     ctx: &EvaluationContext,
     metadata: &DefinitionMetadataMap,
 ) -> Result<FlagValue, MatchError> {
+    if let Some(result) = metadata_result(flag, person_properties, metadata) {
+        return result;
+    }
     let dependencies = evaluate_dependencies(flag, person_properties, ctx, metadata);
     let scope = EvaluationScope {
         ctx,
