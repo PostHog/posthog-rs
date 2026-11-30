@@ -120,6 +120,8 @@ fn fill_person_profile_option(event: &mut crate::Event, process: bool) {
 #[non_exhaustive]
 pub enum CaptureOutcome {
     /// Admitted with this final event UUID; delivery and persistence are asynchronous.
+    /// With a persistent event store, an event whose background disk write fails is
+    /// reported through `on_error` and dropped.
     Accepted { uuid: Uuid },
     /// Configuration or local startup disabled the client.
     Disabled,
@@ -234,6 +236,9 @@ impl Producer {
             );
         }
         for (key, value) in &self.context {
+            if identity_event && key == "$process_person_profile" {
+                continue;
+            }
             event.insert_prop_default(key.clone(), value.clone());
         }
         if let Some(id) = session_id {

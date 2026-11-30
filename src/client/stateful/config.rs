@@ -18,8 +18,12 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// Out-of-range settings are clamped and an invalid host falls back to the
 /// default host, as in the other PostHog SDKs. A missing or invalid project
-/// token reports an initialization diagnostic and disables the client. Storage
-/// failures instead preserve enabled, memory-backed operation.
+/// token reports an initialization diagnostic and disables the client. Startup
+/// storage failures instead preserve enabled, memory-backed operation; once
+/// running with a persistent event store, an event whose disk write fails is
+/// reported through `on_error` and dropped even though `capture` returned
+/// [`CaptureOutcome::Accepted`](super::CaptureOutcome::Accepted), while
+/// client-state write failures keep live state in memory for retry.
 #[non_exhaustive]
 pub struct Config {
     /// Project token, trimmed during initialization. Never use a personal API key.
