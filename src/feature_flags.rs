@@ -1041,6 +1041,12 @@ pub fn match_feature_flag_with_context(
     match_flag_definition(flag, person_properties, ctx, &HashMap::new())
 }
 
+/// Referenced flags already evaluated with one evaluation context. Results that
+/// depend on the path that reached a flag are left out, so the cache can be
+/// shared by every flag evaluated with that context.
+#[derive(Default)]
+pub(crate) struct DependencyResults(RefCell<HashMap<String, Result<FlagValue, String>>>);
+
 /// [`match_feature_flag_with_context`] with the metadata of loaded definitions.
 pub(crate) fn match_flag_definition(
     flag: &FeatureFlag,
@@ -1048,12 +1054,29 @@ pub(crate) fn match_flag_definition(
     ctx: &EvaluationContext,
     metadata: &DefinitionMetadataMap,
 ) -> Result<FlagValue, InconclusiveMatchError> {
+    match_flag_definition_with_results(
+        flag,
+        person_properties,
+        ctx,
+        metadata,
+        &DependencyResults::default(),
+    )
+}
+
+/// [`match_flag_definition`] reusing the dependency results of other flags
+/// evaluated with the same `ctx` and `person_properties`.
+pub(crate) fn match_flag_definition_with_results(
+    flag: &FeatureFlag,
+    person_properties: &HashMap<String, serde_json::Value>,
+    ctx: &EvaluationContext,
+    metadata: &DefinitionMetadataMap,
+    dependency_results: &DependencyResults,
+) -> Result<FlagValue, InconclusiveMatchError> {
     let path = DependencyPath {
         flag_key: &flag.key,
         parent: None,
         depth: 0,
     };
-    let dependency_results = RefCell::new(HashMap::new());
     let path_failures = Cell::new(0);
     let dependency_evaluations = Cell::new(0);
     let scope = EvaluationScope {
@@ -1061,7 +1084,7 @@ pub(crate) fn match_flag_definition(
         person_properties,
         metadata,
         dependency_path: Some(&path),
-        dependency_results: &dependency_results,
+        dependency_results,
         path_failures: &path_failures,
         dependency_evaluations: &dependency_evaluations,
     };
@@ -1141,9 +1164,9 @@ struct EvaluationScope<'a> {
     dependency_path: Option<&'a DependencyPath<'a>>,
     /// Referenced flags already evaluated with this context, so a flag several
     /// filters depend on is evaluated once, as on the server.
-    dependency_results: &'a RefCell<HashMap<String, Result<FlagValue, String>>>,
-    /// Cycles and depth-limit failures found so far. They depend on the path
-    /// that reached a flag, so a result that met one isn't cached.
+    dependency_results: &'a DependencyResults,
+    /// Cycles, depth-limit and budget failures found so far. They depend on
+    /// how a flag was reached, so a result that met one isn't cached.
     path_failures: &'a Cell<usize>,
     /// Referenced flags evaluated so far in this call.
     dependency_evaluations: &'a Cell<usize>,
@@ -1293,7 +1316,7 @@ pub fn match_property_with_context(
         person_properties: properties,
         metadata: &HashMap::new(),
         dependency_path: None,
-        dependency_results: &RefCell::new(HashMap::new()),
+        dependency_results: &DependencyResults::default(),
         path_failures: &Cell::new(0),
         dependency_evaluations: &Cell::new(0),
     };
@@ -1652,7 +1675,7 @@ fn match_flag_dependency_property(
         return Ok(false);
     }
     let flag_key = property.key.as_str();
-    let cached = scope.dependency_results.borrow().get(flag_key).cloned();
+    let cached = scope.dependency_results.0.borrow().get(flag_key).cloned();
     let flag_value = match cached {
         Some(result) => result,
         None => {
@@ -1661,6 +1684,7 @@ fn match_flag_dependency_property(
             if scope.path_failures.get() == path_failures {
                 scope
                     .dependency_results
+                    .0
                     .borrow_mut()
                     .insert(flag_key.to_string(), result.clone());
             }
@@ -1689,6 +1713,7 @@ fn evaluate_dependency(
     }
     let evaluations = scope.dependency_evaluations.get() + 1;
     if evaluations > MAX_FLAG_DEPENDENCY_EVALUATIONS {
+        scope.path_failures.set(scope.path_failures.get() + 1);
         return Err(InconclusiveMatchError::new(&format!(
             "Evaluated more than {MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies"
         )));

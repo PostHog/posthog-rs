@@ -387,3 +387,59 @@ fn only_a_flag_filter_may_omit_its_value() {
     ));
     assert!(!parse(json!({"key": "plan", "operator": "exact"})));
 }
+
+// Bulk evaluation shares dependency results across flags. Only results that
+// didn't meet a cycle or a limit are shared, so every flag that resolves on its
+// own resolves to the same value in bulk, and every value bulk evaluation
+// returns is correct. A cached prerequisite can only shorten a chain that
+// exceeded the depth limit, making it resolvable as on the server.
+#[test]
+fn bulk_evaluation_only_adds_correct_results() {
+    let len = 150;
+    let mut flags = vec![
+        json!({"key": "flag-0", "active": true, "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}}),
+    ];
+    for i in 1..=len {
+        let previous = format!("flag-{}", i - 1);
+        flags.push(json!({"key": format!("flag-{i}"), "active": true, "filters": {"groups": [
+            {"properties": [wire(&previous, json!(true), json!([previous]))], "rollout_percentage": 100}
+        ]}}));
+    }
+    flags.push(
+        json!({"key": "cycle-a", "active": true, "filters": {"groups": [
+            {"properties": [wire("cycle-b", json!(true), json!([]))], "rollout_percentage": 100}
+        ]}}),
+    );
+    flags.push(
+        json!({"key": "cycle-b", "active": true, "filters": {"groups": [
+            {"properties": [wire("cycle-a", json!(true), json!([]))], "rollout_percentage": 100}
+        ]}}),
+    );
+    flags.push(json!({"key": "needs-plan", "active": true, "filters": {"groups": [
+        {"properties": [{"key": "plan", "type": "person", "operator": "exact", "value": "pro"}], "rollout_percentage": 100}
+    ]}}));
+    flags.push(json!({"key": "on-needs-plan", "active": true, "filters": {"groups": [
+        {"properties": [wire("needs-plan", json!(true), json!(["needs-plan"]))], "rollout_percentage": 100}
+    ]}}));
+    let response: LocalEvaluationResponse =
+        serde_json::from_value(json!({"flags": flags})).unwrap();
+    let cache = FlagCache::new();
+    cache.update(response);
+    let e = LocalEvaluator::new(cache);
+    let none = HashMap::new();
+    let bulk = e.evaluate_all_flags("user", &none, &HashMap::new(), &HashMap::new());
+    for (key, result) in &bulk {
+        let alone = e.evaluate_flag(key, "user", &none, &HashMap::new(), &HashMap::new());
+        if let Ok(alone) = alone {
+            assert_eq!(result.as_ref().ok(), alone.as_ref(), "{key}");
+        }
+        if key.starts_with("flag-") {
+            if let Ok(value) = result {
+                assert_eq!(value, &FlagValue::Boolean(true), "{key}");
+            }
+        }
+    }
+    for key in ["cycle-a", "cycle-b", "needs-plan", "on-needs-plan"] {
+        assert!(bulk[key].is_err(), "{}", key);
+    }
+}
