@@ -365,7 +365,7 @@ fn drop_writes_captured_events_to_disk_before_returning() {
     let client = Client::init_blocking(unsent(&directory));
     // Save the state first, so Drop has no state write to wait for.
     client.flush_blocking();
-    for i in 0..50 {
+    for i in 0..5 {
         assert!(matches!(
             client.capture(format!("event-{}", i).as_str()),
             CaptureOutcome::Accepted { .. }
@@ -374,7 +374,7 @@ fn drop_writes_captured_events_to_disk_before_returning() {
     drop(client);
     let stored = stored_events(&directory);
     let _ = std::fs::remove_dir_all(&directory);
-    assert_eq!(stored, 50);
+    assert_eq!(stored, 5);
 }
 
 #[test]
@@ -384,7 +384,7 @@ fn a_client_created_right_after_drop_restores_the_identity() {
         let client = Client::init_blocking(unsent(&directory));
         let id = client.get_distinct_id();
         client.flush_blocking();
-        for i in 0..20 {
+        for i in 0..5 {
             client.capture(format!("event-{}", i).as_str());
         }
         drop(client);

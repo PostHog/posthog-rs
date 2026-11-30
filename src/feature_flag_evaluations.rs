@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::feature_flags::FlagValue;
+use crate::feature_flags::{FlagValue, UnresolvedFlagReason};
 
 /// One evaluated flag inside a [`FeatureFlagEvaluations`] snapshot.
 ///
@@ -146,6 +146,7 @@ pub struct FeatureFlagEvaluations {
     host: Arc<dyn FeatureFlagEvaluationsHost>,
     distinct_id: String,
     flags: HashMap<String, EvaluatedFlagRecord>,
+    unresolved: HashMap<String, UnresolvedFlagReason>,
     groups: HashMap<String, String>,
     disable_geoip: Option<bool>,
     request_id: Option<String>,
@@ -173,6 +174,7 @@ impl FeatureFlagEvaluations {
             host,
             distinct_id,
             flags,
+            unresolved: HashMap::new(),
             groups,
             disable_geoip,
             request_id,
@@ -182,6 +184,17 @@ impl FeatureFlagEvaluations {
             accessed: Mutex::new(HashSet::new()),
             request_context: crate::RequestContext::current().unwrap_or_default(),
         }
+    }
+
+    /// Attach the flags local evaluation left without a value. Keys that hold a
+    /// value are ignored.
+    pub(crate) fn with_unresolved(
+        mut self,
+        mut unresolved: HashMap<String, UnresolvedFlagReason>,
+    ) -> Self {
+        unresolved.retain(|key, _| !self.flags.contains_key(key));
+        self.unresolved = unresolved;
+        self
     }
 
     /// Construct an empty snapshot used when evaluation is skipped.
@@ -250,6 +263,28 @@ impl FeatureFlagEvaluations {
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.flags.keys().cloned().collect()
+    }
+
+    /// Flags that have a loaded local definition but no value, each with the
+    /// reason local evaluation couldn't resolve it.
+    ///
+    /// A flag is listed when it was in the requested keys (or every loaded
+    /// flag, without [`EvaluateFlagsOptions::flag_keys`]), local evaluation was
+    /// inconclusive, and no remote `/flags` value filled the gap, for example
+    /// with [`EvaluateFlagsOptions::only_evaluate_locally`]. A key without a
+    /// local definition is never listed.
+    ///
+    /// Listed flags are not in [`keys`](Self::keys) and don't change any
+    /// accessor's result. Reading one with [`is_enabled`](Self::is_enabled) or
+    /// [`get_flag`](Self::get_flag) reports `local_evaluation_inconclusive`
+    /// instead of `flag_missing`.
+    ///
+    /// Reading this map makes no request, doesn't count as an access and fires
+    /// no event. Snapshots returned by [`only`](Self::only) and
+    /// [`only_accessed`](Self::only_accessed) have no entries.
+    #[must_use]
+    pub fn unresolved_flags(&self) -> &HashMap<String, UnresolvedFlagReason> {
+        &self.unresolved
     }
 
     /// A clone of the snapshot containing only flags whose values were read via
@@ -328,6 +363,7 @@ impl FeatureFlagEvaluations {
             host: Arc::clone(&self.host),
             distinct_id: self.distinct_id.clone(),
             flags,
+            unresolved: HashMap::new(),
             groups: self.groups.clone(),
             disable_geoip: self.disable_geoip,
             request_id: self.request_id.clone(),
@@ -361,7 +397,9 @@ impl FeatureFlagEvaluations {
             self.evaluated_at,
             self.errors_while_computing,
             self.quota_limited,
-            false,
+            self.unresolved
+                .contains_key(key)
+                .then_some("local_evaluation_inconclusive"),
         );
 
         // Minimize iff the gate pinned on this flag's record is on AND the flag
@@ -394,7 +432,7 @@ pub(crate) fn flag_called_properties(
     evaluated_at: Option<i64>,
     errors_while_computing: bool,
     quota_limited: bool,
-    failed: bool,
+    per_flag_error: Option<&str>,
 ) -> HashMap<String, Value> {
     let mut props: HashMap<String, Value> = HashMap::new();
     props.insert("$feature_flag".into(), json!(key));
@@ -448,9 +486,8 @@ pub(crate) fn flag_called_properties(
 
     // Comma-joined `$feature_flag_error` matching the single-flag path's
     // granularity: response-level errors (errors-while-computing,
-    // quota-limited) combine with per-flag errors (evaluation-failed or
-    // flag-missing) so consumers can filter by type. A flag whose record
-    // failed has no value but is not missing.
+    // quota-limited) combine with per-flag errors (local-evaluation-inconclusive,
+    // evaluation-failed, or flag-missing) so consumers can filter by type.
     let mut errors: Vec<&str> = Vec::new();
     if errors_while_computing {
         errors.push("errors_while_computing_flags");
@@ -458,12 +495,10 @@ pub(crate) fn flag_called_properties(
     if quota_limited {
         errors.push("quota_limited");
     }
-    if flag.is_none() {
-        errors.push(if failed {
-            "evaluation_failed"
-        } else {
-            "flag_missing"
-        });
+    if let Some(error) = per_flag_error {
+        errors.push(error);
+    } else if flag.is_none() {
+        errors.push("flag_missing");
     }
     if !errors.is_empty() {
         props.insert("$feature_flag_error".into(), json!(errors.join(",")));
@@ -477,6 +512,7 @@ impl std::fmt::Debug for FeatureFlagEvaluations {
         f.debug_struct("FeatureFlagEvaluations")
             .field("distinct_id", &self.distinct_id)
             .field("flags", &self.flags)
+            .field("unresolved", &self.unresolved)
             .field("groups", &self.groups)
             .field("disable_geoip", &self.disable_geoip)
             .field("request_id", &self.request_id)
@@ -961,5 +997,63 @@ mod tests {
         assert_eq!(props.get("$feature/gamma"), Some(&json!(true)));
         let active = props.get("$active_feature_flags").unwrap();
         assert_eq!(active, &json!(["alpha", "gamma"]));
+    }
+
+    #[test]
+    fn unresolved_flags_report_inconclusive_without_changing_reads() {
+        let host = Arc::new(RecordingHost::default());
+        let snap = build(
+            Arc::clone(&host) as Arc<dyn FeatureFlagEvaluationsHost>,
+            "u1",
+        )
+        .with_unresolved(HashMap::from([
+            (
+                "checkout".to_string(),
+                UnresolvedFlagReason::ExperienceContinuity,
+            ),
+            ("alpha".to_string(), UnresolvedFlagReason::MissingContext),
+        ]));
+
+        assert_eq!(
+            snap.unresolved_flags(),
+            &HashMap::from([(
+                "checkout".to_string(),
+                UnresolvedFlagReason::ExperienceContinuity
+            )])
+        );
+        assert!(host.captured.lock().unwrap().is_empty());
+        assert!(snap.only_accessed().keys().is_empty());
+        assert!(!snap.keys().contains(&"checkout".to_string()));
+        assert!(!snap.event_properties().contains_key("$feature/checkout"));
+
+        assert!(!snap.is_enabled("checkout"));
+        assert!(snap.get_flag("typo").is_none());
+        let captured = host.captured.lock().unwrap();
+        assert_eq!(
+            captured[0].properties.get("$feature_flag_error"),
+            Some(&json!("local_evaluation_inconclusive"))
+        );
+        assert_eq!(
+            captured[1].properties.get("$feature_flag_error"),
+            Some(&json!("flag_missing"))
+        );
+    }
+
+    #[test]
+    fn filtered_snapshots_carry_no_unresolved_flags() {
+        let host = Arc::new(RecordingHost::default());
+        let snap = build(host as Arc<dyn FeatureFlagEvaluationsHost>, "u1").with_unresolved(
+            HashMap::from([(
+                "checkout".to_string(),
+                UnresolvedFlagReason::ExperienceContinuity,
+            )]),
+        );
+        let _ = snap.is_enabled("checkout");
+
+        assert!(snap
+            .only(&["alpha", "checkout"])
+            .unresolved_flags()
+            .is_empty());
+        assert!(snap.only_accessed().unresolved_flags().is_empty());
     }
 }
