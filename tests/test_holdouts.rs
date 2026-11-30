@@ -408,7 +408,7 @@ fn bulk_and_dependency_evaluation_see_the_holdout_variant() {
             "key": "dependent",
             "active": true,
             "filters": {"groups": [{
-                "properties": [{"key": "$feature/checkout", "value": value, "operator": "exact", "type": "flag"}],
+                "properties": [{"key": "checkout", "type": "flag", "value": value, "operator": "flag_evaluates_to", "dependency_chain": ["checkout"]}],
                 "rollout_percentage": 100.0
             }]}
         })

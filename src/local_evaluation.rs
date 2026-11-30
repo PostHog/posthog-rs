@@ -1,8 +1,9 @@
 use crate::client::{apply_on_error_hooks, OnErrorHook, SdkIdentity};
 use crate::feature_flags::{
-    match_feature_flag_with_version, match_flag_definition, metadata_result, person_bucketing_id,
-    resolve_device_id, CohortDefinition, DefinitionMetadata, DefinitionMetadataMap,
-    EvaluationContext, FeatureFlag, FlagValue, InconclusiveMatchError, WireFlag,
+    match_feature_flag_with_version, match_flag_definition, match_flag_definition_with_results,
+    metadata_result, person_bucketing_id, resolve_device_id, CohortDefinition, DefinitionMetadata,
+    DefinitionMetadataMap, DependencyResults, EvaluationContext, FeatureFlag, FlagValue,
+    InconclusiveMatchError, WireFlag,
 };
 use crate::{Error, LocalEvaluationFailure, PostHogError};
 use reqwest::header::{HeaderMap, ETAG, IF_NONE_MATCH, USER_AGENT};
@@ -1212,13 +1213,16 @@ impl LocalEvaluator {
         };
 
         let device_id = resolve_device_id(device_id, person_properties);
+        // Every flag shares the context, so a prerequisite is evaluated once for the whole pass.
+        let dependency_results = DependencyResults::new(snapshot.flags.len());
         for flag in snapshot.flags.values() {
-            let result = match_flag_definition(
+            let result = match_flag_definition_with_results(
                 flag,
                 person_properties,
                 &ctx,
                 &snapshot.flag_metadata,
                 device_id,
+                &dependency_results,
             );
             let payload = result
                 .as_ref()
@@ -1712,9 +1716,11 @@ mod tests {
                     "active": true,
                     "filters": {"groups": [{
                         "properties": [{
-                            "key": "$feature/device-parent",
+                            "key": "device-parent",
+                            "type": "flag",
                             "value": true,
-                            "operator": "exact"
+                            "operator": "flag_evaluates_to",
+                            "dependency_chain": ["device-parent"]
                         }],
                         "rollout_percentage": 100
                     }]}
