@@ -1191,7 +1191,7 @@ impl LocalEvaluator {
         };
 
         // Every flag shares the context, so a prerequisite is evaluated once for the whole pass.
-        let dependency_results = DependencyResults::default();
+        let dependency_results = DependencyResults::new(snapshot.flags.len());
         for flag in snapshot.flags.values() {
             let result = match_flag_definition_with_results(
                 flag,

@@ -1043,9 +1043,32 @@ pub fn match_feature_flag_with_context(
 
 /// Referenced flags already evaluated with one evaluation context. Results that
 /// depend on the path that reached a flag are left out, so the cache can be
-/// shared by every flag evaluated with that context.
-#[derive(Default)]
-pub(crate) struct DependencyResults(RefCell<HashMap<String, Result<FlagValue, String>>>);
+/// shared by every flag evaluated with that context. The evaluation budget is
+/// shared too, so a bulk pass can't spend it once per flag.
+pub(crate) struct DependencyResults {
+    results: RefCell<HashMap<String, Result<FlagValue, String>>>,
+    evaluations: Cell<usize>,
+    max_evaluations: usize,
+}
+
+impl DependencyResults {
+    /// For evaluating `flag_count` flags with one context. Each flag is
+    /// evaluated at most once as a dependency unless a path to it fails, so
+    /// the budget only runs out on cycles or over-deep chains.
+    pub(crate) fn new(flag_count: usize) -> Self {
+        Self {
+            results: RefCell::default(),
+            evaluations: Cell::new(0),
+            max_evaluations: MAX_FLAG_DEPENDENCY_EVALUATIONS.saturating_add(flag_count),
+        }
+    }
+}
+
+impl Default for DependencyResults {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
 
 /// [`match_feature_flag_with_context`] with the metadata of loaded definitions.
 pub(crate) fn match_flag_definition(
@@ -1078,7 +1101,6 @@ pub(crate) fn match_flag_definition_with_results(
         depth: 0,
     };
     let path_failures = Cell::new(0);
-    let dependency_evaluations = Cell::new(0);
     let scope = EvaluationScope {
         ctx,
         person_properties,
@@ -1086,7 +1108,6 @@ pub(crate) fn match_flag_definition_with_results(
         dependency_path: Some(&path),
         dependency_results,
         path_failures: &path_failures,
-        dependency_evaluations: &dependency_evaluations,
     };
     evaluate_flag_in_scope(flag, scope)
 }
@@ -1168,8 +1189,6 @@ struct EvaluationScope<'a> {
     /// Cycles, depth-limit and budget failures found so far. They depend on
     /// how a flag was reached, so a result that met one isn't cached.
     path_failures: &'a Cell<usize>,
-    /// Referenced flags evaluated so far in this call.
-    dependency_evaluations: &'a Cell<usize>,
 }
 
 /// Deeper chains are inconclusive, so a long chain can't exhaust the stack.
@@ -1177,7 +1196,8 @@ const MAX_FLAG_DEPENDENCY_DEPTH: usize = 100;
 
 /// Each referenced flag is evaluated once per call unless a path to it fails,
 /// so only a cycle or an over-deep chain repeats work. Past this many
-/// evaluations the flag is inconclusive instead of stalling the caller.
+/// evaluations, plus one per flag in a bulk pass, the remaining flags are
+/// inconclusive instead of stalling the caller.
 const MAX_FLAG_DEPENDENCY_EVALUATIONS: usize = 10_000;
 
 /// One flag on the path of dependencies being resolved, linked to the flag
@@ -1318,7 +1338,6 @@ pub fn match_property_with_context(
         dependency_path: None,
         dependency_results: &DependencyResults::default(),
         path_failures: &Cell::new(0),
-        dependency_evaluations: &Cell::new(0),
     };
     match_property_in_scope(property, properties, scope)
 }
@@ -1675,7 +1694,12 @@ fn match_flag_dependency_property(
         return Ok(false);
     }
     let flag_key = property.key.as_str();
-    let cached = scope.dependency_results.0.borrow().get(flag_key).cloned();
+    let cached = scope
+        .dependency_results
+        .results
+        .borrow()
+        .get(flag_key)
+        .cloned();
     let flag_value = match cached {
         Some(result) => result,
         None => {
@@ -1684,7 +1708,7 @@ fn match_flag_dependency_property(
             if scope.path_failures.get() == path_failures {
                 scope
                     .dependency_results
-                    .0
+                    .results
                     .borrow_mut()
                     .insert(flag_key.to_string(), result.clone());
             }
@@ -1711,14 +1735,16 @@ fn evaluate_dependency(
             "Circular dependency detected for flag '{flag_key}'"
         )));
     }
-    let evaluations = scope.dependency_evaluations.get() + 1;
-    if evaluations > MAX_FLAG_DEPENDENCY_EVALUATIONS {
+    let budget = scope.dependency_results;
+    let evaluations = budget.evaluations.get() + 1;
+    if evaluations > budget.max_evaluations {
         scope.path_failures.set(scope.path_failures.get() + 1);
         return Err(InconclusiveMatchError::new(&format!(
-            "Evaluated more than {MAX_FLAG_DEPENDENCY_EVALUATIONS} flag dependencies"
+            "Evaluated more than {} flag dependencies",
+            budget.max_evaluations
         )));
     }
-    scope.dependency_evaluations.set(evaluations);
+    budget.evaluations.set(evaluations);
     let depth = scope.dependency_path.map_or(0, |path| path.depth + 1);
     if depth > MAX_FLAG_DEPENDENCY_DEPTH {
         scope.path_failures.set(scope.path_failures.get() + 1);

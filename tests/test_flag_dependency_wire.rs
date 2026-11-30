@@ -443,3 +443,31 @@ fn bulk_evaluation_only_adds_correct_results() {
         assert!(bulk[key].is_err(), "{}", key);
     }
 }
+
+// Results that met a cycle aren't shared, so without a budget across the bulk
+// pass, every flag in a branching ring would spend its own full allowance.
+#[test]
+fn a_branching_ring_is_bounded_across_bulk_evaluation() {
+    let len = 128;
+    let mut flags = Vec::new();
+    for i in 0..len {
+        let next = format!("flag-{}", (i + 1) % len);
+        let condition =
+            json!({"properties": [wire(&next, json!(true), json!([]))], "rollout_percentage": 100});
+        flags.push(json!({"key": format!("flag-{i}"), "active": true, "filters": {"groups": [condition.clone(), condition]}}));
+    }
+    let response: LocalEvaluationResponse =
+        serde_json::from_value(json!({"flags": flags})).unwrap();
+    let cache = FlagCache::new();
+    cache.update(response);
+    let e = LocalEvaluator::new(cache);
+    let started = std::time::Instant::now();
+    let results = e.evaluate_all_flags("user", &HashMap::new(), &HashMap::new(), &HashMap::new());
+    let elapsed = started.elapsed();
+    assert!(results.values().all(Result::is_err));
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "{:?}",
+        elapsed
+    );
+}
