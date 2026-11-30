@@ -1645,6 +1645,35 @@ mod tests {
         }
 
         #[test]
+        fn a_missing_device_id_reads_the_condition_filters_first() {
+            let evaluator = evaluator(json!([{
+                "key": "device-flag",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {"groups": [{
+                    "properties": [{"key": "plan", "value": "pro", "operator": "exact", "type": "person"}],
+                    "rollout_percentage": 50
+                }]}
+            }]));
+
+            let mut free = Inputs::new("user-1", None);
+            free.person_properties
+                .insert("plan".to_string(), json!("free"));
+            let excluded = evaluate(&evaluator, "device-flag", &free);
+            assert!(
+                matches!(excluded, Ok(FlagValue::Boolean(false))),
+                "{:?}",
+                excluded
+            );
+
+            let mut pro = Inputs::new("user-1", None);
+            pro.person_properties
+                .insert("plan".to_string(), json!("pro"));
+            let missing = evaluate(&evaluator, "device-flag", &pro);
+            assert!(missing.is_err(), "{:?}", missing);
+        }
+
+        #[test]
         fn a_person_condition_the_hash_cannot_change_resolves_without_a_device_id() {
             let evaluator = evaluator(json!([
                 rollout_flag(json!("device_id"), 100.0),

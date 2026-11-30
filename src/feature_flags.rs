@@ -919,6 +919,11 @@ enum ConditionTarget<'a> {
     /// Required group properties not provided — try other conditions, surface
     /// inconclusive if nothing else matches.
     Inconclusive,
+    /// A person condition of a device-bucketed flag whose hash needs the
+    /// missing device ID. Its filters are still read, so a mismatch decides it.
+    MissingDeviceId {
+        properties: &'a HashMap<String, serde_json::Value>,
+    },
 }
 
 /// Resolve effective bucketing id and properties for a single condition based on
@@ -950,7 +955,9 @@ fn resolve_condition_target<'a>(
             // Hashing the distinct ID instead could disagree with the flags
             // service, so only a condition the hash can't decide is evaluated.
             None if condition_needs_bucketing_hash(flag, condition) => {
-                ConditionTarget::Inconclusive
+                ConditionTarget::MissingDeviceId {
+                    properties: person_properties,
+                }
             }
             None => ConditionTarget::Use {
                 bucketing: String::new(),
@@ -1124,6 +1131,33 @@ enum ConditionMatch {
     OutOfRolloutBound,
 }
 
+/// Whether every filter of the condition matches. Filters in a condition have
+/// no defined order, so an inconclusive filter doesn't stop the loop: a later
+/// filter can still rule the condition out.
+fn condition_filters_match<F>(
+    condition: &FeatureFlagCondition,
+    properties: &HashMap<String, serde_json::Value>,
+    property_matcher: &F,
+) -> Result<bool, InconclusiveMatchError>
+where
+    F: Fn(&Property, &HashMap<String, serde_json::Value>) -> Result<bool, InconclusiveMatchError>,
+{
+    let mut inconclusive = None;
+    for prop in &condition.properties {
+        match property_matcher(prop, properties) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(err) => {
+                inconclusive.get_or_insert(err);
+            }
+        }
+    }
+    match inconclusive {
+        Some(err) => Err(err),
+        None => Ok(true),
+    }
+}
+
 fn is_condition_match<F>(
     flag: &FeatureFlag,
     bucketing_id: &str,
@@ -1136,20 +1170,8 @@ where
 {
     // Check properties first. The caller supplies either the basic matcher or
     // the context-aware matcher; rollout handling remains identical.
-    // Filters in a condition have no defined order, so an inconclusive filter
-    // doesn't stop the loop: a later filter can still rule the condition out.
-    let mut inconclusive = None;
-    for prop in &condition.properties {
-        match property_matcher(prop, properties) {
-            Ok(true) => {}
-            Ok(false) => return Ok(ConditionMatch::NoMatch),
-            Err(err) => {
-                inconclusive.get_or_insert(err);
-            }
-        }
-    }
-    if let Some(err) = inconclusive {
-        return Err(err);
+    if !condition_filters_match(condition, properties, property_matcher)? {
+        return Ok(ConditionMatch::NoMatch);
     }
 
     // If all properties match (or no properties), check rollout percentage
@@ -1475,6 +1497,15 @@ where
             } => (bucketing, properties),
             ConditionTarget::Skip => continue,
             ConditionTarget::Inconclusive => {
+                is_inconclusive = true;
+                continue;
+            }
+            ConditionTarget::MissingDeviceId { properties } => {
+                // Only a filter mismatch decides it; otherwise the hash needs the device ID.
+                if let Ok(false) = condition_filters_match(condition, properties, &property_matcher)
+                {
+                    continue;
+                }
                 is_inconclusive = true;
                 continue;
             }
