@@ -2,7 +2,8 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
@@ -304,13 +305,16 @@ impl fmt::Display for InconclusiveMatchError {
 impl std::error::Error for InconclusiveMatchError {}
 
 /// [`InconclusiveMatchError`] with the reason the snapshot reports.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct MatchError {
     pub(crate) message: String,
     pub(crate) reason: UnresolvedFlagReason,
-    /// Set when every cause of the failure is context a dependency check
-    /// evaluates the dependency without, so passing more context can't fix it.
-    dropped_context: bool,
+    /// Flags still being evaluated that a dependency cycle leads back to. A
+    /// flag between one of them and the cycle is on the cycle, so its own
+    /// definition is unsupported. A flag above it only depends on the cycle.
+    cycle_starts: BTreeSet<String>,
+    /// A dependency chain was too deep or too large to evaluate locally.
+    dependency_limit: bool,
 }
 
 impl MatchError {
@@ -322,12 +326,19 @@ impl MatchError {
         Self {
             message: message.to_string(),
             reason,
-            dropped_context: false,
+            cycle_starts: BTreeSet::new(),
+            dependency_limit: false,
         }
     }
 
     fn missing_context(message: &str) -> Self {
         Self::with_reason(message, UnresolvedFlagReason::MissingContext)
+    }
+
+    /// Keep the dependency failures of `other`, which this error is chosen over.
+    fn absorb_dependency_failures(&mut self, other: &MatchError) {
+        self.cycle_starts.extend(other.cycle_starts.iter().cloned());
+        self.dependency_limit |= other.dependency_limit;
     }
 }
 
@@ -520,7 +531,8 @@ pub struct FeatureFlagCondition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "RawProperty")]
 pub struct Property {
-    /// The property key to match (e.g., "email", "country", "$feature/other-flag")
+    /// The property key to match (e.g., "email", "country"). For a flag
+    /// dependency (`type = "flag"`), the key of the referenced flag.
     pub key: String,
     /// The value to compare against. The presence operators (`"is_set"` and
     /// `"is_not_set"`) never read it, and the API may omit it for them; it
@@ -533,8 +545,9 @@ pub struct Property {
     /// `"is_not_set"`, `"is_date_before"`, `"is_date_after"`, and the
     /// `"semver_*"` operators used by PostHog version targeting.
     pub operator: String,
-    /// Property type. Use `Some("cohort")` for cohort membership checks; flag
-    /// dependency checks use a property key that starts with `$feature/`.
+    /// Property type. Use `Some("cohort")` for cohort membership checks and
+    /// `Some("flag")` with the `"flag_evaluates_to"` operator for flag
+    /// dependency checks.
     #[serde(rename = "type")]
     pub property_type: Option<String>,
 }
@@ -564,6 +577,8 @@ impl std::convert::TryFrom<RawProperty> for Property {
             None if matches!(raw.operator.as_str(), "is_set" | "is_not_set") => {
                 serde_json::Value::Null
             }
+            // A flag dependency without a value never matches, as on the server.
+            None if raw.property_type.as_deref() == Some("flag") => serde_json::Value::Null,
             // Any other operator compares against the value, so a filter
             // without one must not be read as a comparison against null.
             None => return Err("missing field `value`"),
@@ -1132,6 +1147,35 @@ pub fn match_feature_flag_with_context(
     match_flag_definition(flag, person_properties, ctx, &HashMap::new()).map_err(Into::into)
 }
 
+/// Referenced flags already evaluated with one evaluation context. Results that
+/// depend on the path that reached a flag are left out, so the cache can be
+/// shared by every flag evaluated with that context. The evaluation budget is
+/// shared too, so a bulk pass can't spend it once per flag.
+pub(crate) struct DependencyResults {
+    results: RefCell<HashMap<String, Result<FlagValue, MatchError>>>,
+    evaluations: Cell<usize>,
+    max_evaluations: usize,
+}
+
+impl DependencyResults {
+    /// For evaluating `flag_count` flags with one context. Each flag is
+    /// evaluated at most once as a dependency unless a path to it fails, so
+    /// the budget only runs out on cycles or over-deep chains.
+    pub(crate) fn new(flag_count: usize) -> Self {
+        Self {
+            results: RefCell::default(),
+            evaluations: Cell::new(0),
+            max_evaluations: MAX_FLAG_DEPENDENCY_EVALUATIONS.saturating_add(flag_count),
+        }
+    }
+}
+
+impl Default for DependencyResults {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 /// [`match_feature_flag_with_context`] with the metadata of loaded definitions.
 pub(crate) fn match_flag_definition(
     flag: &FeatureFlag,
@@ -1139,14 +1183,54 @@ pub(crate) fn match_flag_definition(
     ctx: &EvaluationContext,
     metadata: &DefinitionMetadataMap,
 ) -> Result<FlagValue, MatchError> {
-    if let Some(result) = metadata_result(flag, person_properties, metadata) {
-        return result;
-    }
+    match_flag_definition_with_results(
+        flag,
+        person_properties,
+        ctx,
+        metadata,
+        &DependencyResults::default(),
+    )
+}
+
+/// [`match_flag_definition`] reusing the dependency results of other flags
+/// evaluated with the same `ctx` and `person_properties`.
+pub(crate) fn match_flag_definition_with_results(
+    flag: &FeatureFlag,
+    person_properties: &HashMap<String, serde_json::Value>,
+    ctx: &EvaluationContext,
+    metadata: &DefinitionMetadataMap,
+    dependency_results: &DependencyResults,
+) -> Result<FlagValue, MatchError> {
+    let path = DependencyPath {
+        flag_key: &flag.key,
+        parent: None,
+        depth: 0,
+    };
+    let path_failures = Cell::new(0);
     let scope = EvaluationScope {
         ctx,
         person_properties,
         metadata,
+        dependency_path: Some(&path),
+        dependency_results,
+        path_failures: &path_failures,
     };
+    evaluate_flag_in_scope(flag, scope)
+}
+
+fn evaluate_flag_in_scope(
+    flag: &FeatureFlag,
+    scope: EvaluationScope,
+) -> Result<FlagValue, MatchError> {
+    let EvaluationScope {
+        ctx,
+        person_properties,
+        metadata,
+        ..
+    } = scope;
+    if let Some(result) = metadata_result(flag, person_properties, metadata) {
+        return result;
+    }
     evaluate_feature_flag(
         flag,
         ctx.distinct_id,
@@ -1204,6 +1288,44 @@ struct EvaluationScope<'a> {
     /// The person's properties, also where the condition targets a group.
     person_properties: &'a HashMap<String, serde_json::Value>,
     metadata: &'a DefinitionMetadataMap,
+    /// The flag dependencies being resolved above this evaluation.
+    dependency_path: Option<&'a DependencyPath<'a>>,
+    /// Referenced flags already evaluated with this context, so a flag several
+    /// filters depend on is evaluated once, as on the server.
+    dependency_results: &'a DependencyResults,
+    /// Cycles, depth-limit and budget failures found so far. They depend on
+    /// how a flag was reached, so a result that met one isn't cached.
+    path_failures: &'a Cell<usize>,
+}
+
+/// Deeper chains are inconclusive, so a long chain can't exhaust the stack.
+const MAX_FLAG_DEPENDENCY_DEPTH: usize = 100;
+
+/// Each referenced flag is evaluated once per call unless a path to it fails,
+/// so only a cycle or an over-deep chain repeats work. Past this many
+/// evaluations, plus one per flag in a bulk pass, the remaining flags are
+/// inconclusive instead of stalling the caller.
+const MAX_FLAG_DEPENDENCY_EVALUATIONS: usize = 10_000;
+
+/// One flag on the path of dependencies being resolved, linked to the flag
+/// that depends on it.
+struct DependencyPath<'a> {
+    flag_key: &'a str,
+    parent: Option<&'a DependencyPath<'a>>,
+    depth: usize,
+}
+
+impl DependencyPath<'_> {
+    fn contains(&self, flag_key: &str) -> bool {
+        let mut path = Some(self);
+        while let Some(current) = path {
+            if current.flag_key == flag_key {
+                return true;
+            }
+            path = current.parent;
+        }
+        false
+    }
 }
 
 /// Shared feature flag evaluation engine. Public entry points differ only in
@@ -1228,7 +1350,8 @@ where
     let flag_aggregation = flag.filters.aggregation_group_type_index;
 
     let mut inconclusive_reason: Option<UnresolvedFlagReason> = None;
-    let mut all_dropped_context = true;
+    // The dependency failures of the conditions that stayed inconclusive.
+    let mut dependency_failures = MatchError::new("");
 
     for condition in &flag.filters.groups {
         let (effective_bucketing, effective_properties) = match resolve_condition_target(
@@ -1251,22 +1374,24 @@ where
                 // or an unresolved dependency.
                 let no_properties = HashMap::new();
                 let mut reason = UnresolvedFlagReason::MissingContext;
+                let mut condition_failures = MatchError::new("");
                 for property in &condition.properties {
                     match property_matcher(property, &no_properties) {
                         Ok(false) => {
                             // A false filter rules the condition out, so its
                             // other filters don't contribute a cause.
                             reason = UnresolvedFlagReason::MissingContext;
+                            condition_failures = MatchError::new("");
                             break;
                         }
                         Ok(true) => {}
                         Err(error) => {
-                            reason = UnresolvedFlagReason::pick(Some(reason), error.reason)
+                            reason = UnresolvedFlagReason::pick(Some(reason), error.reason);
+                            condition_failures.absorb_dependency_failures(&error);
                         }
                     }
                 }
-                // The caller didn't pass these group properties.
-                all_dropped_context = false;
+                dependency_failures.absorb_dependency_failures(&condition_failures);
                 inconclusive_reason = Some(UnresolvedFlagReason::pick(inconclusive_reason, reason));
                 continue;
             }
@@ -1312,7 +1437,7 @@ where
             Err(err) => {
                 inconclusive_reason =
                     Some(UnresolvedFlagReason::pick(inconclusive_reason, err.reason));
-                all_dropped_context &= err.dropped_context;
+                dependency_failures.absorb_dependency_failures(&err);
             }
         }
     }
@@ -1322,7 +1447,7 @@ where
             "Can't determine if feature flag is enabled or not with given properties",
             reason,
         );
-        error.dropped_context = all_dropped_context;
+        error.absorb_dependency_failures(&dependency_failures);
         return Err(error);
     }
 
@@ -1333,22 +1458,21 @@ fn keep_higher_precedence(current: Option<MatchError>, new: MatchError) -> Match
     let Some(current) = current else {
         return new;
     };
-    let dropped_context = current.dropped_context && new.dropped_context;
-    let mut kept = if UnresolvedFlagReason::pick(Some(current.reason), new.reason) == current.reason
-    {
-        current
-    } else {
-        new
-    };
-    kept.dropped_context = dropped_context;
+    let (mut kept, other) =
+        if UnresolvedFlagReason::pick(Some(current.reason), new.reason) == current.reason {
+            (current, new)
+        } else {
+            (new, current)
+        };
+    kept.absorb_dependency_failures(&other);
     kept
 }
 
 /// Match a property with additional context for cohorts and flag dependencies.
 ///
 /// Use this when evaluating local feature flag conditions that can reference
-/// cohort membership (`type = "cohort"`) or another feature flag via
-/// `$feature/<flag-key>`.
+/// cohort membership (`type = "cohort"`) or another feature flag
+/// (`type = "flag"`).
 ///
 /// # Errors
 ///
@@ -1364,6 +1488,9 @@ pub fn match_property_with_context(
         // Not read without metadata.
         person_properties: properties,
         metadata: &HashMap::new(),
+        dependency_path: None,
+        dependency_results: &DependencyResults::default(),
+        path_failures: &Cell::new(0),
     };
     match_property_in_scope(property, properties, scope).map_err(Into::into)
 }
@@ -1373,18 +1500,36 @@ fn match_property_in_scope(
     properties: &HashMap<String, serde_json::Value>,
     scope: EvaluationScope,
 ) -> Result<bool, MatchError> {
-    // Check if this is a cohort membership check
-    if property.property_type.as_deref() == Some("cohort") {
-        return match_cohort_property(property, properties, scope);
+    match property.property_type.as_deref() {
+        Some("cohort") => match_cohort_property(property, properties, scope),
+        Some("flag") => match_flag_dependency_property(property, scope),
+        // Use the same snapshot version for direct and recursive cohort leaves.
+        _ => match_property_with_version(property, properties, scope.ctx.property_matching_version),
     }
+}
 
-    // Check if this is a flag dependency check
-    if property.key.starts_with("$feature/") {
-        return match_flag_dependency_property(property, scope);
+/// A `flag` leaf inside a cohort. The flags service doesn't resolve dependencies
+/// there: it matches the leaf's key against person properties, and
+/// `flag_evaluates_to`, which the property matcher rejects, never matches. Like
+/// the server, a leaf without a value only matches a presence operator.
+fn match_cohort_flag_leaf(
+    property: &Property,
+    properties: &HashMap<String, serde_json::Value>,
+    scope: EvaluationScope,
+) -> Result<bool, MatchError> {
+    let presence = matches!(property.operator.as_str(), "is_set" | "is_not_set");
+    if property.operator == "flag_evaluates_to" || (property.value.is_null() && !presence) {
+        return Ok(false);
     }
-
-    // Use the same snapshot version for direct and recursive cohort leaves.
-    match_property_with_version(property, properties, scope.ctx.property_matching_version)
+    let person_property = Property {
+        property_type: None,
+        ..property.clone()
+    };
+    match_property_with_version(
+        &person_property,
+        properties,
+        scope.ctx.property_matching_version,
+    )
 }
 
 /// Evaluate cohort membership referenced by a flag property (`type = "cohort"`).
@@ -1608,9 +1753,15 @@ fn match_property_group_values(
         } else {
             // Leaf property filter.
             match serde_json::from_value::<CohortProperty>(value.clone()) {
-                Ok(prop) => match_property_in_scope(&prop.property, properties, scope)
-                    .map(|matches| matches != prop.negation)
-                    .map_err(CohortMatchError::Inconclusive),
+                Ok(prop) => {
+                    let matches = if prop.property.property_type.as_deref() == Some("flag") {
+                        match_cohort_flag_leaf(&prop.property, properties, scope)
+                    } else {
+                        match_property_in_scope(&prop.property, properties, scope)
+                    };
+                    matches.map(|matches| matches != prop.negation)
+                }
+                .map_err(CohortMatchError::Inconclusive),
                 Err(e) => Err(CohortMatchError::InvalidDefinition(MatchError::new(
                     &format!("Unable to parse cohort property: {}", e),
                 ))),
@@ -1677,107 +1828,139 @@ fn match_nested_cohort(
     Ok(is_member != negation)
 }
 
-/// Evaluate flag dependency
+/// Evaluate a flag dependency (`type = "flag"`), as the flags service does: the
+/// referenced flag is evaluated with the same inputs as if it were requested
+/// directly, then its value is compared with the expected one.
 fn match_flag_dependency_property(
     property: &Property,
     scope: EvaluationScope,
 ) -> Result<bool, MatchError> {
-    let ctx = scope.ctx;
-
-    // Extract flag key from "$feature/flag-key"
-    let flag_key = property
-        .key
-        .strip_prefix("$feature/")
-        .ok_or_else(|| MatchError::new("Invalid flag dependency format"))?;
-
-    let negated = match property.operator.as_str() {
-        "exact" => false,
-        "is_not" => true,
-        op => {
-            return Err(MatchError::new(&format!(
-                "Unknown flag dependency operator: {}",
-                op
-            )))
+    // The server rejects any other operator or expected value for every flag
+    // value, so neither needs the referenced flag.
+    if property.operator != "flag_evaluates_to"
+        || !matches!(
+            property.value,
+            serde_json::Value::Bool(_) | serde_json::Value::String(_)
+        )
+    {
+        return Ok(false);
+    }
+    let flag_key = property.key.as_str();
+    let cached = scope
+        .dependency_results
+        .results
+        .borrow()
+        .get(flag_key)
+        .cloned();
+    let result = match cached {
+        Some(result) => result,
+        None => {
+            let path_failures = scope.path_failures.get();
+            let result = evaluate_dependency(flag_key, scope);
+            if scope.path_failures.get() == path_failures {
+                scope
+                    .dependency_results
+                    .results
+                    .borrow_mut()
+                    .insert(flag_key.to_string(), result.clone());
+            }
+            result
         }
     };
+    let flag_value = result.map_err(|error| dependency_error(flag_key, error, scope))?;
+    Ok(flag_value_matches(&flag_value, &property.value))
+}
 
-    let flag = ctx
-        .flags
-        .get(flag_key)
-        .ok_or_else(|| MatchError::new(&format!("Flag '{}' not found in local cache", flag_key)))?;
-
-    // The dependency's own cause belongs to the dependency's entry, except when
-    // it stayed unresolved only for context this check leaves out.
-    let unresolved_dependency = |error: MatchError| {
-        let reason = if error.dropped_context {
+/// The failure of the flag that holds a dependency filter on `flag_key`.
+fn dependency_error(flag_key: &str, error: MatchError, scope: EvaluationScope) -> MatchError {
+    // The referenced flag's own cause belongs to its own entry. A missing
+    // definition, a dependency cycle or a chain past the dependency limits is a
+    // definition local evaluation doesn't support.
+    let unsupported = !error.cycle_starts.is_empty()
+        || error.dependency_limit
+        || !scope.ctx.flags.contains_key(flag_key);
+    let mut dependency_error = MatchError::with_reason(
+        &format!(
+            "Flag dependency '{flag_key}' can't be evaluated: {}",
+            error.message
+        ),
+        if unsupported {
             UnresolvedFlagReason::UnsupportedDefinition
         } else {
             UnresolvedFlagReason::UnresolvedDependency
-        };
-        MatchError::with_reason(
-            &format!(
-                "Flag dependency '{flag_key}' can't be evaluated: {}",
-                error.message
-            ),
-            reason,
-        )
+        },
+    );
+    dependency_error.absorb_dependency_failures(&error);
+    // A cycle ends at the flag it leads back to, so the flags above that one
+    // only depend on the cycle.
+    if let Some(path) = scope.dependency_path {
+        dependency_error.cycle_starts.remove(path.flag_key);
+    }
+    dependency_error
+}
+
+fn evaluate_dependency(flag_key: &str, scope: EvaluationScope) -> Result<FlagValue, MatchError> {
+    let flag =
+        scope.ctx.flags.get(flag_key).ok_or_else(|| {
+            MatchError::new(&format!("Flag '{flag_key}' not found in local cache"))
+        })?;
+    if scope
+        .dependency_path
+        .is_some_and(|path| path.contains(flag_key))
+    {
+        scope.path_failures.set(scope.path_failures.get() + 1);
+        let mut error = MatchError::new(&format!(
+            "Circular dependency detected for flag '{flag_key}'"
+        ));
+        error.cycle_starts.insert(flag_key.to_string());
+        return Err(error);
+    }
+    let limit_error = |message: String| {
+        scope.path_failures.set(scope.path_failures.get() + 1);
+        let mut error = MatchError::new(&message);
+        error.dependency_limit = true;
+        error
     };
-
-    // Evaluate the dependent flag for this user (with empty properties to avoid recursion issues).
-    // Group context flows through from the outer ctx so dependent group/mixed flags can resolve.
-    let flag_value = match metadata_result(flag, scope.person_properties, scope.metadata) {
-        Some(result) => result.map_err(unresolved_dependency)?,
-        None => {
-            // Matched without person properties, cohorts or its own
-            // dependencies. A failure caused by one of them is marked so it
-            // isn't reported as the dependency's own cause.
-            let no_person_properties = HashMap::new();
-            evaluate_feature_flag(
-                flag,
-                ctx.distinct_id,
-                &no_person_properties,
-                ctx.groups,
-                ctx.group_properties,
-                ctx.group_type_mapping,
-                |property, properties| {
-                    match_property_with_version(property, properties, ctx.property_matching_version)
-                        .map_err(|mut error| {
-                            error.dropped_context |= property.property_type.as_deref()
-                                == Some("cohort")
-                                || property.key.starts_with("$feature/")
-                                || (std::ptr::eq(properties, &no_person_properties)
-                                    && error.reason == UnresolvedFlagReason::MissingContext);
-                            error
-                        })
-                },
-            )
-            .map_err(unresolved_dependency)?
-        }
+    let budget = scope.dependency_results;
+    let evaluations = budget.evaluations.get() + 1;
+    if evaluations > budget.max_evaluations {
+        return Err(limit_error(format!(
+            "Evaluated more than {} flag dependencies",
+            budget.max_evaluations
+        )));
+    }
+    budget.evaluations.set(evaluations);
+    let depth = scope.dependency_path.map_or(0, |path| path.depth + 1);
+    if depth > MAX_FLAG_DEPENDENCY_DEPTH {
+        return Err(limit_error(format!(
+            "Flag dependency chain is deeper than {MAX_FLAG_DEPENDENCY_DEPTH}"
+        )));
+    }
+    let path = DependencyPath {
+        flag_key,
+        parent: scope.dependency_path,
+        depth,
     };
+    evaluate_flag_in_scope(
+        flag,
+        EvaluationScope {
+            dependency_path: Some(&path),
+            ..scope
+        },
+    )
+}
 
-    // Compare the flag value with the expected value
-    let expected = &property.value;
-
-    let matches = match (&flag_value, expected) {
-        (FlagValue::Boolean(b), serde_json::Value::Bool(expected_b)) => b == expected_b,
-        (FlagValue::String(s), serde_json::Value::String(expected_s)) => {
-            s.eq_ignore_ascii_case(expected_s)
+/// The flags service's `match_flag_value_to_flag_filter`: `true` matches any
+/// enabled value, `false` only `false`, and a string only the identical variant.
+fn flag_value_matches(flag_value: &FlagValue, expected: &serde_json::Value) -> bool {
+    match expected {
+        serde_json::Value::Bool(true) => flag_value != &FlagValue::Boolean(false),
+        serde_json::Value::Bool(false) => flag_value == &FlagValue::Boolean(false),
+        serde_json::Value::String(expected) => {
+            matches!(flag_value, FlagValue::String(variant) if variant == expected)
         }
-        (FlagValue::Boolean(true), serde_json::Value::String(s)) => {
-            // Flag is enabled (boolean true) but we're checking for a specific variant
-            // This should not match
-            s.is_empty() || s == "true"
-        }
-        (FlagValue::Boolean(false), serde_json::Value::String(s)) => s.is_empty() || s == "false",
-        (FlagValue::String(s), serde_json::Value::Bool(true)) => {
-            // Flag returns a variant string, checking for "enabled" (any variant is enabled)
-            !s.is_empty()
-        }
-        (FlagValue::String(_), serde_json::Value::Bool(false)) => false,
         _ => false,
-    };
-
-    Ok(matches != negated)
+    }
 }
 
 /// Parse a relative date string like "-7d", "7d", "-24h", "-2w", "-3m" or "-1y".
@@ -4150,10 +4333,10 @@ mod tests {
 
         // Property checking if prerequisite-flag is enabled
         let prop = Property {
-            key: "$feature/prerequisite-flag".to_string(),
+            key: "prerequisite-flag".to_string(),
             value: json!(true),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -4192,10 +4375,10 @@ mod tests {
 
         // Property checking if disabled-flag is enabled
         let prop = Property {
-            key: "$feature/disabled-flag".to_string(),
+            key: "disabled-flag".to_string(),
             value: json!(true),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -4249,10 +4432,10 @@ mod tests {
         );
 
         let mut prop = Property {
-            key: "$feature/ab-test-flag".to_string(),
+            key: "ab-test-flag".to_string(),
             value: json!("control"),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -4277,10 +4460,10 @@ mod tests {
         let flags = HashMap::new(); // No flags defined
 
         let prop = Property {
-            key: "$feature/nonexistent-flag".to_string(),
+            key: "nonexistent-flag".to_string(),
             value: json!(true),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -5419,10 +5602,10 @@ mod tests {
             filters: FeatureFlagFilters {
                 groups: vec![FeatureFlagCondition {
                     properties: vec![Property {
-                        key: "$feature/prerequisite".to_string(),
+                        key: "prerequisite".to_string(),
                         value: json!(true),
-                        operator: "exact".to_string(),
-                        property_type: None,
+                        operator: "flag_evaluates_to".to_string(),
+                        property_type: Some("flag".to_string()),
                     }],
                     rollout_percentage: Some(100.0),
                     variant: None,
@@ -6105,7 +6288,7 @@ mod tests {
     #[test]
     fn unresolved_reason_for_flag_dependencies() {
         let dependent = flag_with_groups(json!([{
-            "properties": [{"key": "$feature/checkout", "type": "flag", "operator": "exact", "value": true}],
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
             "rollout_percentage": 100
         }]));
 
@@ -6162,7 +6345,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_cohort_and_dependency_operators_outrank_other_causes() {
+    fn an_unknown_cohort_operator_outranks_other_causes() {
         let cohorts = cohort_7(json!([
             {"key": "plan", "type": "person", "operator": "exact", "value": "pro"}
         ]));
@@ -6182,38 +6365,6 @@ mod tests {
             error.reason,
             UnresolvedFlagReason::UnsupportedDefinition,
             "cohort"
-        );
-
-        let checkout: FeatureFlag = serde_json::from_value(json!({
-            "key": "checkout",
-            "active": true,
-            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
-        }))
-        .unwrap();
-        let flags = HashMap::from([("checkout".to_string(), checkout)]);
-        let metadata = HashMap::from([(
-            "checkout".to_string(),
-            DefinitionMetadata {
-                feature_enrollment: false,
-                ensure_experience_continuity: true,
-            },
-        )]);
-        let dependent = flag_with_groups(json!([{
-            "properties": [{"key": "$feature/checkout", "type": "flag", "operator": "future_op", "value": true}],
-            "rollout_percentage": 100
-        }]));
-        let error = context_flag(
-            &dependent,
-            &HashMap::new(),
-            &HashMap::new(),
-            &flags,
-            &metadata,
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.reason,
-            UnresolvedFlagReason::UnsupportedDefinition,
-            "dependency"
         );
     }
 
@@ -6261,7 +6412,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dependency_this_evaluator_cannot_match_is_an_unsupported_definition() {
+    fn a_dependency_is_evaluated_with_the_callers_properties() {
         let pro_plan: FeatureFlag = serde_json::from_value(json!({
             "key": "pro-plan",
             "active": true,
@@ -6273,52 +6424,59 @@ mod tests {
         .unwrap();
         let flags = HashMap::from([("pro-plan".to_string(), pro_plan)]);
         let dependent = flag_with_groups(json!([{
-            "properties": [{"key": "$feature/pro-plan", "type": "flag", "operator": "exact", "value": true}],
+            "properties": [{"key": "pro-plan", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
             "rollout_percentage": 100
         }]));
-        let pro = HashMap::from([("plan".to_string(), json!("pro"))]);
-
-        assert_eq!(
+        let evaluate = |properties: &HashMap<String, serde_json::Value>| {
             context_flag(
-                &flags["pro-plan"],
-                &pro,
+                &dependent,
+                properties,
                 &HashMap::new(),
                 &flags,
-                &HashMap::new()
+                &HashMap::new(),
             )
-            .unwrap(),
-            FlagValue::Boolean(true)
+        };
+
+        let pro = HashMap::from([("plan".to_string(), json!("pro"))]);
+        assert_eq!(evaluate(&pro).unwrap(), FlagValue::Boolean(true));
+        assert_eq!(
+            evaluate(&HashMap::new()).unwrap_err().reason,
+            UnresolvedFlagReason::UnresolvedDependency
         );
-        let error =
-            context_flag(&dependent, &pro, &HashMap::new(), &flags, &HashMap::new()).unwrap_err();
-        assert_eq!(error.reason, UnresolvedFlagReason::UnsupportedDefinition);
+    }
 
-        let error = context_flag(
-            &dependent,
-            &HashMap::new(),
-            &HashMap::new(),
-            &flags,
-            &HashMap::new(),
-        )
-        .unwrap_err();
-        assert_eq!(error.reason, UnresolvedFlagReason::UnsupportedDefinition);
-
-        let cyclic = |key: &str, dependency: &str| -> FeatureFlag {
+    #[test]
+    fn flags_on_a_dependency_cycle_are_an_unsupported_definition() {
+        let depends_on = |key: &str, dependency: &str| -> FeatureFlag {
             serde_json::from_value(json!({
                 "key": key,
                 "active": true,
                 "filters": {"groups": [{
-                    "properties": [{"key": format!("$feature/{dependency}"), "type": "flag", "operator": "exact", "value": true}],
+                    "properties": [{"key": dependency, "type": "flag", "operator": "flag_evaluates_to", "value": true}],
                     "rollout_percentage": 100
                 }]}
             }))
             .unwrap()
         };
         let flags = HashMap::from([
-            ("a".to_string(), cyclic("a", "b")),
-            ("b".to_string(), cyclic("b", "a")),
+            ("a".to_string(), depends_on("a", "b")),
+            ("b".to_string(), depends_on("b", "a")),
+            ("c".to_string(), depends_on("c", "a")),
         ]);
-        assert!(context_flag(&flags["a"], &pro, &HashMap::new(), &flags, &HashMap::new()).is_err());
+        let reason = |key: &str| {
+            context_flag(
+                &flags[key],
+                &HashMap::new(),
+                &HashMap::new(),
+                &flags,
+                &HashMap::new(),
+            )
+            .unwrap_err()
+            .reason
+        };
+        assert_eq!(reason("a"), UnresolvedFlagReason::UnsupportedDefinition);
+        assert_eq!(reason("b"), UnresolvedFlagReason::UnsupportedDefinition);
+        assert_eq!(reason("c"), UnresolvedFlagReason::UnresolvedDependency);
     }
 
     #[test]
@@ -6341,7 +6499,7 @@ mod tests {
             },
         )]);
         let dependent = flag_with_groups(json!([{
-            "properties": [{"key": "$feature/checkout", "type": "flag", "operator": "exact", "value": true}],
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
             "rollout_percentage": 100
         }]));
         let error = context_flag(
@@ -6364,7 +6522,7 @@ mod tests {
                 "filters": {
                     "aggregation_group_type_index": 0,
                     "groups": [{
-                        "properties": [{"key": format!("$feature/{dependency}"), "type": "flag", "operator": "exact", "value": true}],
+                        "properties": [{"key": dependency, "type": "flag", "operator": "flag_evaluates_to", "value": true}],
                         "rollout_percentage": 100
                     }]
                 }
@@ -6437,7 +6595,7 @@ mod tests {
         .unwrap();
         let flags = HashMap::from([("checkout".to_string(), checkout)]);
         let dependent = flag_with_groups(json!([{
-            "properties": [{"key": "$feature/checkout", "type": "flag", "operator": "exact", "value": true}],
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
             "rollout_percentage": 100
         }]));
         let groups = HashMap::from([("company".to_string(), "acme".to_string())]);
@@ -6476,8 +6634,8 @@ mod tests {
                 "aggregation_group_type_index": 0,
                 "groups": [{
                     "properties": [
-                        {"key": "$feature/inactive", "type": "flag", "operator": "exact", "value": true},
-                        {"key": "$feature/missing", "type": "flag", "operator": "exact", "value": true}
+                        {"key": "inactive", "type": "flag", "operator": "flag_evaluates_to", "value": true},
+                        {"key": "missing", "type": "flag", "operator": "flag_evaluates_to", "value": true}
                     ],
                     "rollout_percentage": 100
                 }]
@@ -6516,7 +6674,7 @@ mod tests {
         .unwrap();
         let flags = HashMap::from([("checkout".to_string(), checkout)]);
         let dependent = flag_with_groups(json!([{
-            "properties": [{"key": "$feature/checkout", "type": "flag", "operator": "exact", "value": true}],
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
             "rollout_percentage": 100
         }]));
         let pro = HashMap::from([("plan".to_string(), json!("pro"))]);
