@@ -1966,13 +1966,13 @@ fn parse_semver_wildcard(pattern: &str) -> Option<(SemverTuple, SemverTuple)> {
         // "X.*" pattern
         [major_str, "*"] => {
             let major = parse_semver_numeric(major_str)?;
-            Some(((major, 0, 0), (major + 1, 0, 0)))
+            Some(((major, 0, 0), (major.checked_add(1)?, 0, 0)))
         }
         // "X.Y.*" pattern
         [major_str, minor_str, "*"] => {
             let major = parse_semver_numeric(major_str)?;
             let minor = parse_semver_numeric(minor_str)?;
-            Some(((major, minor, 0), (major, minor + 1, 0)))
+            Some(((major, minor, 0), (major, minor.checked_add(1)?, 0)))
         }
         _ => None,
     }
@@ -2038,7 +2038,8 @@ fn check_filter_definition(property: &Property) -> Result<(), MatchError> {
         "exact" | "is_not" | "is_set" | "is_not_set" | "icontains" | "not_icontains"
         | "starts_with" | "not_starts_with" | "ends_with" | "not_ends_with" | "gt" | "gte"
         | "lt" | "lte" => Ok(()),
-        "regex" | "not_regex" => get_cached_regex(&value_to_string(&property.value)).map(|_| ()),
+        // Checked when the regex is matched, to lock the regex cache only once.
+        "regex" | "not_regex" => Ok(()),
         "is_date_before" | "is_date_after" => parse_date_value(&property.value)
             .map(|_| ())
             .ok_or_else(|| {
@@ -2073,6 +2074,9 @@ fn match_property_with_version(
     let value = match properties.get(&property.key) {
         Some(v) => v,
         None => {
+            if matches!(property.operator.as_str(), "regex" | "not_regex") {
+                get_cached_regex(&value_to_string(&property.value))?;
+            }
             return Err(MatchError::missing_context(&format!(
                 "Property '{}' not found in provided properties",
                 property.key
@@ -6530,6 +6534,36 @@ mod tests {
         let malformed = HashMap::from([("app_version".to_string(), json!("x.y"))]);
         assert_eq!(
             unresolved_reason(&flag, &malformed),
+            UnresolvedFlagReason::UnsupportedDefinition
+        );
+    }
+
+    #[test]
+    fn an_overflowing_semver_wildcard_target_is_an_unsupported_definition() {
+        for target in ["18446744073709551615.*", "1.18446744073709551615.*"] {
+            let flag = flag_with_groups(json!([{
+                "properties": [{"key": "app_version", "type": "person", "operator": "semver_wildcard", "value": target}],
+                "rollout_percentage": 100
+            }]));
+            let version = HashMap::from([("app_version".to_string(), json!("1.2.3"))]);
+            for properties in [HashMap::new(), version] {
+                assert_eq!(
+                    unresolved_reason(&flag, &properties),
+                    UnresolvedFlagReason::UnsupportedDefinition,
+                    "{target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_regex_that_needs_the_server_outranks_a_missing_property() {
+        let flag = flag_with_groups(json!([{
+            "properties": [{"key": "email", "type": "person", "operator": "regex", "value": "(a)\\1"}],
+            "rollout_percentage": 100
+        }]));
+        assert_eq!(
+            unresolved_reason(&flag, &HashMap::new()),
             UnresolvedFlagReason::UnsupportedDefinition
         );
     }
