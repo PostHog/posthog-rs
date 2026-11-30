@@ -39,7 +39,10 @@ pub struct Capture {
     /// enable it. When needed, set
     /// `capture.options.insert("process_person_profile".into(), true.into())`.
     pub groups: HashMap<String, String>,
-    /// Capture-time override, normalized to UTC on the wire.
+    /// Capture-time override, normalized to UTC on the wire. Session attribution
+    /// and idle/max-age checks still use the client's current wall-clock time
+    /// (as in Android), so a backdated event joins the live session rather than
+    /// evaluating session boundaries at its custom timestamp.
     pub timestamp: Option<DateTime<Utc>>,
     /// Deduplication override. Otherwise a UUIDv7 is generated for this capture.
     pub uuid: Option<Uuid>,
