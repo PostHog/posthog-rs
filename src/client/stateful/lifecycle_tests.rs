@@ -562,3 +562,98 @@ fn drop_after_a_hook_shutdown_saves_a_pending_state_change() {
     gate.dropped.recv_timeout(WAIT).unwrap();
     assert_eq!(saved_distinct_id(&directory), "changed");
 }
+
+#[test]
+fn drop_waits_for_in_flight_and_queued_event_writes_before_returning() {
+    use crate::capture_event::CaptureEvent;
+    use crate::client::event_store::{EventStore, FileEventStore, StoreKey, StoreLimits};
+    struct GatedFirstWrite {
+        inner: FileEventStore,
+        entered: Option<mpsc::Sender<()>>,
+        release: Option<mpsc::Receiver<()>>,
+    }
+    impl EventStore for GatedFirstWrite {
+        fn limits(&self) -> StoreLimits {
+            self.inner.limits()
+        }
+        fn take_index(&mut self) -> Vec<(StoreKey, u64)> {
+            self.inner.take_index()
+        }
+        fn last_key(&self) -> StoreKey {
+            self.inner.last_key()
+        }
+        fn write(&mut self, key: StoreKey, event: &CaptureEvent) -> io::Result<u64> {
+            if let (Some(entered), Some(release)) = (self.entered.take(), self.release.take()) {
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(GATE_WAIT)
+                    .map_err(|_| io::Error::other("test event write gate was not released"))?;
+            }
+            self.inner.write(key, event)
+        }
+        fn read(&mut self, key: StoreKey) -> io::Result<CaptureEvent> {
+            self.inner.read(key)
+        }
+        fn delete(&mut self, key: StoreKey) -> io::Result<()> {
+            self.inner.delete(key)
+        }
+    }
+    let directory = Directory::new();
+    let mut config = config();
+    config.flush_interval = Duration::from_secs(3600);
+    config.flush_at = 1_000;
+    let state = StateWriter::new(
+        Snapshot::anonymous("anonymous".into()),
+        Backend::Memory,
+        WriterOptions::default(),
+        vec![],
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let (entered, wait) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let store = FileEventStore::open(
+        StorageDirectory::open(&directory.0).unwrap(),
+        StoreLimits {
+            max_events: 10,
+            max_bytes: 64 * 1024,
+        },
+    )
+    .unwrap();
+    let client = client_with_store(
+        &config,
+        state,
+        Some(Box::new(GatedFirstWrite {
+            inner: store,
+            entered: Some(entered),
+            release: Some(gate),
+        })),
+    );
+    assert!(matches!(
+        client.capture("first"),
+        super::super::CaptureOutcome::Accepted { .. }
+    ));
+    wait.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        client.capture("second"),
+        super::super::CaptureOutcome::Accepted { .. }
+    ));
+    assert!(matches!(
+        client.capture("third"),
+        super::super::CaptureOutcome::Accepted { .. }
+    ));
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let _ = release.send(());
+    });
+    drop(client);
+    releaser.join().unwrap();
+    // Drop waited until the coordinator wrote all events and released storage.
+    drop(StorageDirectory::open(&directory.0).unwrap());
+    let stored = std::fs::read_dir(directory.0.join("events"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(stored, 3);
+}
