@@ -1246,24 +1246,46 @@ const MAX_DEPENDENCY_DEPTH: usize = 50;
 const MAX_DEPENDENCY_EVALUATIONS: u32 = 10_000;
 
 impl DependencyPath<'_> {
-    fn contains(&self, key: &str) -> bool {
+    /// The depth of `key` on this path, if it's being evaluated.
+    fn depth_of(&self, key: &str) -> Option<usize> {
         let mut current = Some(self);
         while let Some(path) = current {
             if path.key == key {
-                return true;
+                return Some(path.depth);
             }
             current = path.parent;
         }
-        false
+        None
     }
 }
 
 /// Dependency results for one flag evaluation, so a flag referenced several
 /// times is evaluated once.
-#[derive(Default)]
 struct DependencyResults {
     results: RefCell<HashMap<String, Result<FlagValue, MatchError>>>,
     evaluations: Cell<u32>,
+    /// The shallowest depth on the current path whose flag the evaluation
+    /// below it depended on: a cycle back to that flag, or 0 for the depth
+    /// limit. A result computed below that depth, an error or a value, came
+    /// from the path it was reached by, so it isn't reused on another path.
+    path_dependent_from: Cell<usize>,
+}
+
+impl Default for DependencyResults {
+    fn default() -> Self {
+        Self {
+            results: RefCell::default(),
+            evaluations: Cell::default(),
+            path_dependent_from: Cell::new(usize::MAX),
+        }
+    }
+}
+
+impl DependencyResults {
+    fn mark_path_dependent_from(&self, depth: usize) {
+        self.path_dependent_from
+            .set(self.path_dependent_from.get().min(depth));
+    }
 }
 
 /// Shared feature flag evaluation engine. Public entry points differ only in
@@ -1740,7 +1762,9 @@ fn match_nested_cohort(
 /// Evaluate a referenced flag as if it were evaluated directly, with the same
 /// person properties, groups, cohorts and dependencies.
 fn match_dependency(flag: &FeatureFlag, scope: EvaluationScope) -> Result<FlagValue, MatchError> {
-    if scope.path.is_some_and(|path| path.contains(&flag.key)) {
+    let dependencies = scope.dependencies;
+    if let Some(depth) = scope.path.and_then(|path| path.depth_of(&flag.key)) {
+        dependencies.mark_path_dependent_from(depth);
         let mut error = MatchError::new(&format!(
             "Flag '{}' depends on itself through its dependencies",
             flag.key
@@ -1748,16 +1772,22 @@ fn match_dependency(flag: &FeatureFlag, scope: EvaluationScope) -> Result<FlagVa
         error.cycle_starts.insert(flag.key.clone());
         return Err(error);
     }
-    if let Some(result) = scope.dependencies.results.borrow().get(&flag.key) {
+    if let Some(result) = dependencies.results.borrow().get(&flag.key) {
         return result.clone();
     }
 
     let depth = scope.path.map_or(0, |path| path.depth + 1);
-    let evaluations = scope.dependencies.evaluations.get() + 1;
-    scope.dependencies.evaluations.set(evaluations);
-    if depth > MAX_DEPENDENCY_DEPTH || evaluations > MAX_DEPENDENCY_EVALUATIONS {
+    if depth > MAX_DEPENDENCY_DEPTH {
+        dependencies.mark_path_dependent_from(0);
         return Err(MatchError::new(
-            "Flag dependencies are nested or branch too much to evaluate locally",
+            "Flag dependencies are nested too deeply to evaluate locally",
+        ));
+    }
+    let evaluations = dependencies.evaluations.get() + 1;
+    dependencies.evaluations.set(evaluations);
+    if evaluations > MAX_DEPENDENCY_EVALUATIONS {
+        return Err(MatchError::new(
+            "Flag dependencies branch too much to evaluate locally",
         ));
     }
 
@@ -1766,6 +1796,7 @@ fn match_dependency(flag: &FeatureFlag, scope: EvaluationScope) -> Result<FlagVa
         depth,
         parent: scope.path,
     };
+    let outer = dependencies.path_dependent_from.replace(usize::MAX);
     let result = match_flag_in_scope(
         flag,
         EvaluationScope {
@@ -1773,19 +1804,16 @@ fn match_dependency(flag: &FeatureFlag, scope: EvaluationScope) -> Result<FlagVa
             ..scope
         },
     );
-    // A result that depends on a cycle still being evaluated above it depends
-    // on the path it was reached by, so it isn't kept.
-    let open_cycle = result
-        .as_ref()
-        .err()
-        .is_some_and(|error| error.cycle_starts.iter().any(|start| start != &flag.key));
-    if !open_cycle {
-        scope
-            .dependencies
+    let inner = dependencies.path_dependent_from.get();
+    if inner >= depth {
+        dependencies
             .results
             .borrow_mut()
             .insert(flag.key.clone(), result.clone());
     }
+    // A cycle back to this flag is settled now that it returned.
+    let still_open = if inner < depth { inner } else { usize::MAX };
+    dependencies.path_dependent_from.set(outer.min(still_open));
     result
 }
 
@@ -6884,12 +6912,14 @@ mod tests {
     }
 
     #[test]
-    fn diamonds_above_a_cyclic_dependency_are_evaluated_quickly() {
+    fn diamonds_above_a_cyclic_dependency_reuse_their_results() {
         // Each level has two alternative conditions on the next level, and the
-        // last level depends on itself, so every path ends in a cycle.
-        let levels = 40;
+        // last level depends on itself. The root's second condition only
+        // resolves if the diamonds didn't use up the evaluation budget.
+        let levels = 20;
         let mut flags = HashMap::new();
         flags.insert("leaf".to_string(), dependency_flag("leaf", &[&["leaf"]]));
+        flags.insert("enabled".to_string(), dependency_flag("enabled", &[&[]]));
         let next = |i: usize| {
             if i + 1 == levels {
                 "leaf".to_string()
@@ -6914,12 +6944,21 @@ mod tests {
                 dependency_flag(&right, &[&[next_key.as_str()]]),
             );
         }
-        let started = std::time::Instant::now();
-        assert_eq!(
-            dependency_reason(&flags, "l0"),
-            UnresolvedFlagReason::UnresolvedDependency
+        flags.insert(
+            "root".to_string(),
+            dependency_flag("root", &[&["l0"], &["enabled"]]),
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(
+            context_flag(
+                &flags["root"],
+                &HashMap::new(),
+                &HashMap::new(),
+                &flags,
+                &HashMap::new()
+            )
+            .unwrap(),
+            FlagValue::Boolean(true)
+        );
     }
 
     #[test]
@@ -6952,5 +6991,89 @@ mod tests {
         )
         .is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_dependency_cut_off_by_the_depth_limit_still_resolves_on_a_shorter_path() {
+        let mut flags = HashMap::new();
+        flags.insert("leaf".to_string(), dependency_flag("leaf", &[&[]]));
+        flags.insert("x".to_string(), dependency_flag("x", &[&["leaf"]]));
+        // The root reaches `x` at the depth limit first, then directly.
+        let mut previous = "x".to_string();
+        for i in (1..MAX_DEPENDENCY_DEPTH).rev() {
+            let key = format!("c{i}");
+            flags.insert(key.clone(), dependency_flag(&key, &[&[previous.as_str()]]));
+            previous = key;
+        }
+        flags.insert(
+            "root".to_string(),
+            dependency_flag("root", &[&["c1"], &["x"]]),
+        );
+        assert_eq!(
+            context_flag(
+                &flags["root"],
+                &HashMap::new(),
+                &HashMap::new(),
+                &flags,
+                &HashMap::new()
+            )
+            .unwrap(),
+            FlagValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn a_value_chosen_inside_an_open_cycle_is_not_reused_elsewhere() {
+        let a: FeatureFlag = serde_json::from_value(json!({
+            "key": "a",
+            "active": true,
+            "filters": {"groups": [
+                {"properties": [{"key": "$feature/b", "type": "flag", "operator": "exact", "value": "x"}], "rollout_percentage": 100},
+                {"properties": [], "rollout_percentage": 100}
+            ]}
+        }))
+        .unwrap();
+        let b: FeatureFlag = serde_json::from_value(json!({
+            "key": "b",
+            "active": true,
+            "filters": {
+                "groups": [
+                    {"properties": [{"key": "$feature/a", "type": "flag", "operator": "exact", "value": true}], "rollout_percentage": 100, "variant": "x"},
+                    {"properties": [], "rollout_percentage": 100, "variant": "y"}
+                ],
+                "multivariate": {"variants": [
+                    {"key": "x", "rollout_percentage": 50},
+                    {"key": "y", "rollout_percentage": 50}
+                ]}
+            }
+        }))
+        .unwrap();
+        let flags = HashMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+        let both = |first: &str, second: &str| -> FeatureFlag {
+            let expected = |key: &str| if key == "a" { json!(true) } else { json!("x") };
+            serde_json::from_value(json!({
+                "key": "root",
+                "active": true,
+                "filters": {"groups": [{
+                    "properties": [
+                        {"key": format!("$feature/{first}"), "type": "flag", "operator": "exact", "value": expected(first)},
+                        {"key": format!("$feature/{second}"), "type": "flag", "operator": "exact", "value": expected(second)}
+                    ],
+                    "rollout_percentage": 100
+                }]}
+            }))
+            .unwrap()
+        };
+        let evaluate = |root: FeatureFlag| {
+            context_flag(
+                &root,
+                &HashMap::new(),
+                &HashMap::new(),
+                &flags,
+                &HashMap::new(),
+            )
+            .unwrap()
+        };
+        assert_eq!(evaluate(both("a", "b")), evaluate(both("b", "a")));
     }
 }
