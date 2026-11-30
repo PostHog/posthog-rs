@@ -116,7 +116,10 @@ impl FeatureFlagLookup<'_> {
     /// Some(Value::Null), and decoded strings are not parsed again.
     ///
     /// Access reporting runs synchronously through hooks and bounded admission,
-    /// never HTTP. Reporting success does not change the returned result.
+    /// never HTTP. Reporting success does not change the returned result. Flag
+    /// reads never start or extend a session, so `$feature_flag_called` carries
+    /// `$session_id` only when a session is already active (avoiding empty
+    /// sessions from startup or background flag checks before user activity).
     #[must_use]
     pub fn get(self) -> Option<FeatureFlagResult> {
         let report = self.reports_by_default();
