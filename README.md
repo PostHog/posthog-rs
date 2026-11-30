@@ -17,9 +17,13 @@ SDK usage examples and code snippets live in the official documentation so they 
 ## Stateful remote configuration
 
 The `stateful` client loads remote configuration once, asynchronously, at
-initialization, without delaying readiness. Settings use the configured
-persistence scope and survive identity changes and reset. A failed load keeps the
-last saved settings; `Persistence::Memory` keeps them in memory only.
+initialization, without delaying readiness. For PostHog Cloud hosts, the request
+goes to `https://us-assets.i.posthog.com` (US) or `https://eu-assets.i.posthog.com`
+(EU), and for custom or reverse-proxy hosts it uses the configured `host`; apps
+behind an egress allowlist need to allow the matching assets host. Settings use
+the configured persistence scope and survive identity changes and reset. A failed
+load keeps the last saved settings; `Persistence::Memory` keeps them in memory
+only.
 
 Startup feature flags load after remote configuration. A successful
 `hasFeatureFlags: false` response skips preload and clears stale server flags while
@@ -43,7 +47,9 @@ without discarding valid identity.
 Event persistence continues while HTTP is blocked. Queued events, on disk or in
 memory with `Persistence::Memory`, are limited by `Config::max_queue_size` and by
 internal byte limits; when the queue is full, the oldest events are dropped to keep
-the newest. Local acceptance does not guarantee disk persistence or ingestion.
+the newest. Local acceptance does not guarantee disk persistence or ingestion:
+with a persistent event store, a failed background disk write reports through
+`Config::on_error` and drops that event.
 
 Ordinary session activity commits only after local event admission. Hook drops,
 validation/size rejection and passive getters do not refresh idle time. Identity
