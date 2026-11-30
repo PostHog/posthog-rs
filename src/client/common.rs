@@ -498,7 +498,9 @@ impl EvaluationState {
         result: Result<DetailedFlagsResponse, Error>,
     ) -> Result<(), Error> {
         match self.record_remote_result(result) {
-            Some(error) if self.records.is_empty() => Err(error),
+            // Unresolved flags carry reasons the caller can read, so the
+            // snapshot is still returned.
+            Some(error) if self.records.is_empty() && self.unresolved.is_empty() => Err(error),
             _ => Ok(()),
         }
     }
