@@ -278,7 +278,7 @@ pub struct FeatureFlag {
 /// Definition fields local evaluation needs that are not on the public
 /// [`FeatureFlag`] and [`FeatureFlagFilters`]. Those structs can be built with a
 /// literal, so a new public field would break callers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct DefinitionMetadata {
     /// Marks an early-access feature flag. The person property
     /// `$feature_enrollment/<flag key>` decides it before its release conditions.
@@ -288,6 +288,34 @@ pub(crate) struct DefinitionMetadata {
     /// Person-aggregated conditions hash the device ID instead of the distinct
     /// ID. Set only by a `bucketing_identifier` of exactly `"device_id"`.
     pub(crate) device_bucketing: bool,
+    /// The experiment holdout, checked before the release conditions.
+    pub(crate) holdout: Option<Holdout>,
+}
+
+/// An experiment holdout: the identifiers it excludes resolve to `holdout-<id>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Holdout {
+    id: i64,
+    exclusion_percentage: f64,
+}
+
+impl Holdout {
+    /// `None`, so the flag is evaluated as if it had no holdout, unless the value
+    /// has an integer `id` and a numeric `exclusion_percentage`.
+    fn from_value(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            id: value.get("id")?.as_i64()?,
+            exclusion_percentage: value.get("exclusion_percentage")?.as_f64()?,
+        })
+    }
+
+    fn to_value(self) -> serde_json::Value {
+        serde_json::json!({"id": self.id, "exclusion_percentage": self.exclusion_percentage})
+    }
+
+    fn clamped_percentage(self) -> f64 {
+        self.exclusion_percentage.clamp(0.0, 100.0)
+    }
 }
 
 const DEVICE_ID_BUCKETING_IDENTIFIER: &str = "device_id";
@@ -333,6 +361,10 @@ struct WireFilters {
     /// Older definitions carry the bucketing identifier here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bucketing_identifier: Option<serde_json::Value>,
+    // Any JSON value, so a malformed holdout is ignored rather than making the
+    // flag unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    holdout: Option<serde_json::Value>,
 }
 
 impl WireFlag {
@@ -362,6 +394,7 @@ impl WireFlag {
                 early_exit,
                 feature_enrollment: metadata.feature_enrollment.then_some(true),
                 bucketing_identifier: None,
+                holdout: metadata.holdout.map(Holdout::to_value),
             },
             has_experiment,
             ensure_experience_continuity: metadata.ensure_experience_continuity.then_some(true),
@@ -381,6 +414,7 @@ impl WireFlag {
             feature_enrollment: self.filters.feature_enrollment.unwrap_or(false),
             ensure_experience_continuity: self.ensure_experience_continuity.unwrap_or(false),
             device_bucketing: is_device_bucketing_identifier(bucketing_identifier),
+            holdout: self.filters.holdout.as_ref().and_then(Holdout::from_value),
         };
         let flag = FeatureFlag {
             key: self.key,
@@ -832,9 +866,13 @@ const LONG_SCALE: f64 = 0xFFFFFFFFFFFFFFFu64 as f64; // Must be exactly 15 F's t
 /// key, distinct_id, and salt combination. This ensures users get consistent
 /// flag values across requests.
 pub fn hash_key(key: &str, distinct_id: &str, salt: &str) -> f64 {
-    let hash_key = format!("{key}.{distinct_id}{salt}");
+    sha1_hash(&format!("{key}.{distinct_id}{salt}"))
+}
+
+/// The first 15 hex digits of the SHA-1 digest, scaled to [0, 1].
+fn sha1_hash(value: &str) -> f64 {
     let mut hasher = Sha1::new();
-    hasher.update(hash_key.as_bytes());
+    hasher.update(value.as_bytes());
     let result = hasher.finalize();
     // The top 60 bits of the digest, i.e. the integer value of its first 15 hex
     // digits. Matches the Python SDK's `int(sha1(...).hexdigest()[:15], 16)`.
@@ -1149,7 +1187,15 @@ pub(crate) fn match_flag_definition(
     metadata: &DefinitionMetadataMap,
     device_id: Option<&str>,
 ) -> Result<FlagValue, InconclusiveMatchError> {
-    if let Some(result) = metadata_result(flag, person_properties, metadata) {
+    let person_bucketing_id = person_bucketing_id(flag, metadata, ctx.distinct_id, device_id);
+    if let Some(result) = metadata_result(
+        flag,
+        person_properties,
+        metadata,
+        person_bucketing_id,
+        ctx.groups,
+        ctx.group_type_mapping,
+    ) {
         return result;
     }
     let scope = EvaluationScope {
@@ -1160,7 +1206,7 @@ pub(crate) fn match_flag_definition(
     };
     evaluate_feature_flag(
         flag,
-        person_bucketing_id(flag, metadata, ctx.distinct_id, device_id),
+        person_bucketing_id,
         person_properties,
         ctx.groups,
         ctx.group_properties,
@@ -1169,12 +1215,16 @@ pub(crate) fn match_flag_definition(
     )
 }
 
-/// The result of an active flag whose metadata decides it before its group
-/// aggregation and release conditions are read.
+/// The result of an active flag whose metadata decides it before its release
+/// conditions are read: experience continuity, then feature enrollment, then
+/// the holdout. `person_bucketing_id` is from [`person_bucketing_id`].
 pub(crate) fn metadata_result(
     flag: &FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
     metadata: &DefinitionMetadataMap,
+    person_bucketing_id: Option<&str>,
+    groups: &HashMap<String, String>,
+    group_type_mapping: &HashMap<String, String>,
 ) -> Option<Result<FlagValue, InconclusiveMatchError>> {
     let metadata = metadata.get(&flag.key).filter(|_| flag.active)?;
     if metadata.ensure_experience_continuity {
@@ -1182,9 +1232,61 @@ pub(crate) fn metadata_result(
             "Flag has experience continuity enabled",
         )));
     }
-    metadata
-        .feature_enrollment
-        .then(|| match_feature_enrollment(flag, person_properties))
+    if metadata.feature_enrollment {
+        return Some(match_feature_enrollment(flag, person_properties));
+    }
+    let holdout = metadata.holdout?;
+    // The holdout hashes the flag-level identity, whatever a condition aggregates on.
+    let Some(index) = flag.filters.aggregation_group_type_index else {
+        return match_holdout(holdout, person_bucketing_id);
+    };
+    let group_key = group_type_mapping
+        .get(&index.to_string())
+        .and_then(|group_type| groups.get(group_type))
+        .filter(|key| !key.is_empty());
+    match group_key {
+        Some(key) => match_holdout(holdout, Some(key)),
+        // The flags service hashes an empty identifier here, so even a full
+        // holdout is left to it.
+        None if holdout.clamped_percentage() > 0.0 => Some(Err(InconclusiveMatchError::new(
+            "Flag has a holdout and its group key was not passed",
+        ))),
+        None => None,
+    }
+}
+
+const HOLDOUT_HASH_PREFIX: &str = "holdout-";
+
+/// `Some(holdout-<id>)` when the identifier is held out, `None` to continue with
+/// the release conditions. Without an identifier only a holdout the hash can't
+/// decide resolves.
+fn match_holdout(
+    holdout: Holdout,
+    bucketing_id: Option<&str>,
+) -> Option<Result<FlagValue, InconclusiveMatchError>> {
+    let percentage = holdout.clamped_percentage();
+    let held_out = FlagValue::String(format!("{HOLDOUT_HASH_PREFIX}{}", holdout.id));
+    if percentage >= 100.0 {
+        return Some(Ok(held_out));
+    }
+    let bucketing_id = match bucketing_id {
+        Some(id) => id,
+        // A 0% holdout excludes no one the hash could pick.
+        None if percentage <= 0.0 => return None,
+        None => {
+            return Some(Err(InconclusiveMatchError::new(
+                "Flag has a holdout and its device ID was not passed",
+            )))
+        }
+    };
+    // Inclusive, so an exact zero hash is held out even at 0%.
+    (holdout_hash(bucketing_id) <= percentage / 100.0).then_some(Ok(held_out))
+}
+
+/// The flags service's holdout hash of `holdout-<identifier>`, without the flag
+/// key or a salt.
+fn holdout_hash(bucketing_id: &str) -> f64 {
+    sha1_hash(&format!("{HOLDOUT_HASH_PREFIX}{bucketing_id}"))
 }
 
 /// An early-access feature flag returns the person's enrollment at once:
@@ -1655,11 +1757,20 @@ fn match_flag_dependency_property(
 
     // Evaluate the dependent flag for this user (with empty properties to avoid recursion issues).
     // Group context flows through from the outer ctx so dependent group/mixed flags can resolve.
-    let flag_value = match metadata_result(flag, scope.person_properties, scope.metadata) {
+    let person_bucketing_id =
+        person_bucketing_id(flag, scope.metadata, ctx.distinct_id, scope.device_id);
+    let flag_value = match metadata_result(
+        flag,
+        scope.person_properties,
+        scope.metadata,
+        person_bucketing_id,
+        ctx.groups,
+        ctx.group_type_mapping,
+    ) {
         Some(result) => result?,
         None => match_feature_flag_with_version(
             flag,
-            person_bucketing_id(flag, scope.metadata, ctx.distinct_id, scope.device_id),
+            person_bucketing_id,
             &HashMap::new(),
             ctx.groups,
             ctx.group_properties,
@@ -5834,5 +5945,35 @@ mod tests {
         let properties = HashMap::from([("region".to_string(), json!("US"))]);
         let result = evaluate_both_ways(&flag, "user-0", &properties);
         assert!(result.is_err(), "expected inconclusive, got {:?}", result);
+    }
+
+    #[test]
+    fn test_holdout_hash_matches_the_flags_service() {
+        assert!((holdout_hash("user-1") - 0.17805599206573022).abs() < 1e-15);
+        assert!((holdout_hash("user-5") - 0.6563813925994418).abs() < 1e-15);
+        assert!((holdout_hash("acme") - 0.9269703562845474).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_holdout_membership_is_inclusive() {
+        let holdout = |exclusion_percentage| Holdout {
+            id: 727,
+            exclusion_percentage,
+        };
+        // Exactly representable as a percentage and back.
+        let boundary = holdout_hash("user-0") * 100.0;
+        assert_eq!(boundary / 100.0, holdout_hash("user-0"));
+        assert!(matches!(
+            match_holdout(holdout(boundary), Some("user-0")),
+            Some(Ok(FlagValue::String(variant))) if variant == "holdout-727"
+        ));
+        assert!(match_holdout(holdout(boundary - 1e-9), Some("user-0")).is_none());
+        assert!(match_holdout(holdout(0.0), Some("user-0")).is_none());
+        assert!(match_holdout(holdout(0.0), None).is_none());
+        assert!(matches!(
+            match_holdout(holdout(150.0), None),
+            Some(Ok(FlagValue::String(_)))
+        ));
+        assert!(matches!(match_holdout(holdout(20.0), None), Some(Err(_))));
     }
 }
