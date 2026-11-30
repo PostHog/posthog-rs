@@ -1272,27 +1272,26 @@ fn flag_references<'a>(flag: &FeatureFlag, ctx: &EvaluationContext<'a>) -> Vec<&
     while let Some(value) = pending.pop() {
         match value {
             serde_json::Value::Array(values) => pending.extend(values),
-            serde_json::Value::Object(object) => {
-                if let Some((key, _)) = object
-                    .get("key")
-                    .and_then(|key| key.as_str())
-                    .and_then(|key| key.strip_prefix("$feature/"))
-                    .and_then(|key| ctx.flags.get_key_value(key))
-                {
-                    references.push(key.as_str());
+            // A property group nests its filters under `values`. Anything else
+            // is a filter, whose own `value` is a comparison literal.
+            serde_json::Value::Object(object) => match object.get("values") {
+                Some(values) => pending.push(values),
+                None => {
+                    if object.get("type").and_then(|kind| kind.as_str()) == Some("cohort") {
+                        add_cohort(
+                            object.get("value").and_then(cohort_id_to_string),
+                            &mut pending,
+                        );
+                    } else if let Some((key, _)) = object
+                        .get("key")
+                        .and_then(|key| key.as_str())
+                        .and_then(|key| key.strip_prefix("$feature/"))
+                        .and_then(|key| ctx.flags.get_key_value(key))
+                    {
+                        references.push(key.as_str());
+                    }
                 }
-                if object.get("type").and_then(|kind| kind.as_str()) == Some("cohort") {
-                    add_cohort(
-                        object.get("value").and_then(cohort_id_to_string),
-                        &mut pending,
-                    );
-                }
-                pending.extend(
-                    object
-                        .values()
-                        .filter(|value| value.is_array() || value.is_object()),
-                );
-            }
+            },
             _ => {}
         }
     }
@@ -7162,5 +7161,20 @@ mod tests {
             context_flag(&flag, &HashMap::new(), &cohorts, &flags, &HashMap::new()).unwrap(),
             FlagValue::Boolean(true)
         );
+    }
+
+    #[test]
+    fn a_flag_shaped_comparison_value_in_a_cohort_is_not_a_dependency() {
+        let cohorts = cohort_7(json!([
+            {"key": "plan", "type": "person", "operator": "exact", "value": {"key": "$feature/first-seen-flag"}}
+        ]));
+        let flag = flag_with_groups(json!([{
+            "properties": [{"key": "id", "type": "cohort", "value": 7}],
+            "rollout_percentage": 100
+        }]));
+        let flags = HashMap::from([(flag.key.clone(), flag.clone())]);
+        let error =
+            context_flag(&flag, &HashMap::new(), &cohorts, &flags, &HashMap::new()).unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::MissingContext);
     }
 }
