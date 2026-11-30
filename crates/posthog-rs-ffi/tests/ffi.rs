@@ -697,3 +697,55 @@ fn flag_request_failure_with_local_results_reports_the_failure() {
 
     remote.assert_calls(1);
 }
+
+#[test]
+fn device_id_is_sent_to_flags() {
+    let server = MockServer::start();
+    let flags_mock = server.mock(|when, then| {
+        when.method(POST)
+            .path("/flags/")
+            .json_body_includes(r#"{"device_id":"device-1"}"#);
+        then.status(200).json_body(json!({"flags": {}}));
+    });
+
+    unsafe {
+        let client = new_client(&server);
+        let mut flags = ptr::null_mut();
+        let options = c(r#"{"device_id":"device-1"}"#);
+        let status =
+            posthog_evaluate_flags(client, c("user-1").as_ptr(), options.as_ptr(), &mut flags);
+        assert_eq!(
+            status,
+            PostHogStatus::POSTHOG_STATUS_OK,
+            "{:?}",
+            last_error()
+        );
+        posthog_flags_free(flags);
+        posthog_client_free(client);
+    }
+
+    flags_mock.assert_calls(1);
+}
+
+#[test]
+fn null_device_id_is_rejected_without_a_request() {
+    let server = MockServer::start();
+    let flags_mock = server.mock(|when, then| {
+        when.method(POST).path("/flags/");
+        then.status(200).json_body(json!({"flags": {}}));
+    });
+
+    unsafe {
+        let client = new_client(&server);
+        let mut flags = ptr::null_mut();
+        let options = c(r#"{"device_id":null}"#);
+        let status =
+            posthog_evaluate_flags(client, c("user-1").as_ptr(), options.as_ptr(), &mut flags);
+        assert_eq!(status, PostHogStatus::POSTHOG_STATUS_INVALID_JSON);
+        assert!(flags.is_null());
+        assert!(last_error().unwrap().contains("device_id"));
+        posthog_client_free(client);
+    }
+
+    flags_mock.assert_calls(0);
+}
