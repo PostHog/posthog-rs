@@ -1,8 +1,8 @@
 use crate::client::{apply_on_error_hooks, OnErrorHook, SdkIdentity};
 use crate::feature_flags::{
-    match_feature_flag_with_version, match_flag_definition, metadata_result, CohortDefinition,
-    DefinitionMetadata, DefinitionMetadataMap, EvaluationContext, FeatureFlag, FlagValue,
-    InconclusiveMatchError, WireFlag,
+    match_feature_flag_with_version, match_flag_definition, match_flag_definition_with_results,
+    metadata_result, CohortDefinition, DefinitionMetadata, DefinitionMetadataMap,
+    DependencyResults, EvaluationContext, FeatureFlag, FlagValue, InconclusiveMatchError, WireFlag,
 };
 use crate::{Error, LocalEvaluationFailure, PostHogError};
 use reqwest::header::{HeaderMap, ETAG, IF_NONE_MATCH, USER_AGENT};
@@ -1190,9 +1190,16 @@ impl LocalEvaluator {
             property_matching_version: snapshot.property_matching_version,
         };
 
+        // Every flag shares the context, so a prerequisite is evaluated once for the whole pass.
+        let dependency_results = DependencyResults::new(snapshot.flags.len());
         for flag in snapshot.flags.values() {
-            let result =
-                match_flag_definition(flag, person_properties, &ctx, &snapshot.flag_metadata);
+            let result = match_flag_definition_with_results(
+                flag,
+                person_properties,
+                &ctx,
+                &snapshot.flag_metadata,
+                &dependency_results,
+            );
             let payload = result
                 .as_ref()
                 .ok()
