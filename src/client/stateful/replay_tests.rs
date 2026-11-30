@@ -211,12 +211,12 @@ fn remote_policy_neutral_controls_and_unsupported_restrictions() {
     for value in [
         json!(true),
         json!({}),
-        json!({"version":1,"sampleRate":"1.0","linkedFlag":null,"minimumDurationMilliseconds":0,"eventTriggers":[],"urlTriggers":[],"urlBlocklist":[],"endpoint":"/s/","futureSetting":true}),
-        // Browser-only fields, which iOS and Android ignore too.
+        json!({"version":1,"sampleRate":"1.0","linkedFlag":null,"minimumDurationMilliseconds":0,"eventTriggers":[],"triggerGroups":[],"urlTriggers":[],"urlBlocklist":[],"endpoint":"/s/","futureSetting":true}),
+        // Browser-only URL fields and empty trigger groups are neutral.
         json!({"urlTriggers":[{"url":".*"}]}),
         json!({"urlBlocklist":[{"url":".*"}]}),
-        json!({"version":2,"triggerGroups":[{"sampleRate":"1"}]}),
-        json!({"triggerGroups":[{}]}),
+        json!({"version":2,"triggerGroups":[]}),
+        json!({"triggerGroups":null}),
         json!({"endpoint":"/custom/"}),
         json!({"endpoint":"https://other.example/s/"}),
     ] {
@@ -232,6 +232,10 @@ fn remote_policy_neutral_controls_and_unsupported_restrictions() {
         json!({"sampleRate":"broken"}),
         json!({"minimumDurationMilliseconds":1}),
         json!({"eventTriggers":["open"]}),
+        json!({"version":2,"triggerGroups":[{"sampleRate":"1"}]}),
+        json!({"version":2,"triggerGroups":[{"sampleRate":"0.1"}]}),
+        json!({"triggerGroups":[{}]}),
+        json!({"triggerGroups":"invalid"}),
         json!({"triggerMatchType":"unknown"}),
         json!({"enabled":false}),
     ] {

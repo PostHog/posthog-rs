@@ -1,6 +1,7 @@
 //! Manual recording permits only remotely enabled, unrestricted configurations.
-//! Like posthog-ios and posthog-android, it ignores the browser-only fields:
-//! URL triggers and blocklists, trigger groups and the config version.
+//! Like posthog-ios and posthog-android, it ignores browser-only URL triggers
+//! and blocklists and the config version; non-empty `triggerGroups` fail closed
+//! so projects using trigger-group sampling do not record 100% of sessions.
 use serde_json::Value;
 
 /// The upload path from remote config, which the other SDKs post to, or
@@ -39,6 +40,9 @@ pub(super) fn eligible(value: Option<&Value>) -> bool {
         return false;
     }
     if optional("eventTriggers").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty)) {
+        return false;
+    }
+    if optional("triggerGroups").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty)) {
         return false;
     }
     if optional("triggerMatchType").is_some_and(|v| !matches!(v.as_str(), Some("all" | "any"))) {

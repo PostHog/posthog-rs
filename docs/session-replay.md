@@ -87,14 +87,15 @@ until another explicit start. Remote disablement stops new acquisitions.
 
 Supported remote settings are `sessionRecording: true` or an unrestricted object.
 Absent/null controls, `sampleRate: "1"` (or equivalent string rate 1),
-zero minimum duration, empty event triggers and a `triggerMatchType` of `all`
-or `any` are neutral. Linked flags, other sample rates, nonempty event triggers,
-positive minimum duration, other `triggerMatchType` values and malformed
-controls prevent recording (`FrameUnavailable::NotPermitted`); this client does
-not support them. Browser-only fields (URL triggers, URL blocklists, trigger
-groups and the config version) are ignored, as in posthog-ios and
-posthog-android. Screenshots post to the remote `endpoint` path, or `/s/` when
-it names none. Unrelated extension fields are tolerated.
+zero minimum duration, empty event triggers, empty trigger groups and a
+`triggerMatchType` of `all` or `any` are neutral. Linked flags, other sample
+rates, nonempty event triggers, nonempty trigger groups, positive minimum
+duration, other `triggerMatchType` values and malformed controls prevent
+recording (`FrameUnavailable::NotPermitted`); this client does not support
+them. Browser-only URL fields (URL triggers, URL blocklists) and the config
+version are ignored, as in posthog-ios and posthog-android. Screenshots post
+to the remote `endpoint` path, or `/s/` when it names none. Unrelated extension
+fields are tolerated.
 
 Acquisition fixes identity, session, timestamp, UUID and ordering. The replay
 window ID is the session ID, so a new session also starts a new replay window. Submission
@@ -157,12 +158,13 @@ allocations are freed safely when returned. A host-held frame cannot be forcibly
 reclaimed by stop or flush.
 
 Frame count is not a process-memory cap. Raw capacities, JPEG working memory,
-encoded envelopes, JSON/base64 and gzip buffers all contribute. Requests are
-bounded to 0.9 MB before compression, under the backend's limit of about 1 MB
-decompressed, as in posthog-js. Oversized pairs split, and a single frame over
-the limit (a JPEG over about 675 KB) is dropped with a sanitized diagnostic.
-Hosts should downscale before acquisition to control memory, encoding cost and
-frame size.
+encoded envelopes, JSON/base64 and gzip buffers all contribute. Although
+Capture accepts up to 25 MB on `/s/`, this SDK bounds each uncompressed request
+to 0.9 MB (matching `posthog-js`'s `RECORDING_MAX_EVENT_SIZE` target) to keep
+batch sizes and in-memory buffers bounded. Oversized pairs split, and a single
+frame over the limit (a JPEG over about 675 KB) is dropped with a sanitized
+diagnostic. Hosts should downscale before acquisition to control memory,
+encoding cost and frame size.
 
 ## Delivery and lifecycle
 

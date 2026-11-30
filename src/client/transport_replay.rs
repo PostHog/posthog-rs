@@ -17,8 +17,10 @@ use crate::client::stateful::replay::EncodedFrame;
 use crate::client::PostHogError;
 
 /// The largest uncompressed `/s/` request body, which also bounds its gzip
-/// output, each envelope and each JPEG. The backend refuses replay requests
-/// over about 1 MB decompressed; posthog-js targets 0.9 MB the same way.
+/// output, each envelope and each JPEG. Capture accepts up to 25 MB on `/s/`;
+/// this SDK keeps batches under 0.9 MB (matching posthog-js's
+/// `RECORDING_MAX_EVENT_SIZE` target) to bound upload size and in-memory
+/// buffers, which caps a single frame's JPEG at about 675 KB.
 pub(crate) const MAX_BODY_BYTES: usize = 900 * 1000;
 const INTERVAL: Duration = Duration::from_secs(1);
 /// Upload attempts per screenshot batch, including the first.
