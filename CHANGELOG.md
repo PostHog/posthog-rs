@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.9.0 — 2026-11-30
+
+### Minor changes
+
+- [ea46ad1](https://github.com/posthog/posthog-rs/commit/ea46ad1e7920ee151a3d048bce0d62d2b0a9faec) `FeatureFlagEvaluations::unresolved_flags()` lists the flags that have a local definition but no value after `evaluate_flags`, each with an `UnresolvedFlagReason`: `ExperienceContinuity`, `UnsupportedDefinition`, `UnresolvedDependency` or `MissingContext`. This tells a flag that local evaluation couldn't decide apart from one that doesn't exist. A flag the `/flags` fallback resolves isn't listed, and neither is a flag outside `flag_keys`. Reading the map makes no request and sends no event. When several causes apply, the reason is the first of experience continuity, unsupported definition, unresolved dependency and missing context, as the evaluate-flags spec requires. Reading an unresolved flag with `is_enabled` or `get_flag` now reports `local_evaluation_inconclusive` instead of `flag_missing` in `$feature_flag_called`. — Thanks @marandaneto!
+
 ## 1.8.1 — 2026-11-30
 
 ### Patch changes
