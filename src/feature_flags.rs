@@ -3,7 +3,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
@@ -309,11 +309,12 @@ impl std::error::Error for InconclusiveMatchError {}
 pub(crate) struct MatchError {
     pub(crate) message: String,
     pub(crate) reason: UnresolvedFlagReason,
-    /// The flag whose dependency on itself, directly or through other flags,
-    /// caused the failure. Flags on that cycle report an unsupported
-    /// definition, and flags that only depend on one of them report an
-    /// unresolved dependency.
-    cycle_start: Option<String>,
+    /// Flags whose dependency on themselves, directly or through other flags,
+    /// caused the failure and that are still being evaluated. A flag between
+    /// one of them and where the cycle was found is on that cycle and reports
+    /// an unsupported definition. A flag that only depends on a cycle reports
+    /// an unresolved dependency.
+    cycle_starts: BTreeSet<String>,
 }
 
 impl MatchError {
@@ -325,7 +326,7 @@ impl MatchError {
         Self {
             message: message.to_string(),
             reason,
-            cycle_start: None,
+            cycle_starts: BTreeSet::new(),
         }
     }
 
@@ -1145,6 +1146,7 @@ pub(crate) fn match_flag_definition(
     let dependencies = DependencyResults::default();
     let path = DependencyPath {
         key: &flag.key,
+        depth: 0,
         parent: None,
     };
     let scope = EvaluationScope {
@@ -1231,8 +1233,17 @@ struct EvaluationScope<'a> {
 /// One flag on the chain of dependencies being evaluated.
 struct DependencyPath<'a> {
     key: &'a str,
+    depth: usize,
     parent: Option<&'a DependencyPath<'a>>,
 }
+
+/// How deep a chain of flag dependencies local evaluation follows, so a long
+/// chain can't overflow the stack. Real chains are a few flags long.
+const MAX_DEPENDENCY_DEPTH: usize = 50;
+
+/// How many dependency evaluations one flag evaluation runs, so a definition
+/// whose dependencies branch and rejoin can't take exponential time.
+const MAX_DEPENDENCY_EVALUATIONS: u32 = 10_000;
 
 impl DependencyPath<'_> {
     fn contains(&self, key: &str) -> bool {
@@ -1252,9 +1263,7 @@ impl DependencyPath<'_> {
 #[derive(Default)]
 struct DependencyResults {
     results: RefCell<HashMap<String, Result<FlagValue, MatchError>>>,
-    /// Bumped on every cycle found. A result computed while a cycle was found
-    /// depends on the path it was reached by, so it isn't kept.
-    cycles: Cell<u32>,
+    evaluations: Cell<u32>,
 }
 
 /// Shared feature flag evaluation engine. Public entry points differ only in
@@ -1279,7 +1288,7 @@ where
     let flag_aggregation = flag.filters.aggregation_group_type_index;
 
     let mut inconclusive_reason: Option<UnresolvedFlagReason> = None;
-    let mut cycle_start: Option<String> = None;
+    let mut cycle_starts = BTreeSet::new();
 
     for condition in &flag.filters.groups {
         let (effective_bucketing, effective_properties) = match resolve_condition_target(
@@ -1313,7 +1322,7 @@ where
                         Ok(true) => {}
                         Err(error) => {
                             reason = UnresolvedFlagReason::pick(Some(reason), error.reason);
-                            cycle_start = cycle_start.or(error.cycle_start);
+                            cycle_starts.extend(error.cycle_starts);
                         }
                     }
                 }
@@ -1362,7 +1371,7 @@ where
             Err(err) => {
                 inconclusive_reason =
                     Some(UnresolvedFlagReason::pick(inconclusive_reason, err.reason));
-                cycle_start = cycle_start.or(err.cycle_start);
+                cycle_starts.extend(err.cycle_starts);
             }
         }
     }
@@ -1372,7 +1381,7 @@ where
             "Can't determine if feature flag is enabled or not with given properties",
             reason,
         );
-        error.cycle_start = cycle_start;
+        error.cycle_starts = cycle_starts;
         return Err(error);
     }
 
@@ -1389,7 +1398,7 @@ fn keep_higher_precedence(current: Option<MatchError>, new: MatchError) -> Match
         } else {
             (new, current)
         };
-    kept.cycle_start = kept.cycle_start.or(other.cycle_start);
+    kept.cycle_starts.extend(other.cycle_starts);
     kept
 }
 
@@ -1732,24 +1741,29 @@ fn match_nested_cohort(
 /// person properties, groups, cohorts and dependencies.
 fn match_dependency(flag: &FeatureFlag, scope: EvaluationScope) -> Result<FlagValue, MatchError> {
     if scope.path.is_some_and(|path| path.contains(&flag.key)) {
-        scope
-            .dependencies
-            .cycles
-            .set(scope.dependencies.cycles.get() + 1);
         let mut error = MatchError::new(&format!(
             "Flag '{}' depends on itself through its dependencies",
             flag.key
         ));
-        error.cycle_start = Some(flag.key.clone());
+        error.cycle_starts.insert(flag.key.clone());
         return Err(error);
     }
     if let Some(result) = scope.dependencies.results.borrow().get(&flag.key) {
         return result.clone();
     }
 
-    let cycles = scope.dependencies.cycles.get();
+    let depth = scope.path.map_or(0, |path| path.depth + 1);
+    let evaluations = scope.dependencies.evaluations.get() + 1;
+    scope.dependencies.evaluations.set(evaluations);
+    if depth > MAX_DEPENDENCY_DEPTH || evaluations > MAX_DEPENDENCY_EVALUATIONS {
+        return Err(MatchError::new(
+            "Flag dependencies are nested or branch too much to evaluate locally",
+        ));
+    }
+
     let path = DependencyPath {
         key: &flag.key,
+        depth,
         parent: scope.path,
     };
     let result = match_flag_in_scope(
@@ -1759,7 +1773,13 @@ fn match_dependency(flag: &FeatureFlag, scope: EvaluationScope) -> Result<FlagVa
             ..scope
         },
     );
-    if scope.dependencies.cycles.get() == cycles {
+    // A result that depends on a cycle still being evaluated above it depends
+    // on the path it was reached by, so it isn't kept.
+    let open_cycle = result
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.cycle_starts.iter().any(|start| start != &flag.key));
+    if !open_cycle {
         scope
             .dependencies
             .results
@@ -1801,7 +1821,7 @@ fn match_flag_dependency_property(
     let flag_value = match_dependency(flag, scope).map_err(|error| {
         // A flag on a dependency cycle has an unsupported definition. Any other
         // failure is the dependency's own, reported on its own entry.
-        let on_cycle = error.cycle_start.is_some();
+        let on_cycle = !error.cycle_starts.is_empty();
         let mut dependency_error = MatchError::with_reason(
             &format!(
                 "Flag dependency '{flag_key}' can't be evaluated: {}",
@@ -1813,12 +1833,13 @@ fn match_flag_dependency_property(
                 UnresolvedFlagReason::UnresolvedDependency
             },
         );
-        // The cycle ends at the flag it started from, so the flags that only
+        // A cycle ends at the flag it started from, so the flags that only
         // depend on that one report an unresolved dependency.
-        let current = scope.path.map(|path| path.key);
-        dependency_error.cycle_start = error
-            .cycle_start
-            .filter(|start| Some(start.as_str()) != current);
+        let mut cycle_starts = error.cycle_starts;
+        if let Some(path) = scope.path {
+            cycle_starts.remove(path.key);
+        }
+        dependency_error.cycle_starts = cycle_starts;
         dependency_error
     })?;
 
@@ -6778,5 +6799,158 @@ mod tests {
             UnresolvedFlagReason::MissingContext.as_str(),
             "missing_context"
         );
+    }
+
+    fn dependency_flag(key: &str, conditions: &[&[&str]]) -> FeatureFlag {
+        let groups: Vec<_> = conditions
+            .iter()
+            .map(|dependencies| {
+                let properties: Vec<_> = dependencies
+                    .iter()
+                    .map(|dependency| json!({"key": format!("$feature/{dependency}"), "type": "flag", "operator": "exact", "value": true}))
+                    .collect();
+                json!({"properties": properties, "rollout_percentage": 100})
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "key": key,
+            "active": true,
+            "filters": {"groups": groups}
+        }))
+        .unwrap()
+    }
+
+    fn dependency_reason(flags: &HashMap<String, FeatureFlag>, key: &str) -> UnresolvedFlagReason {
+        context_flag(
+            &flags[key],
+            &HashMap::new(),
+            &HashMap::new(),
+            flags,
+            &HashMap::new(),
+        )
+        .unwrap_err()
+        .reason
+    }
+
+    #[test]
+    fn overlapping_cycles_report_the_same_reason_in_any_condition_order() {
+        for c_conditions in [&[&["b"][..], &["a"][..]][..], &[&["a"][..], &["b"][..]][..]] {
+            let flags = HashMap::from([
+                ("a".to_string(), dependency_flag("a", &[&["b"]])),
+                ("b".to_string(), dependency_flag("b", &[&["c"]])),
+                ("c".to_string(), dependency_flag("c", c_conditions)),
+            ]);
+            for key in ["a", "b", "c"] {
+                assert_eq!(
+                    dependency_reason(&flags, key),
+                    UnresolvedFlagReason::UnsupportedDefinition,
+                    "{key} with c's conditions {c_conditions:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dependency_chain_too_deep_to_follow_is_inconclusive() {
+        let mut flags = HashMap::new();
+        flags.insert("f0".to_string(), dependency_flag("f0", &[&[]]));
+        for i in 1..5_000 {
+            let key = format!("f{i}");
+            let dependency = format!("f{}", i - 1);
+            flags.insert(
+                key.clone(),
+                dependency_flag(&key, &[&[dependency.as_str()]]),
+            );
+        }
+        assert!(context_flag(
+            &flags["f4999"],
+            &HashMap::new(),
+            &HashMap::new(),
+            &flags,
+            &HashMap::new()
+        )
+        .is_err());
+        assert_eq!(
+            context_flag(
+                &flags["f40"],
+                &HashMap::new(),
+                &HashMap::new(),
+                &flags,
+                &HashMap::new()
+            )
+            .unwrap(),
+            FlagValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn diamonds_above_a_cyclic_dependency_are_evaluated_quickly() {
+        // Each level has two alternative conditions on the next level, and the
+        // last level depends on itself, so every path ends in a cycle.
+        let levels = 40;
+        let mut flags = HashMap::new();
+        flags.insert("leaf".to_string(), dependency_flag("leaf", &[&["leaf"]]));
+        let next = |i: usize| {
+            if i + 1 == levels {
+                "leaf".to_string()
+            } else {
+                format!("l{}", i + 1)
+            }
+        };
+        for i in 0..levels {
+            let key = format!("l{i}");
+            let (left, right) = (format!("{key}-left"), format!("{key}-right"));
+            let next_key = next(i);
+            flags.insert(
+                key.clone(),
+                dependency_flag(&key, &[&[left.as_str()], &[right.as_str()]]),
+            );
+            flags.insert(
+                left.clone(),
+                dependency_flag(&left, &[&[next_key.as_str()]]),
+            );
+            flags.insert(
+                right.clone(),
+                dependency_flag(&right, &[&[next_key.as_str()]]),
+            );
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(
+            dependency_reason(&flags, "l0"),
+            UnresolvedFlagReason::UnresolvedDependency
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn mutually_dependent_diamonds_are_evaluated_quickly() {
+        // Every flag on a level depends on both flags of the next, and the last
+        // level depends back on the first, so results can't be reused.
+        let levels = 40;
+        let mut flags = HashMap::new();
+        for i in 0..levels {
+            let next = (i + 1) % levels;
+            let dependencies = [format!("x{next}"), format!("y{next}")];
+            for side in ["x", "y"] {
+                let key = format!("{side}{i}");
+                flags.insert(
+                    key.clone(),
+                    dependency_flag(
+                        &key,
+                        &[&[dependencies[0].as_str()], &[dependencies[1].as_str()]],
+                    ),
+                );
+            }
+        }
+        let started = std::time::Instant::now();
+        assert!(context_flag(
+            &flags["x0"],
+            &HashMap::new(),
+            &HashMap::new(),
+            &flags,
+            &HashMap::new()
+        )
+        .is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }
