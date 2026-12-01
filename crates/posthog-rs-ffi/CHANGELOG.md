@@ -1,5 +1,33 @@
 # posthog-rs-ffi
 
+## 0.2.2 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@1.11.0
+
+## 0.2.1 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@1.10.1
+
+## 0.2.0 — 2026-12-01
+
+### Minor changes
+
+- [26bac7b](https://github.com/posthog/posthog-rs/commit/26bac7b4c14e948e3a182d8b044e08e50194425e) `posthog_evaluate_flags` accepts a `device_id` field in `options_json`, for flags that bucket on a device ID. Without it, a non-empty `$device_id` person property is used. — Thanks @marandaneto!
+
+### Patch changes
+
+- Updated dependencies: posthog@1.10.0
+
+## 0.1.9 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@1.9.1
+
 ## 0.1.8 — 2026-11-30
 
 ### Patch changes
