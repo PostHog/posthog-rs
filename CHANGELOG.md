@@ -1,5 +1,19 @@
 # posthog-rs
 
+## 1.10.0 — 2026-12-01
+
+### Minor changes
+
+- [1869370](https://github.com/posthog/posthog-rs/commit/1869370518c7fedf44ebefa1c9313a5ac15165e4) `evaluate_flags` now returns the snapshot when the `/flags` fallback fails and local evaluation left flags unresolved, so `unresolved_flags()` can be read. The evaluate-flags spec requires this. Before, it returned the request error and the reasons were lost.
+  
+  This changes behavior for callers that use local evaluation. When every requested flag that has a local definition is unresolved and `/flags` fails, `evaluate_flags` used to return `Err(Error::Connection)` or `Err(Error::Serialization)`. It now returns `Ok` with a snapshot that holds no values and lists those flags in `unresolved_flags()`. To still observe the failed request, register an `on_error` hook on `ClientOptionsBuilder`, which receives it as `PostHogError::FeatureFlags`. `evaluate_flags` still returns the error when local evaluation left no flag unresolved, for example when no requested flag has a local definition. Reading an unresolved flag from that snapshot reports `errors_while_computing_flags` and `local_evaluation_inconclusive` in `$feature_flag_called`. — Thanks @marandaneto!
+- [26bac7b](https://github.com/posthog/posthog-rs/commit/26bac7b4c14e948e3a182d8b044e08e50194425e) Local feature flag evaluation supports flags that bucket on a device ID. Pass it with the new `EvaluateFlagsOptions::device_id`; without one, a non-empty `$device_id` person property is used. A device-bucketed flag's person conditions hash the device ID for rollout and variant selection, and so do flag dependencies, while group conditions keep hashing the group key. Without a device ID, every person condition whose filters match is inconclusive, whatever its rollout or variants, so the flag falls back to `/flags` unless a group condition decides it. An explicit `device_id` is also sent to `/flags`. — Thanks @marandaneto!
+
+### Patch changes
+
+- [1bb3e8b](https://github.com/posthog/posthog-rs/commit/1bb3e8b32c03d3adb2438d5620960c5b1c2c04d2) A `/flags` response with `quotaLimited` now parses. The flags service sends it as the list of resources whose quota is spent, such as `["feature_flags"]`, but posthog-rs expected `true` or `false`, so `evaluate_flags` returned `Error::Serialization` for any quota-limited response. The flags are now reported as quota limited only when the list contains `feature_flags`, and `$feature_flag_called` events report `quota_limited`. A list naming only other resources, such as `["recordings"]`, no longer stops flags from being read. — Thanks @marandaneto!
+- [26bac7b](https://github.com/posthog/posthog-rs/commit/26bac7b4c14e948e3a182d8b044e08e50194425e) Local feature flag evaluation honors experiment holdouts, so it agrees with `/flags`. A held-out person, device or group resolves to `holdout-<id>` before the release conditions, and its payload is the one stored under that key. A feature enrollment decision still comes first. A holdout above 0% on a group flag without a group key, or on a device-bucketed person-level flag without a device ID, is inconclusive and falls back to `/flags`. — Thanks @marandaneto!
+
 ## 1.9.1 — 2026-11-30
 
 ### Patch changes
