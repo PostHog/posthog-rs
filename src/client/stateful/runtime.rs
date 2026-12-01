@@ -111,8 +111,9 @@ impl DrainReport {
 /// running with a persistent event store, a failed event disk write reports
 /// through `on_error` and drops that event while client-state write failures
 /// keep live state in memory for retry. No network request is required to
-/// establish readiness. Feature flag requests run independently of event
-/// delivery, on a bounded request worker that does not own event storage.
+/// establish readiness. Project configuration and feature flag requests run
+/// independently of event delivery, on a bounded request worker that does not
+/// own event storage.
 ///
 /// Persistent namespaces permit only one live owner. A second client with the
 /// same storage scope uses a generated or bootstrap identity in memory instead
@@ -131,7 +132,7 @@ pub struct Client {
     shutdown_timeout: Duration,
     shutdown: Option<shutdown::Shutdown>,
     pub(super) producer: Option<Producer>,
-    pub(super) flag_loader: Option<super::flags::FlagLoader>,
+    pub(super) flag_loader: Option<Arc<super::flags::FlagLoader>>,
     pub(super) state: Option<StateWriter>,
     pub(super) transport: Option<TransportHandle>,
     pub(super) closed: AtomicBool,
@@ -285,10 +286,10 @@ impl Client {
             shutdown: Some(shutdown),
             shutdown_timeout: config.shutdown_timeout,
             producer: Some(producer),
-            flag_loader: Some(super::flags::FlagLoader::new(
+            flag_loader: Some(Arc::new(super::flags::FlagLoader::new(
                 config.transport_options(),
                 config.on_feature_flags.clone(),
-            )),
+            ))),
             state: Some(state),
             transport: Some(transport),
             closed: AtomicBool::new(false),
@@ -305,9 +306,7 @@ impl Client {
             .unwrap()
             .listeners
             .notify_ready(&client.state.as_ref().unwrap().access());
-        if config.preload_feature_flags {
-            client.reload_feature_flags();
-        }
+        client.load_remote_config(config.preload_feature_flags);
         client
     }
 
@@ -483,8 +482,9 @@ impl Client {
     /// about 1 s for pending local writes, whereas exiting immediately without
     /// dropping can lose events not yet written to disk. Already-started work owns
     /// its resources through completion; return does not promise every event
-    /// reached disk. An in-flight feature flags request is not awaited or retried;
-    /// its result is discarded.
+    /// reached disk. An in-flight remote configuration or feature flags request is
+    /// not awaited or retried; its result is discarded, and a failure that arrives
+    /// after shutdown starts is not reported to `on_error`.
     /// Application callback-capture destructors may run synchronously and block
     /// outside the SDK-controlled waiting bound. Worker callbacks and synchronous
     /// capture hooks request closure but return Deferred instead of waiting.
