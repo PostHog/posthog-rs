@@ -233,8 +233,9 @@ pub enum UnresolvedFlagReason {
     UnsupportedDefinition,
     /// A flag the definition depends on was unresolved.
     UnresolvedDependency,
-    /// The call did not pass a property or group property the flag needs, or
-    /// passed it in a form the evaluator cannot use.
+    /// The call did not pass a property, group property or device ID the flag
+    /// needs, or a group key its holdout needs, or passed it in a form the
+    /// evaluator cannot use.
     MissingContext,
 }
 
@@ -1040,7 +1041,6 @@ enum ConditionTarget<'a> {
 /// group key and group properties to be present.
 #[allow(clippy::too_many_arguments)]
 fn resolve_condition_target<'a>(
-    flag: &FeatureFlag,
     condition: &FeatureFlagCondition,
     flag_aggregation: Option<i32>,
     person_bucketing_id: Option<&str>,
@@ -1059,15 +1059,9 @@ fn resolve_condition_target<'a>(
                 bucketing: bucketing.to_string(),
                 properties: person_properties,
             },
-            // Hashing the distinct ID instead could disagree with the flags
-            // service, so only a condition the hash can't decide is evaluated.
-            None if condition_needs_bucketing_hash(flag, condition) => {
-                ConditionTarget::MissingDeviceId {
-                    properties: person_properties,
-                }
-            }
-            None => ConditionTarget::Use {
-                bucketing: String::new(),
+            // Never hashed with the distinct ID instead, which could disagree
+            // with the flags service.
+            None => ConditionTarget::MissingDeviceId {
                 properties: person_properties,
             },
         },
@@ -1076,7 +1070,8 @@ fn resolve_condition_target<'a>(
             let Some(group_type) = group_type_mapping.get(&key) else {
                 return ConditionTarget::Skip;
             };
-            let Some(group_key) = groups.get(group_type) else {
+            // An empty key is no key, as the flags service's `is_usable_group_key` decides.
+            let Some(group_key) = groups.get(group_type).filter(|key| !key.is_empty()) else {
                 return ConditionTarget::Skip;
             };
             let Some(props) = group_properties.get(group_type) else {
@@ -1149,22 +1144,6 @@ fn variant_override<'a>(
         .iter()
         .any(|variant| variant.key == variant_override)
         .then_some(variant_override)
-}
-
-/// Whether the bucketing hash can change this condition's outcome, as the flags
-/// service's `condition_needs_bucketing_hash` decides it.
-fn condition_needs_bucketing_hash(flag: &FeatureFlag, condition: &FeatureFlagCondition) -> bool {
-    if condition.rollout_percentage.unwrap_or(100.0) < 100.0 {
-        return true;
-    }
-    let first_live_variant = flag.filters.multivariate.as_ref().and_then(|multivariate| {
-        multivariate
-            .variants
-            .iter()
-            .find(|variant| variant.rollout_percentage > 0.0)
-    });
-    first_live_variant.is_some_and(|variant| variant.rollout_percentage < 100.0)
-        && variant_override(flag, condition).is_none()
 }
 
 /// The device ID to bucket on: the explicit one, else a `$device_id` person
@@ -1399,13 +1378,19 @@ fn evaluate_flag_in_scope(
         ..
     } = scope;
     let person_bucketing_id = person_bucketing_id(flag, metadata, ctx.distinct_id, device_id);
+    let property_matcher =
+        |property: &Property, properties: &HashMap<String, serde_json::Value>| {
+            match_property_in_scope(property, properties, scope)
+        };
     if let Some(result) = metadata_result(
         flag,
         person_properties,
         metadata,
         person_bucketing_id,
         ctx.groups,
+        ctx.group_properties,
         ctx.group_type_mapping,
+        &property_matcher,
     ) {
         return result;
     }
@@ -1416,21 +1401,27 @@ fn evaluate_flag_in_scope(
         ctx.groups,
         ctx.group_properties,
         ctx.group_type_mapping,
-        |property, properties| match_property_in_scope(property, properties, scope),
+        property_matcher,
     )
 }
 
 /// The result of an active flag whose metadata decides it before its release
 /// conditions are read: experience continuity, then feature enrollment, then
 /// the holdout. `person_bucketing_id` is from [`person_bucketing_id`].
-pub(crate) fn metadata_result(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn metadata_result<F>(
     flag: &FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
     metadata: &DefinitionMetadataMap,
     person_bucketing_id: Option<&str>,
     groups: &HashMap<String, String>,
+    group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
     group_type_mapping: &HashMap<String, String>,
-) -> Option<Result<FlagValue, MatchError>> {
+    property_matcher: &F,
+) -> Option<Result<FlagValue, MatchError>>
+where
+    F: Fn(&Property, &HashMap<String, serde_json::Value>) -> Result<bool, MatchError>,
+{
     let metadata = metadata.get(&flag.key).filter(|_| flag.active)?;
     if metadata.ensure_experience_continuity {
         return Some(Err(MatchError::with_reason(
@@ -1443,48 +1434,101 @@ pub(crate) fn metadata_result(
     }
     let holdout = metadata.holdout?;
     // The holdout hashes the flag-level identity, whatever a condition aggregates on.
-    let Some(index) = flag.filters.aggregation_group_type_index else {
-        return match_holdout(holdout, person_bucketing_id);
+    let identity = match flag.filters.aggregation_group_type_index {
+        None => person_bucketing_id.ok_or_else(|| {
+            MatchError::missing_context("Flag has a holdout and its device ID was not passed")
+        }),
+        Some(index) => match group_type_mapping.get(&index.to_string()) {
+            // Passing a group key can't resolve an index with no group type.
+            None => Err(MatchError::new(
+                "Flag has a holdout on a group type index with no group type",
+            )),
+            Some(group_type) => groups
+                .get(group_type)
+                .map(String::as_str)
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| {
+                    MatchError::missing_context(
+                        "Flag has a holdout and its group key was not passed",
+                    )
+                }),
+        },
     };
-    let group_key = group_type_mapping
-        .get(&index.to_string())
-        .and_then(|group_type| groups.get(group_type))
-        .filter(|key| !key.is_empty());
-    match group_key {
-        Some(key) => match_holdout(holdout, Some(key)),
-        // The flags service hashes an empty identifier here, so even a full
-        // holdout is left to it.
-        None if holdout.clamped_percentage() > 0.0 => Some(Err(MatchError::missing_context(
-            "Flag has a holdout and its group key was not passed",
-        ))),
-        None => None,
+    let identity_error = match identity {
+        Ok(bucketing_id) => return match_holdout(holdout, bucketing_id),
+        // A 0% holdout excludes no one, so it needs no identity. Any other
+        // percentage is left to `/flags`, as the sdk-specs require: the flags
+        // service holds everyone out at 100% without hashing, but below that
+        // it hashes an empty identifier, which a local result can't reproduce.
+        Err(_) if holdout.clamped_percentage() <= 0.0 => return None,
+        Err(error) => error,
+    };
+    // No release condition can decide the flag, but a cause in one that
+    // outranks the missing identity is reported instead.
+    let condition_cause = release_condition_cause(
+        flag,
+        person_bucketing_id,
+        person_properties,
+        groups,
+        group_properties,
+        group_type_mapping,
+        property_matcher,
+    );
+    Some(Err(match condition_cause {
+        Some(cause) => keep_higher_precedence(Some(identity_error), cause),
+        None => identity_error,
+    }))
+}
+
+/// The highest-precedence cause the release conditions' filters report, for a
+/// flag whose holdout leaves it inconclusive. A filter that rules its condition
+/// out contributes none, and the rollout is never read.
+fn release_condition_cause<F>(
+    flag: &FeatureFlag,
+    person_bucketing_id: Option<&str>,
+    person_properties: &HashMap<String, serde_json::Value>,
+    groups: &HashMap<String, String>,
+    group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
+    group_type_mapping: &HashMap<String, String>,
+    property_matcher: &F,
+) -> Option<MatchError>
+where
+    F: Fn(&Property, &HashMap<String, serde_json::Value>) -> Result<bool, MatchError>,
+{
+    let no_properties = HashMap::new();
+    let mut cause = None;
+    for condition in &flag.filters.groups {
+        let properties = match resolve_condition_target(
+            condition,
+            flag.filters.aggregation_group_type_index,
+            person_bucketing_id,
+            person_properties,
+            groups,
+            group_properties,
+            group_type_mapping,
+        ) {
+            ConditionTarget::Use { properties, .. }
+            | ConditionTarget::MissingDeviceId { properties } => properties,
+            ConditionTarget::Inconclusive => &no_properties,
+            ConditionTarget::Skip => continue,
+        };
+        if let Err(error) = condition_filters_match(condition, properties, property_matcher) {
+            cause = Some(keep_higher_precedence(cause, error));
+        }
     }
+    cause
 }
 
 const HOLDOUT_HASH_PREFIX: &str = "holdout-";
 
 /// `Some(holdout-<id>)` when the identifier is held out, `None` to continue with
-/// the release conditions. Without an identifier only a holdout the hash can't
-/// decide resolves.
-fn match_holdout(
-    holdout: Holdout,
-    bucketing_id: Option<&str>,
-) -> Option<Result<FlagValue, MatchError>> {
+/// the release conditions.
+fn match_holdout(holdout: Holdout, bucketing_id: &str) -> Option<Result<FlagValue, MatchError>> {
     let percentage = holdout.clamped_percentage();
     let held_out = FlagValue::String(format!("{HOLDOUT_HASH_PREFIX}{}", holdout.id));
     if percentage >= 100.0 {
         return Some(Ok(held_out));
     }
-    let bucketing_id = match bucketing_id {
-        Some(id) => id,
-        // A 0% holdout excludes no one the hash could pick.
-        None if percentage <= 0.0 => return None,
-        None => {
-            return Some(Err(MatchError::missing_context(
-                "Flag has a holdout and its device ID was not passed",
-            )))
-        }
-    };
     // Inclusive, so an exact zero hash is held out even at 0%.
     (holdout_hash(bucketing_id) <= percentage / 100.0).then_some(Ok(held_out))
 }
@@ -1591,7 +1635,6 @@ where
 
     for condition in &flag.filters.groups {
         let (effective_bucketing, effective_properties) = match resolve_condition_target(
-            flag,
             condition,
             flag_aggregation,
             person_bucketing_id,
@@ -2493,7 +2536,7 @@ fn check_filter_definition(property: &Property) -> Result<(), MatchError> {
     }
 }
 
-fn match_property_with_version(
+pub(crate) fn match_property_with_version(
     property: &Property,
     properties: &HashMap<String, serde_json::Value>,
     property_matching_version: i64,
@@ -6394,17 +6437,15 @@ mod tests {
         let boundary = holdout_hash("user-0") * 100.0;
         assert_eq!(boundary / 100.0, holdout_hash("user-0"));
         assert!(matches!(
-            match_holdout(holdout(boundary), Some("user-0")),
+            match_holdout(holdout(boundary), "user-0"),
             Some(Ok(FlagValue::String(variant))) if variant == "holdout-727"
         ));
-        assert!(match_holdout(holdout(boundary - 1e-9), Some("user-0")).is_none());
-        assert!(match_holdout(holdout(0.0), Some("user-0")).is_none());
-        assert!(match_holdout(holdout(0.0), None).is_none());
+        assert!(match_holdout(holdout(boundary - 1e-9), "user-0").is_none());
+        assert!(match_holdout(holdout(0.0), "user-0").is_none());
         assert!(matches!(
-            match_holdout(holdout(150.0), None),
+            match_holdout(holdout(150.0), "user-5"),
             Some(Ok(FlagValue::String(_)))
         ));
-        assert!(matches!(match_holdout(holdout(20.0), None), Some(Err(_))));
     }
 
     fn context_flag(

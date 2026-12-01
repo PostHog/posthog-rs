@@ -326,6 +326,18 @@ fn a_group_flag_without_a_group_key_is_inconclusive_unless_the_holdout_is_zero()
         ),
         Some(FlagValue::Boolean(false))
     );
+    // An empty key is no key, so the 0% holdout needs none and the only
+    // condition is skipped, whether or not group properties were passed.
+    let mut empty_key_without_properties = person("user-1");
+    empty_key_without_properties
+        .groups
+        .insert("company".to_string(), String::new());
+    for inputs in [person("user-1").company(""), empty_key_without_properties] {
+        assert_eq!(
+            evaluate(vec![company_beta(json!(0))], "company-beta", &inputs),
+            Some(FlagValue::Boolean(false))
+        );
+    }
     assert_eq!(
         evaluate(
             vec![company_beta(json!(50))],
@@ -361,24 +373,29 @@ fn a_device_bucketed_flag_hashes_the_device_id() {
 }
 
 #[test]
-fn a_device_bucketed_flag_without_a_device_id_needs_one_only_for_a_partial_holdout() {
+fn a_device_bucketed_flag_without_a_device_id_needs_one_for_any_nonzero_holdout() {
+    // The person condition needs the device ID too, so a group condition decides
+    // the flag once the holdout lets it.
     let flag = |percentage: Value| {
         checkout(
-            json!({"holdout": holdout(percentage), "groups": [{"properties": [], "rollout_percentage": 100.0, "variant": "control"}]}),
+            json!({"holdout": holdout(percentage), "groups": [
+                {"properties": [], "rollout_percentage": 100.0, "variant": "control"},
+                {"properties": [], "rollout_percentage": 100.0, "variant": "test", "aggregation_group_type_index": 0}
+            ]}),
             json!({"bucketing_identifier": "device_id"}),
         )
     };
+    let inputs = person("user-1").company("acme");
+    for percentage in [json!(20), json!(100)] {
+        assert_eq!(
+            evaluate(vec![flag(percentage.clone())], "checkout", &inputs),
+            None,
+            "exclusion percentage {percentage}"
+        );
+    }
     assert_eq!(
-        evaluate(vec![flag(json!(20))], "checkout", &person("user-1")),
-        None
-    );
-    assert_eq!(
-        evaluate(vec![flag(json!(100))], "checkout", &person("user-1")),
-        held_out()
-    );
-    assert_eq!(
-        evaluate(vec![flag(json!(0))], "checkout", &person("user-1")),
-        control()
+        evaluate(vec![flag(json!(0))], "checkout", &inputs),
+        Some(FlagValue::String("test".to_string()))
     );
 }
 

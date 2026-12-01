@@ -1,9 +1,9 @@
 use crate::client::{apply_on_error_hooks, OnErrorHook, SdkIdentity};
 use crate::feature_flags::{
     match_feature_flag_with_version, match_flag_definition, match_flag_definition_with_results,
-    metadata_result, person_bucketing_id, resolve_device_id, CohortDefinition, DefinitionMetadata,
-    DefinitionMetadataMap, DependencyResults, EvaluationContext, FeatureFlag, FlagValue,
-    InconclusiveMatchError, MatchError, WireFlag,
+    match_property_with_version, metadata_result, person_bucketing_id, resolve_device_id,
+    CohortDefinition, DefinitionMetadata, DefinitionMetadataMap, DependencyResults,
+    EvaluationContext, FeatureFlag, FlagValue, InconclusiveMatchError, MatchError, WireFlag,
 };
 use crate::{Error, LocalEvaluationFailure, PostHogError};
 use reqwest::header::{HeaderMap, ETAG, IF_NONE_MATCH, USER_AGENT};
@@ -367,7 +367,8 @@ impl FlagCache {
     /// Return a cached feature flag by key.
     ///
     /// [`LocalEvaluator`] also uses parts of the definition that are not on
-    /// [`FeatureFlag`], such as its early-access enrollment.
+    /// [`FeatureFlag`]: early-access enrollment, experience continuity, device
+    /// ID bucketing and the experiment holdout.
     pub fn get_flag(&self, key: &str) -> Option<FeatureFlag> {
         self.snapshot.read().unwrap().flags.get(key).cloned()
     }
@@ -1041,6 +1042,11 @@ impl LocalEvaluator {
     /// group via `aggregation_group_type_index`; pass empty maps for
     /// person-targeted flags.
     ///
+    /// The flag's definition metadata applies too, including its experiment
+    /// holdout. A flag that buckets on a device ID hashes the `$device_id`
+    /// person property; pass a device ID explicitly with
+    /// [`EvaluateFlagsOptions::device_id`](crate::EvaluateFlagsOptions::device_id).
+    ///
     /// # Returns
     ///
     /// `Ok(Some(value))` when the flag is present and evaluated,
@@ -1049,7 +1055,8 @@ impl LocalEvaluator {
     /// # Errors
     ///
     /// Returns [`InconclusiveMatchError`] when required properties, cohorts, or
-    /// dependent flags are unavailable locally.
+    /// dependent flags are unavailable locally, or when a device-bucketed flag
+    /// or a holdout needs a device ID or group key that wasn't passed.
     #[instrument(
         skip(self, person_properties, groups, group_properties),
         level = "trace"
@@ -1130,13 +1137,18 @@ impl LocalEvaluator {
                     distinct_id,
                     resolve_device_id(None, person_properties),
                 );
+                let property_matching_version = snapshot.property_matching_version;
                 let result = metadata_result(
                     flag,
                     person_properties,
                     &snapshot.flag_metadata,
                     person_bucketing_id,
                     groups,
+                    group_properties,
                     &snapshot.group_type_mapping,
+                    &|property, properties| {
+                        match_property_with_version(property, properties, property_matching_version)
+                    },
                 )
                 .unwrap_or_else(|| {
                     match_feature_flag_with_version(
@@ -1350,7 +1362,7 @@ mod tests {
         fn evaluator(flags: serde_json::Value) -> LocalEvaluator {
             let definitions: LocalEvaluationResponse = serde_json::from_value(json!({
                 "flags": flags,
-                "group_type_mapping": {"0": "company"},
+                "group_type_mapping": {"0": "company", "1": "project"},
                 "cohorts": {}
             }))
             .unwrap();
@@ -1744,7 +1756,141 @@ mod tests {
         }
 
         #[test]
-        fn a_person_condition_the_hash_cannot_change_resolves_without_a_device_id() {
+        fn a_holdout_missing_its_identity_reports_a_higher_precedence_condition_cause() {
+            let flag = |filters: serde_json::Value| {
+                let mut flag = json!({
+                    "key": "device-flag",
+                    "active": true,
+                    "bucketing_identifier": "device_id",
+                    "filters": {
+                        "holdout": {"id": 727, "exclusion_percentage": 20},
+                        "groups": [{"properties": [], "rollout_percentage": 100}]
+                    }
+                });
+                for (key, value) in filters.as_object().unwrap() {
+                    flag["filters"][key] = value.clone();
+                }
+                flag
+            };
+            let condition = |property: serde_json::Value| json!({"groups": [{"properties": [property], "rollout_percentage": 100}]});
+            let unknown_operator = condition(
+                json!({"key": "plan", "value": "pro", "operator": "operator_from_the_future", "type": "person"}),
+            );
+            let mut pro = Inputs::new("user-1", None);
+            pro.person_properties
+                .insert("plan".to_string(), json!("pro"));
+
+            assert_eq!(
+                reason_of(
+                    &evaluator(json!([flag(unknown_operator.clone())])),
+                    "device-flag",
+                    &pro
+                ),
+                UnresolvedFlagReason::UnsupportedDefinition
+            );
+
+            let unresolved_parent = json!({
+                "key": "parent",
+                "active": true,
+                "ensure_experience_continuity": true,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+            });
+            let depends_on_parent = condition(json!({
+                "key": "parent",
+                "type": "flag",
+                "value": true,
+                "operator": "flag_evaluates_to",
+                "dependency_chain": ["parent"]
+            }));
+            assert_eq!(
+                reason_of(
+                    &evaluator(json!([flag(depends_on_parent), unresolved_parent])),
+                    "device-flag",
+                    &pro
+                ),
+                UnresolvedFlagReason::UnresolvedDependency
+            );
+
+            // A filter that rules its condition out contributes no cause.
+            let mut free = Inputs::new("user-1", None);
+            free.person_properties
+                .insert("plan".to_string(), json!("free"));
+            let ruled_out = json!({"groups": [{
+                "properties": [
+                    {"key": "plan", "value": "pro", "operator": "exact", "type": "person"},
+                    {"key": "plan", "value": "pro", "operator": "operator_from_the_future", "type": "person"}
+                ],
+                "rollout_percentage": 100
+            }]});
+            assert_eq!(
+                reason_of(&evaluator(json!([flag(ruled_out)])), "device-flag", &free),
+                UnresolvedFlagReason::MissingContext
+            );
+
+            // The group-key holdout branch combines the same way. A condition
+            // skipped for the missing group key contributes no cause, so this one
+            // aggregates on another group type, whose key is passed.
+            let mut group_flag = flag(unknown_operator);
+            group_flag["bucketing_identifier"] = json!(null);
+            group_flag["filters"]["aggregation_group_type_index"] = json!(0);
+            group_flag["filters"]["groups"][0]["aggregation_group_type_index"] = json!(1);
+            group_flag["filters"]["groups"][0]["properties"][0]["type"] = json!("group");
+            let mut project = Inputs::new("user-1", None);
+            project
+                .groups
+                .insert("project".to_string(), "p1".to_string());
+            project.group_properties.insert(
+                "project".to_string(),
+                HashMap::from([("plan".to_string(), json!("pro"))]),
+            );
+            assert_eq!(
+                reason_of(&evaluator(json!([group_flag])), "device-flag", &project),
+                UnresolvedFlagReason::UnsupportedDefinition
+            );
+        }
+
+        #[test]
+        fn a_holdout_on_an_unmapped_flag_level_group_type_is_an_unsupported_definition() {
+            let evaluator = evaluator(json!([{
+                "key": "device-flag",
+                "active": true,
+                "filters": {
+                    "aggregation_group_type_index": 5,
+                    "holdout": {"id": 727, "exclusion_percentage": 20},
+                    "groups": [{"properties": [], "rollout_percentage": 100}]
+                }
+            }]));
+
+            assert_eq!(
+                reason_of(
+                    &evaluator,
+                    "device-flag",
+                    &Inputs::new("user-1", None).company("acme")
+                ),
+                UnresolvedFlagReason::UnsupportedDefinition
+            );
+        }
+
+        #[test]
+        fn a_full_holdout_without_a_device_id_is_missing_context() {
+            let evaluator = evaluator(json!([{
+                "key": "device-flag",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {
+                    "groups": [{"properties": [], "rollout_percentage": 100}],
+                    "holdout": {"id": 727, "exclusion_percentage": 100}
+                }
+            }]));
+
+            assert_eq!(
+                reason_of(&evaluator, "device-flag", &Inputs::new("user-1", None)),
+                UnresolvedFlagReason::MissingContext
+            );
+        }
+
+        #[test]
+        fn a_missing_device_id_makes_every_person_condition_inconclusive() {
             let evaluator = evaluator(json!([
                 rollout_flag(json!("device_id"), 100.0),
                 {
@@ -1762,18 +1908,13 @@ mod tests {
             ]));
             let inputs = Inputs::new("user-1", None);
 
-            let result = evaluate(&evaluator, "device-flag", &inputs);
-            assert!(
-                matches!(result, Ok(FlagValue::Boolean(true))),
-                "{:?}",
-                result
-            );
-            let result = evaluate(&evaluator, "device-variant-flag", &inputs);
-            assert!(
-                matches!(result, Ok(FlagValue::String(ref v)) if v == "test"),
-                "{:?}",
-                result
-            );
+            for key in ["device-flag", "device-variant-flag"] {
+                assert_eq!(
+                    reason_of(&evaluator, key, &inputs),
+                    UnresolvedFlagReason::MissingContext,
+                    "{key}"
+                );
+            }
         }
 
         #[test]
