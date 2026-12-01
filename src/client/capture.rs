@@ -1247,15 +1247,13 @@ mod tests {
         assert!(matches!(step, Step::Backoff(_)));
     }
 
-    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
     #[test]
     fn after_transport_error_fails_at_once_without_tls() {
+        let Some(err) = crate::error::missing_tls_error() else {
+            return;
+        };
         let opts = test_opts();
         let rid = Uuid::now_v7();
-        let err = reqwest::blocking::Client::new()
-            .get("https://127.0.0.1:1")
-            .send()
-            .unwrap_err();
 
         let step = after_transport_error(&opts, &rid, 1, &err);
 

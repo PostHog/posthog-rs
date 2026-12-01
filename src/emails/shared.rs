@@ -1323,6 +1323,19 @@ mod tests {
     }
 
     #[test]
+    fn missing_tls_is_reported_and_not_retried() {
+        let Some(error) = crate::error::missing_tls_error() else {
+            return;
+        };
+
+        let error = request_error(error);
+
+        assert_eq!(error.code(), "missing_tls");
+        assert!(error.message().contains("`tls`"), "{}", error.message());
+        assert_eq!(retry_delay(&error, 0, 2), None);
+    }
+
+    #[test]
     fn retry_waits_for_backoff_or_a_longer_retry_after() {
         let first = retry_delay(&answered(503, "unavailable", None), 0, 2).unwrap();
         assert!(first >= Duration::from_millis(800) && first <= Duration::from_millis(1200));

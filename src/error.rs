@@ -109,6 +109,18 @@ pub(crate) fn request_error_message(error: &reqwest::Error) -> String {
     }
 }
 
+/// The error an https request fails with when reqwest has no TLS, or `None`
+/// when it has TLS. Another crate in the build can turn on reqwest's TLS even
+/// when posthog's TLS features are off, so tests check reqwest itself.
+#[cfg(test)]
+pub(crate) fn missing_tls_error() -> Option<reqwest::Error> {
+    reqwest::blocking::Client::new()
+        .get("https://127.0.0.1:1")
+        .send()
+        .err()
+        .filter(is_missing_tls)
+}
+
 impl Error {
     /// Construct an error from an HTTP response's status and body.
     /// Returns `None` for success (2xx) status codes.

@@ -348,6 +348,15 @@ mod tests {
     }
 
     #[test]
+    fn feature_flags_missing_tls_error_is_not_retryable() {
+        let Some(err) = crate::error::missing_tls_error() else {
+            return;
+        };
+
+        assert!(!is_retryable_feature_flags_error(&err));
+    }
+
+    #[test]
     fn feature_flags_unknown_error_is_retryable() {
         let err = reqwest::blocking::Client::new()
             .get("ftp://example.com")
