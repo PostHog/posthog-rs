@@ -516,6 +516,15 @@ impl EvaluationState {
                 self.request_id = response.request_id;
                 self.errors_while_computing = response.errors_while_computing_flags;
                 self.quota_limited = response.quota_limited;
+                if self.quota_limited {
+                    warn!("feature flags quota limited; /flags returned no flag evaluations");
+                }
+                if response.quota_limited {
+                    warn!(
+                        "/flags reports the project's feature flag quota is spent; \
+                         remote flags are not evaluated until it resets"
+                    );
+                }
                 let minimal_flag_called_events = response.minimal_flag_called_events;
                 for (key, detail) in response.flags {
                     // A successful local evaluation is authoritative. Remote

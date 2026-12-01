@@ -784,8 +784,6 @@ pub enum FeatureFlagsResponse {
     },
 }
 
-// Filter at the shared wire boundary so normalization and snapshots cannot
-// interpret a failed placeholder as a decision, without changing FlagDetail's API.
 /// `/flags` sends `quotaLimited` as the list of resources whose quota is spent,
 /// such as `["feature_flags"]`. Only `feature_flags` limits flag evaluation.
 /// Other values are ignored, and `null` means nothing is limited.
@@ -802,6 +800,8 @@ where
     })
 }
 
+// Filter at the shared wire boundary so normalization and snapshots cannot
+// interpret a failed placeholder as a decision, without changing FlagDetail's API.
 fn deserialize_evaluated_flags<'de, D>(
     deserializer: D,
 ) -> Result<HashMap<String, FlagDetail>, D::Error>
