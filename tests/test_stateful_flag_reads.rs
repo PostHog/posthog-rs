@@ -169,7 +169,7 @@ fn bootstrap_rich_reads_are_owned_memory_only_and_silent_in_all_consent_modes() 
                 .payload,
             Some(json!("123"))
         );
-        assert_eq!(client.peek_session_id(), None);
+        assert!(!client.is_session_active());
         assert_eq!(client.is_opt_out(), opted_out);
         client.flush_blocking();
         requests.assert_calls(0);
@@ -314,7 +314,7 @@ fn v2_rich_reads_preserve_disabled_values_and_decoded_payload_types_without_repa
     response.assert_calls(1);
     analytics.assert_calls(0);
     assert_eq!(errors.load(Ordering::SeqCst), errors_before);
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
 }
 
 #[test]

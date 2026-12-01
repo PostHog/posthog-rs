@@ -475,7 +475,7 @@ fn native_snapshot_wire_contract_uses_consistent_envelope_and_millisecond_timest
         assert_eq!(properties["$process_person_profile"], false);
         assert_eq!(
             properties["$session_id"],
-            client.peek_session_id().unwrap().to_string()
+            client.get_session_id().unwrap().to_string()
         );
         assert_eq!(properties["$window_id"], properties["$session_id"]);
         let snapshots = properties["$snapshot_data"].as_array().unwrap();

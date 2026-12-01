@@ -108,7 +108,7 @@ fn reexports_stateful_client_and_its_public_entry_points() {
     client.reset_session();
     client.end_session();
     assert_eq!(client.get_session_id(), None);
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     client.reset();
     client.opt_out();
     assert!(client.is_opt_out());
