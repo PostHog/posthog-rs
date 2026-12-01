@@ -999,8 +999,8 @@ impl Client {
     /// # Parameters
     ///
     /// - `distinct_id`: User distinct ID. Empty values return an empty snapshot.
-    /// - `options`: Optional groups, properties, GeoIP override, local-only
-    ///   mode, and flag-key filtering.
+    /// - `options`: Optional groups, properties, device ID, GeoIP override,
+    ///   local-only mode, and flag-key filtering.
     ///
     /// # Errors
     ///
