@@ -102,6 +102,8 @@ struct Snapshot {
     #[serde(skip)]
     generation: u64,
     #[serde(skip)]
+    reset_generation: u64,
+    #[serde(skip)]
     person_properties: Option<[u8; 20]>,
 }
 
@@ -167,6 +169,7 @@ impl Snapshot {
             session: None,
             sessions: sessions::Sessions::default(),
             generation: 0,
+            reset_generation: 0,
             person_properties: None,
         }
     }
@@ -186,6 +189,7 @@ impl Snapshot {
             session,
             sessions: _,
             generation: _,
+            reset_generation: _,
             person_properties: _,
         } = self;
         *device_id == other.device_id

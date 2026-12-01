@@ -359,12 +359,14 @@ impl Client {
         let id = uuid::Uuid::now_v7().to_string();
         let _ = self.state.as_ref().unwrap().mutate(|state| {
             let generation = state.generation.wrapping_add(1);
+            let reset_generation = state.reset_generation.wrapping_add(1);
             let device_id = state.device_id.clone();
             let sessions = state.sessions.cleared();
             *state = Snapshot::anonymous(id);
             state.device_id = device_id;
             state.sessions = sessions;
             state.generation = generation;
+            state.reset_generation = reset_generation;
         });
         self.producer.as_ref().unwrap().clear_last_screen();
     }
@@ -380,7 +382,7 @@ impl Client {
             self.capture_snapshot(event, snapshot);
             return;
         };
-        let session = self.prepare_admission_session(snapshot.generation);
+        let session = self.prepare_admission_session(snapshot.reset_generation);
         let Ok(wire) = self.prepare_snapshot(event, snapshot, session) else {
             return;
         };
