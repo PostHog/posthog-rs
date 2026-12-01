@@ -2272,9 +2272,13 @@ pub enum PostHogError<'a>
 - `FeatureFlags(FlagsFailure<'a>)` - A remote `/flags` request that failed (transport error, non-success status, or an unparseable response body).
 - `LocalEvaluation(LocalEvaluationFailure<'a>)` - A background local-evaluation definitions poll that failed (transport error, non-success status, or an unparseable response body). The SDK keeps serving the previously cached definitions.
 - `Storage(StorageFailure<'a>)` - A persistence operation failed. For queued events, a failed write or read loses that event. For client state, the in-memory state remains usable, and what could not be persisted may be lost when the process exits.
+- `Initialization(InitializationFailure)` - A stateful client could not be enabled. The returned client is disabled.
+- `RemoteConfig(RemoteConfigFailure)` - A stateful remote-configuration request failed. Cached settings remain usable.
+- `Replay(ReplayFailure)` - A screenshot failed encoding, validation or terminal delivery.
 
-A delivery, network, or storage failure, passed by reference to each
-registered `on_error` hook.
+A delivery, feature flag, local evaluation, remote configuration, storage,
+or initialization failure, passed by reference to each registered `on_error`
+hook.
 
 `#[non_exhaustive]`: new variants may be added as more surfaces gain hook
 coverage, so a `match` must include a wildcard arm.
