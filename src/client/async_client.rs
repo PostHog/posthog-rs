@@ -435,8 +435,7 @@ impl Client {
     /// `app_host` when `host` isn't PostHog Cloud. See [`Emails`] for setup,
     /// attachments and retries.
     ///
-    /// Every `posthog` release has it. On the `posthog-rs` crate, it needs
-    /// 0.31.0 or later.
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
     pub fn emails(&self) -> Emails<'_> {
         Emails::new(
             &self.options,

@@ -36,8 +36,8 @@ impl<'a> Emails<'a> {
     /// code rendered.
     ///
     /// `Ok` means PostHog queued the email, not that it was delivered. Network
-    /// errors, rate limits, a send with the same idempotency key still in
-    /// flight and an unavailable service are retried with the same idempotency
+    /// errors, rate limits other than `quota_limited`, a send with the same
+    /// idempotency key still in flight and an unavailable service are retried with the same idempotency
     /// key, up to the email's `max_retries` or the client's
     /// `email_request_max_retries`. The result's `id` is the message ID that
     /// [`get`](Self::get) takes.

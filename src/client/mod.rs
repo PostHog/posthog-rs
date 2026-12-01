@@ -256,10 +256,12 @@ pub struct ClientOptions {
     ///
     /// [`Client::emails`] needs a Project Secret API Key with the
     /// `transactional_email:write` scope to send email, or
-    /// `transactional_email:read` to read an email's status. With
-    /// `enable_local_evaluation`, the client also sends this key to `host` to
-    /// load flag definitions, so leave local evaluation off on a client whose
-    /// `host` is a proxy that must not see the key.
+    /// `transactional_email:read` to read an email's status. The client also
+    /// sends this key to `host` when `enable_local_evaluation` loads flag
+    /// definitions and when you call [`Client::get_remote_config_payload`].
+    /// When `host` is a proxy that must not see the key, send email from its
+    /// own client whose `host` is PostHog's, and leave `secret_key` off the
+    /// proxy client.
     #[builder(setter(into, strip_option), default)]
     pub(crate) secret_key: Option<String>,
 
@@ -284,8 +286,9 @@ pub struct ClientOptions {
     /// Maximum number of retries of an email request after a network error,
     /// a rate limit other than `quota_limited`, a send with the same
     /// idempotency key in flight, or an unavailable service. Defaults to `2`.
-    /// Retries wait about 1 and then 2 seconds, or the server's `Retry-After`
-    /// when that is longer. A `Retry-After` over 30 seconds fails at once.
+    /// Retry `n`, counting from 0, waits about `2^n` seconds, at most 30, so
+    /// 1 and then 2 seconds by default, or the server's `Retry-After` when
+    /// that is longer. A `Retry-After` over 30 seconds fails at once.
     /// Set to `0` when a job runner already retries the send. A send can
     /// override it with `max_retries`.
     #[builder(default = "2")]
