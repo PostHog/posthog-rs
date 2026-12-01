@@ -16,7 +16,9 @@ pub(crate) struct SendOptions {
 /// One email from an email template made transactional in PostHog, sent by
 /// the template's ID.
 ///
-/// The template sets its own sender, subject and content.
+/// The template sets its own sender, subject and content. Only
+/// [`new`](Self::new) is required. Every `posthog` release takes every
+/// method. On the `posthog-rs` crate, it needs 0.31.0 or later.
 ///
 /// ```
 /// use posthog::TemplateEmail;
@@ -78,9 +80,15 @@ impl TemplateEmail {
 /// One email whose content your code rendered, such as React Email output,
 /// named by a key. PostHog sends it as is.
 ///
-/// It needs [`html`](Self::html), [`text`](Self::text) or both. Without
-/// `text`, PostHog derives it from the `html`. To send a React email, render
-/// it to HTML in your app and pass the HTML.
+/// It needs [`new`](Self::new), and [`html`](Self::html), [`text`](Self::text)
+/// or both. Every other method is optional. Without `text`, PostHog derives
+/// it from the `html`. To send a React email, render it to HTML in your app
+/// and pass the HTML.
+///
+/// Every `posthog` release takes every method. On the `posthog-rs` crate,
+/// it needs 0.31.0 or later, [`sensitive`](Self::sensitive) and
+/// [`tracking`](Self::tracking) need 0.32.0, and [`cc`](Self::cc),
+/// [`bcc`](Self::bcc) and [`attachment`](Self::attachment) need 0.33.0.
 ///
 /// ```
 /// use posthog::CodeEmail;
@@ -166,6 +174,8 @@ impl CodeEmail {
     /// Adds an address that gets a visible copy. Call it again to add more,
     /// at most 10. Each is a bare address, such as `"finance@example.com"`,
     /// with no name.
+    ///
+    /// Needs `posthog-rs` 0.33.0 or later, or any `posthog` release.
     pub fn cc(mut self, address: impl Into<String>) -> Self {
         self.cc.push(address.into());
         self
@@ -173,6 +183,8 @@ impl CodeEmail {
 
     /// Adds an address that gets a copy the other recipients never see. Call
     /// it again to add more, at most 10. Each is a bare address, with no name.
+    ///
+    /// Needs `posthog-rs` 0.33.0 or later, or any `posthog` release.
     pub fn bcc(mut self, address: impl Into<String>) -> Self {
         self.bcc.push(address.into());
         self
@@ -183,6 +195,8 @@ impl CodeEmail {
     /// 29 MB for the files. The 40 MB counts the bodies too, and the HTML twice
     /// without text, because PostHog derives the text from it. PostHog refuses a file type that mailbox providers
     /// block, such as `.exe`.
+    ///
+    /// Needs `posthog-rs` 0.33.0 or later, or any `posthog` release.
     pub fn attachment(mut self, attachment: EmailAttachment) -> Self {
         self.attachments.push(attachment);
         self
@@ -195,6 +209,8 @@ impl CodeEmail {
     /// Without it, the email takes the setting of the saved template whose
     /// key is the email's `template_key`, or is sensitive when no template has
     /// that key.
+    ///
+    /// Needs `posthog-rs` 0.32.0 or later, or any `posthog` release.
     ///
     /// ```
     /// use posthog::CodeEmail;
@@ -217,6 +233,8 @@ impl CodeEmail {
     /// Without it, PostHog counts opens, captures engagement events, and
     /// rewrites links to count clicks only when the email isn't
     /// [`sensitive`](Self::sensitive).
+    ///
+    /// Needs `posthog-rs` 0.32.0 or later, or any `posthog` release.
     ///
     /// ```
     /// use posthog::{CodeEmail, EmailTrackingOptions};
@@ -257,7 +275,8 @@ impl CodeEmail {
     /// `idempotency_key_reused`. Without a key, the client makes a UUID that
     /// covers its own retries of this call. Pass a key derived from what the
     /// email is for, such as `password-reset:user_123:<request id>`, to cover
-    /// retries outside this call too.
+    /// retries outside this call too. PostHog keeps a key for 7 days after it
+    /// queues the email, so a retry after that can send the email twice.
     pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
         self.options.idempotency_key = Some(key.into());
         self
