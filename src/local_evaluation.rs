@@ -1,4 +1,5 @@
 use crate::client::{apply_on_error_hooks, OnErrorHook, SdkIdentity};
+use crate::error::request_error_message;
 use crate::feature_flags::{
     match_feature_flag_with_version, match_flag_definition, match_flag_definition_with_results,
     metadata_result, person_bucketing_id, resolve_device_id, CohortDefinition, DefinitionMetadata,
@@ -617,8 +618,8 @@ impl FlagPoller {
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, "Failed to fetch flags");
-                        let err = Error::Connection(e.to_string());
+                        let err = Error::Connection(request_error_message(&e));
+                        warn!(error = %err, "Failed to fetch flags");
                         report_local_eval_error(&on_error, None, &err);
                     }
                 }
@@ -656,8 +657,8 @@ impl FlagPoller {
         {
             Ok(r) => r,
             Err(e) => {
-                error!(error = %e, "Connection error loading flags");
-                let err = Error::Connection(e.to_string());
+                let err = Error::Connection(request_error_message(&e));
+                error!(error = %err, "Connection error loading flags");
                 report_local_eval_error(&self.on_error, None, &err);
                 return Err(err);
             }
@@ -890,8 +891,8 @@ impl AsyncFlagPoller {
                                 }
                             }
                             Err(e) => {
-                                warn!(error = %e, "Failed to fetch flags");
-                                let err = Error::Connection(e.to_string());
+                                let err = Error::Connection(request_error_message(&e));
+                                warn!(error = %err, "Failed to fetch flags");
                                 report_local_eval_error(&on_error, None, &err);
                             }
                         }
@@ -935,8 +936,8 @@ impl AsyncFlagPoller {
         {
             Ok(r) => r,
             Err(e) => {
-                error!(error = %e, "Connection error loading flags");
-                let err = Error::Connection(e.to_string());
+                let err = Error::Connection(request_error_message(&e));
+                error!(error = %err, "Connection error loading flags");
                 report_local_eval_error(&self.on_error, None, &err);
                 return Err(err);
             }
