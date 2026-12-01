@@ -3,8 +3,7 @@
 //! `$mcp_*` events, with credentials and personal data redacted first.
 //! Implements PostHog's cross-SDK MCP analytics spec.
 //!
-//! **Experimental.** Enabled by the `mcp` feature, which needs Rust 1.88.
-//! The API may change in any release, and PostHog does not yet support it.
+//! Enabled by the `mcp` feature, which needs Rust 1.88.
 //!
 //! ```no_run
 //! # use rmcp::{ServerHandler, ServiceExt};
