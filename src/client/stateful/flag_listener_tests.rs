@@ -87,7 +87,20 @@ fn reset_discards_inflight_completion_and_does_not_replay_it_to_new_listener() {
     server.respond();
     let fresh = rx.recv_timeout(WAIT).unwrap();
     assert_eq!(fresh, late_rx.recv_timeout(WAIT).unwrap());
-    assert_eq!(fresh.context.distinct_id(), client.get_distinct_id());
+    assert_eq!(
+        client
+            .state
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .flag_load
+            .completed
+            .as_ref()
+            .unwrap()
+            .context
+            .distinct_id,
+        client.get_distinct_id()
+    );
     assert!(fresh.flags.unwrap().is_empty());
     let all = client.get_feature_flags().unwrap();
     assert_eq!(all.keys().collect::<Vec<_>>(), vec!["fresh"]);
@@ -137,10 +150,23 @@ fn reentrant_reset_preserves_registration_and_snapshot_but_skips_remaining_old_d
     for id in [1, 2, 3] {
         let (seen, data) = rx.recv_timeout(WAIT).unwrap();
         assert_eq!(seen, id);
-        assert_eq!(data.context.distinct_id(), client.get_distinct_id());
         assert!(data.flags.unwrap().is_empty());
         assert!(!client.get_feature_flags().unwrap()["new"].enabled);
     }
+    assert_eq!(
+        client
+            .state
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .flag_load
+            .completed
+            .as_ref()
+            .unwrap()
+            .context
+            .distinct_id,
+        client.get_distinct_id()
+    );
     client.flush_blocking();
     server.finish();
 }

@@ -40,6 +40,9 @@ pub(crate) fn is_retryable_status(status: u16) -> bool {
 
 /// Classify transport errors from remote feature-flag requests.
 pub(crate) fn is_retryable_feature_flags_error(err: &reqwest::Error) -> bool {
+    if crate::error::is_missing_tls(err) {
+        return false;
+    }
     if err.is_timeout() {
         return true;
     }
@@ -340,6 +343,14 @@ mod tests {
             .unwrap();
 
         let err = client.get(url).send().unwrap_err();
+
+        assert!(!is_retryable_feature_flags_error(&err));
+    }
+
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
+    #[test]
+    fn feature_flags_missing_tls_error_is_not_retryable() {
+        let err = crate::error::missing_tls_error();
 
         assert!(!is_retryable_feature_flags_error(&err));
     }

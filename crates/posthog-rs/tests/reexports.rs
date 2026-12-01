@@ -49,10 +49,6 @@ fn reexports_stateful_client_and_its_public_entry_points() {
         posthog_rs::stateful::SessionPersistence,
         posthog::stateful::SessionPersistence,
     >();
-    assert_same_type::<
-        posthog_rs::stateful::FeatureFlagContext,
-        posthog::stateful::FeatureFlagContext,
-    >();
     assert_same_type::<posthog_rs::stateful::FeatureFlagResult, posthog::stateful::FeatureFlagResult>(
     );
     assert_same_type::<
@@ -86,10 +82,10 @@ fn reexports_stateful_client_and_its_public_entry_points() {
     config.opt_out = true;
     let client = Client::init_blocking(config);
     client.reload_feature_flags();
-    client.set_person_properties_for_flags(Default::default(), Some(false));
-    client.reset_person_properties_for_flags(None);
-    client.set_group_properties_for_flags("company", Default::default(), Some(false));
-    client.reset_group_properties_for_flags(None, None);
+    client.set_person_properties_for_flags(Default::default(), false);
+    client.reset_person_properties_for_flags(true);
+    client.set_group_properties_for_flags("company", Default::default(), false);
+    client.reset_group_properties_for_flags(None, true);
     let lookup: posthog_rs::stateful::FeatureFlagLookup<'_> = client.feature_flag("ready");
     assert_eq!(lookup.get(), None);
     assert_eq!(client.feature_flag("ready").send_event(false).get(), None);

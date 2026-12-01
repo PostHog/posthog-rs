@@ -296,10 +296,10 @@ pub fn posthog::stateful::Client::on_feature_flags<F>(&self, F) -> posthog::stat
 impl posthog::stateful::Client
 pub fn posthog::stateful::Client::reload_feature_flags(&self)
 impl posthog::stateful::Client
-pub fn posthog::stateful::Client::reset_group_properties_for_flags(&self, core::option::Option<&str>, core::option::Option<bool>)
-pub fn posthog::stateful::Client::reset_person_properties_for_flags(&self, core::option::Option<bool>)
-pub fn posthog::stateful::Client::set_group_properties_for_flags(&self, impl core::convert::Into<alloc::string::String>, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>, core::option::Option<bool>)
-pub fn posthog::stateful::Client::set_person_properties_for_flags(&self, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>, core::option::Option<bool>)
+pub fn posthog::stateful::Client::reset_group_properties_for_flags(&self, core::option::Option<&str>, bool)
+pub fn posthog::stateful::Client::reset_person_properties_for_flags(&self, bool)
+pub fn posthog::stateful::Client::set_group_properties_for_flags(&self, impl core::convert::Into<alloc::string::String>, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>, bool)
+pub fn posthog::stateful::Client::set_person_properties_for_flags(&self, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>, bool)
 impl posthog::stateful::Client
 pub fn posthog::stateful::Client::session_replay(&self) -> posthog::stateful::SessionReplay
 impl core::ops::drop::Drop for posthog::stateful::Client
@@ -340,14 +340,6 @@ pub fn posthog::stateful::Config::on_feature_flags<F>(&mut self, F) -> &mut Self
 #[non_exhaustive] pub struct posthog::stateful::DrainReport
 pub posthog::stateful::DrainReport::delivery: posthog::stateful::DeliveryOutcome
 pub posthog::stateful::DrainReport::state: posthog::stateful::PersistenceOutcome
-pub struct posthog::stateful::FeatureFlagContext(_)
-impl posthog::stateful::FeatureFlagContext
-pub fn posthog::stateful::FeatureFlagContext::anonymous_id(&self) -> &str
-pub fn posthog::stateful::FeatureFlagContext::disable_geoip(&self) -> bool
-pub fn posthog::stateful::FeatureFlagContext::distinct_id(&self) -> &str
-pub fn posthog::stateful::FeatureFlagContext::group_properties(&self) -> &std::collections::hash::map::HashMap<alloc::string::String, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>>
-pub fn posthog::stateful::FeatureFlagContext::groups(&self) -> &std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>
-pub fn posthog::stateful::FeatureFlagContext::person_properties(&self) -> &std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
 pub struct posthog::stateful::FeatureFlagLookup<'a>
 impl posthog::stateful::FeatureFlagLookup<'_>
 pub fn posthog::stateful::FeatureFlagLookup<'_>::get(self) -> core::option::Option<posthog::stateful::FeatureFlagResult>
@@ -356,27 +348,18 @@ pub fn posthog::stateful::FeatureFlagLookup<'_>::payload(self) -> core::option::
 pub fn posthog::stateful::FeatureFlagLookup<'_>::send_event(self, bool) -> Self
 pub fn posthog::stateful::FeatureFlagLookup<'_>::value(self) -> core::option::Option<posthog::FlagValue>
 #[non_exhaustive] pub struct posthog::stateful::FeatureFlagResult
-pub posthog::stateful::FeatureFlagResult::context: posthog::stateful::FeatureFlagContext
 pub posthog::stateful::FeatureFlagResult::enabled: bool
-pub posthog::stateful::FeatureFlagResult::evaluated_at: core::option::Option<i64>
-pub posthog::stateful::FeatureFlagResult::id: core::option::Option<u64>
 pub posthog::stateful::FeatureFlagResult::key: alloc::string::String
-pub posthog::stateful::FeatureFlagResult::partial: bool
 pub posthog::stateful::FeatureFlagResult::payload: core::option::Option<serde_json::value::Value>
-pub posthog::stateful::FeatureFlagResult::reason: core::option::Option<alloc::string::String>
-pub posthog::stateful::FeatureFlagResult::request_id: core::option::Option<alloc::string::String>
 pub posthog::stateful::FeatureFlagResult::variant: core::option::Option<alloc::string::String>
-pub posthog::stateful::FeatureFlagResult::version: core::option::Option<u32>
 pub struct posthog::stateful::FeatureFlagsSubscription
 impl posthog::stateful::FeatureFlagsSubscription
 pub fn posthog::stateful::FeatureFlagsSubscription::unsubscribe(&self)
 #[non_exhaustive] pub struct posthog::stateful::FeatureFlagsUpdate
-pub posthog::stateful::FeatureFlagsUpdate::context: posthog::stateful::FeatureFlagContext
 pub posthog::stateful::FeatureFlagsUpdate::error: core::option::Option<posthog::stateful::FeatureFlagLoadError>
 pub posthog::stateful::FeatureFlagsUpdate::errors_loading: bool
 pub posthog::stateful::FeatureFlagsUpdate::flags: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, posthog::stateful::FeatureFlagResult>>
 pub posthog::stateful::FeatureFlagsUpdate::invalid_payloads: bool
-pub posthog::stateful::FeatureFlagsUpdate::partial: bool
 #[non_exhaustive] pub struct posthog::stateful::FrameLayout
 pub posthog::stateful::FrameLayout::format: posthog::stateful::PixelFormat
 pub posthog::stateful::FrameLayout::height: u32
@@ -454,7 +437,10 @@ pub fn posthog::stateful::SessionReplay::submit_frame(&self, posthog::stateful::
 pub mod posthog::tower
 pub struct posthog::tower::PostHogLayer
 impl posthog::tower::PostHogLayer
-pub fn posthog::tower::PostHogLayer::new() -> Self
+pub fn posthog::tower::PostHogLayer::capture_tracing_headers(self, bool) -> Self
+pub const fn posthog::tower::PostHogLayer::new() -> Self
+impl core::default::Default for posthog::tower::PostHogLayer
+pub fn posthog::tower::PostHogLayer::default() -> Self
 impl<S> tower_layer::Layer<S> for posthog::tower::PostHogLayer
 pub type posthog::tower::PostHogLayer::Service = posthog::tower::PostHogService<S>
 pub fn posthog::tower::PostHogLayer::layer(&self, S) -> Self::Service
@@ -465,6 +451,7 @@ pub type posthog::tower::PostHogService<S>::Future = core::pin::Pin<alloc::boxed
 pub type posthog::tower::PostHogService<S>::Response = <S as tower_service::Service<http::request::Request<B>>>::Response
 pub fn posthog::tower::PostHogService<S>::call(&mut self, http::request::Request<B>) -> Self::Future
 pub fn posthog::tower::PostHogService<S>::poll_ready(&mut self, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::result::Result<(), Self::Error>>
+pub const posthog::tower::PostHogLayer: posthog::tower::PostHogLayer
 pub enum posthog::CaptureCompression
 pub posthog::CaptureCompression::Br
 pub posthog::CaptureCompression::Deflate
@@ -820,6 +807,7 @@ pub fn posthog::ErrorTrackingOptionsBuilder::trace_context_provider<F>(&mut self
 impl core::default::Default for posthog::ErrorTrackingOptionsBuilder
 pub fn posthog::ErrorTrackingOptionsBuilder::default() -> Self
 #[non_exhaustive] pub struct posthog::EvaluateFlagsOptions
+pub posthog::EvaluateFlagsOptions::device_id: core::option::Option<alloc::string::String>
 pub posthog::EvaluateFlagsOptions::disable_geoip: core::option::Option<bool>
 pub posthog::EvaluateFlagsOptions::flag_keys: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub posthog::EvaluateFlagsOptions::group_properties: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>>>
