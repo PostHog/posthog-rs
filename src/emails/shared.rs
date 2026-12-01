@@ -319,6 +319,11 @@ fn code_body(email: &CodeEmail) -> Result<Map<String, Value>, EmailError> {
             .map(EmailAttachment::to_reference_json);
         body.insert("attachments".into(), Value::Array(references.collect()));
     }
+    for (field, map) in [("headers", &email.headers), ("tags", &email.tags)] {
+        if !map.is_empty() {
+            body.insert(field.into(), Value::Object(map.clone()));
+        }
+    }
     if let Some(sensitive) = email.sensitive {
         body.insert("sensitive".into(), Value::Bool(sensitive));
     }

@@ -95,6 +95,9 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
                 .from("Acme <security@example.com>")
                 .reply_to("help@example.com")
                 .reply_to("support@example.com")
+                .header("X-Entity-Ref-ID", "order-1234")
+                .tag("plan", "pro")
+                .tag("flow", "order-shipped")
                 .tracking(EmailTrackingOptions::new().clicks(true).engagement(false))
                 .distinct_id("user_123")
                 .idempotency_key("password-reset:user_123"),
@@ -113,6 +116,8 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
             "text": "Reset",
             "from": "Acme <security@example.com>",
             "reply_to": ["help@example.com", "support@example.com"],
+            "headers": {"X-Entity-Ref-ID": "order-1234"},
+            "tags": {"plan": "pro", "flow": "order-shipped"},
             "tracking": {"clicks": true, "engagement": false},
             "distinct_id": "user_123",
             "to": "user@example.com",
@@ -758,7 +763,7 @@ fn a_printed_send_never_shows_the_file() {
 }
 
 #[tokio::test]
-async fn code_send_leaves_out_sensitivity_tracking_and_engagement_capture_it_was_not_given() {
+async fn code_send_leaves_out_the_options_it_was_not_given() {
     let server = ScriptedServer::start_async(vec![accepted()]).await;
     let client = client_for(&server).await;
 

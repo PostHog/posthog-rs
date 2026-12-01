@@ -441,12 +441,14 @@ pub fn posthog::CodeEmail::capture_engagement(self, bool) -> Self
 pub fn posthog::CodeEmail::cc(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::distinct_id(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::from(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn posthog::CodeEmail::header(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::html(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::idempotency_key(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::max_retries(self, u32) -> Self
 pub fn posthog::CodeEmail::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::reply_to(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::sensitive(self, bool) -> Self
+pub fn posthog::CodeEmail::tag(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::text(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::tracking(self, impl core::convert::Into<posthog::EmailTracking>) -> Self
 impl core::convert::From<posthog::CodeEmail> for posthog::SendEmail
