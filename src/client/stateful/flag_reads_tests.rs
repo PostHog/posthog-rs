@@ -58,5 +58,19 @@ fn cached_exports_finish_before_http_and_identity_keeps_flags_until_the_latest_r
     assert!(!results["fresh"].enabled);
     assert_eq!(results["fresh"].variant, None);
     assert_eq!(results["fresh"].payload, Some(Value::Null));
-    assert_eq!(results["fresh"].context.distinct_id(), "person");
+    assert_eq!(
+        client
+            .state
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .flags
+            .cache
+            .as_ref()
+            .unwrap()
+            .flags["fresh"]
+            .context
+            .distinct_id,
+        "person"
+    );
 }

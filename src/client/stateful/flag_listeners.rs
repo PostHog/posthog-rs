@@ -5,11 +5,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::writer::StateAccess;
-use super::{Client, FeatureFlagContext, FeatureFlagLoadError, FeatureFlagResult, Snapshot};
+use super::{Client, FeatureFlagLoadError, FeatureFlagResult, Snapshot};
 
 /// Immutable notification data during a callback. Clone to retain an owned copy.
-/// Context describes the last completed evaluation (or bootstrap/restored cache),
-/// not necessarily current targeting. Each retained result has its own context.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FeatureFlagsUpdate {
@@ -17,11 +15,9 @@ pub struct FeatureFlagsUpdate {
     /// the cache is available but contains no enabled flags. Use
     /// [`Client::get_feature_flags`] to inspect known disabled results.
     pub flags: Option<HashMap<String, FeatureFlagResult>>,
-    pub context: FeatureFlagContext,
     /// True for load failure, computation errors or malformed payloads.
     pub errors_loading: bool,
     pub error: Option<FeatureFlagLoadError>,
-    pub partial: bool,
     pub invalid_payloads: bool,
 }
 
@@ -29,9 +25,9 @@ impl FeatureFlagsUpdate {
     fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
         let completion = snapshot.flag_load.completed.as_ref();
         let cache = snapshot.flags.cache.as_ref();
-        let context = completion
-            .map(|value| value.context.clone())
-            .or_else(|| cache.map(|cache| cache.context.clone()))?;
+        if completion.is_none() && cache.is_none() {
+            return None;
+        }
         let error = completion.and_then(|value| value.error);
         let partial = completion.is_some_and(|value| value.partial);
         let invalid_payloads = completion.is_some_and(|value| value.invalid_payloads);
@@ -44,10 +40,8 @@ impl FeatureFlagsUpdate {
                     .map(|(key, flag)| (key.clone(), FeatureFlagResult::from_cached(key, flag)))
                     .collect()
             }),
-            context: FeatureFlagContext::new(context),
             errors_loading: error.is_some() || partial || invalid_payloads,
             error,
-            partial,
             invalid_payloads,
         })
     }

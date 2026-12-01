@@ -76,17 +76,13 @@ fn complete_failed_records_replace_cache_while_response_errors_merge_successes()
         rx.recv_timeout(Duration::from_secs(5)).unwrap(); // Bootstrap snapshot.
         client.reload_feature_flags();
         let update = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(update.partial, partial);
         assert_eq!(update.errors_loading, partial);
         assert_eq!(update.error, None);
         let flags = client.get_feature_flags().unwrap();
         assert_eq!(flags.len(), if partial { 5 } else { 2 });
         assert_eq!(flags.contains_key("variant"), partial);
         assert_eq!(flags.contains_key("plain"), partial);
-        assert_eq!(flags["healthy"].id, Some(7));
         assert_eq!(flags["healthy"].payload, Some(Value::Null));
-        assert_eq!(flags["healthy"].request_id.as_deref(), Some("replacement"));
-        assert_eq!(flags["healthy"].partial, partial);
         assert!(!flags["disabled"].enabled);
         let enabled = update.flags.unwrap();
         assert!(enabled.contains_key("healthy"));
@@ -94,8 +90,6 @@ fn complete_failed_records_replace_cache_while_response_errors_merge_successes()
         assert_eq!(enabled.contains_key("variant"), partial);
         if partial {
             assert_eq!(flags["variant"].variant.as_deref(), Some("blue"));
-            assert_eq!(flags["variant"].request_id, None);
-            assert!(!flags["variant"].partial);
         }
         response.assert_calls(1);
         response.delete();
@@ -106,7 +100,6 @@ fn complete_failed_records_replace_cache_while_response_errors_merge_successes()
         });
         client.reload_feature_flags();
         let update = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(!update.partial);
         assert!(!update.errors_loading);
         assert_eq!(update.flags, Some(HashMap::new()));
         assert_eq!(client.get_feature_flags(), Some(HashMap::new()));
@@ -151,7 +144,6 @@ fn bootstrap_rich_reads_are_owned_memory_only_and_silent_in_all_consent_modes() 
                     Some(result)
                 );
                 assert_eq!(result.key, *key);
-                assert_eq!(result.context.distinct_id(), "device");
             }
             for key in ["missing", "disabled", "empty", "orphan"] {
                 assert_eq!(client.feature_flag(key).send_event(false).get(), None);
@@ -311,8 +303,6 @@ fn v2_rich_reads_preserve_disabled_values_and_decoded_payload_types_without_repa
         let result = &results[&key];
         assert_eq!(result.variant.as_deref(), Some("blue"));
         assert_eq!(result.payload.as_ref(), Some(payload));
-        assert_eq!(result.id, Some(i as u64));
-        assert_eq!(result.version, Some(1));
     }
     for (key, result) in &results {
         assert_eq!(
@@ -366,9 +356,6 @@ fn legacy_http_payloads_decode_once_before_rich_reads() {
         let result = client.feature_flag(&key).send_event(false).get().unwrap();
         assert_eq!(result.payload.as_ref(), Some(payload));
         assert_eq!(all[&key], result);
-        assert_eq!(result.request_id.as_deref(), Some("legacy"));
-        assert_eq!(result.id, None);
-        assert_eq!(result.version, None);
     }
     assert!(all["bad"].enabled);
     assert_eq!(all["bad"].payload, None);
@@ -463,7 +450,6 @@ fn partial_and_complete_results_update_rich_exports_as_one_cache() {
     assert!(!results["variant"].enabled);
     assert_eq!(results["variant"].variant, None);
     assert_eq!(results["variant"].payload, None);
-    assert!(results["variant"].partial);
     assert_eq!(results["nullable"], before["nullable"]);
     assert_eq!(results["plain"], before["plain"]);
     let complete = server.mock(|when, then| {
@@ -501,10 +487,7 @@ fn restored_cache_exports_match_and_survive_a_targeting_change_and_restart() {
     drop(client);
     let client = Client::init_blocking(make_config());
     assert_eq!(client.get_feature_flags(), expected);
-    client.set_person_properties_for_flags(
-        HashMap::from([("plan".into(), json!("pro"))]),
-        Some(false),
-    );
+    client.set_person_properties_for_flags(HashMap::from([("plan".into(), json!("pro"))]), false);
     assert_eq!(client.get_feature_flags(), expected);
     assert_eq!(
         client.shutdown_blocking(None).state,

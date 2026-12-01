@@ -51,7 +51,7 @@ pub use crate::client::on_error::InitializationFailure;
 pub use crate::client::transport::flags::LoadError as FeatureFlagLoadError;
 pub use config::Config;
 pub use flag_listeners::{FeatureFlagsSubscription, FeatureFlagsUpdate};
-pub use flag_reads::{FeatureFlagContext, FeatureFlagLookup, FeatureFlagResult};
+pub use flag_reads::{FeatureFlagLookup, FeatureFlagResult};
 pub use identity::{Alias, Identify, PersonProfiles, PersonProperties};
 pub use producer::{Capture, CaptureOutcome, Screen};
 pub use properties::Group;

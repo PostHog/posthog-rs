@@ -55,16 +55,16 @@ impl Snapshot {
 
 impl Client {
     /// Merge local person targeting without emitting analytics. Null is a value,
-    /// not removal. Empty input is ignored. `None` reloads flags, as does
-    /// `Some(true)`; `Some(false)` starts no request and keeps the last-known
-    /// values, though a load already in flight continues with the new targeting.
+    /// not removal. Empty input is ignored. Pass `true` for `reload` to refresh
+    /// flags; `false` starts no request and keeps the last-known values, though
+    /// a load already in flight continues with the new targeting.
     /// Available while opted out or person profiles are disabled.
     /// Memory changes synchronously; persistence is asynchronous. An update
     /// containing a value nested more than 100 levels deep is rejected as a whole.
     pub fn set_person_properties_for_flags(
         &self,
         properties: HashMap<String, Value>,
-        reload: Option<bool>,
+        reload: bool,
     ) {
         if properties.is_empty() {
             return;
@@ -73,14 +73,15 @@ impl Client {
     }
 
     /// Clear all local person targeting. Does not change the analytics profile.
-    /// `None` or `Some(true)` reloads even when already empty; `Some(false)` does not.
-    pub fn reset_person_properties_for_flags(&self, reload: Option<bool>) {
+    /// Pass `true` for `reload` to refresh flags even when already empty; `false`
+    /// starts no request.
+    pub fn reset_person_properties_for_flags(&self, reload: bool) {
         self.mutate_flag_targeting(|flags| flags.person_properties.clear(), reload);
     }
 
     /// Merge local targeting for one nonblank group type without changing group
-    /// membership or emitting analytics. Empty input is ignored. `None` or
-    /// `Some(true)` reloads; `Some(false)` starts no request and retains
+    /// membership or emitting analytics. Empty input is ignored. Pass `true` for
+    /// `reload` to refresh flags; `false` starts no request and retains
     /// last-known flags, though a load already in flight continues with the new
     /// targeting.
     /// Available while opted out or person profiles are disabled. Updates with a
@@ -89,7 +90,7 @@ impl Client {
         &self,
         group_type: impl Into<String>,
         properties: HashMap<String, Value>,
-        reload: Option<bool>,
+        reload: bool,
     ) {
         let group_type = group_type.into();
         if group_type.trim().is_empty() || properties.is_empty() {
@@ -108,9 +109,10 @@ impl Client {
     }
 
     /// Clear one group's local targeting, or all groups when `group_type` is
-    /// `None`. Membership is unchanged. Blank types are ignored. `None` or
-    /// `Some(true)` for `reload` refreshes flags, including an already-empty scope.
-    pub fn reset_group_properties_for_flags(&self, group_type: Option<&str>, reload: Option<bool>) {
+    /// `None`. Membership is unchanged. Blank types are ignored. Pass `true` for
+    /// `reload` to refresh flags, including an already-empty scope; `false`
+    /// starts no request.
+    pub fn reset_group_properties_for_flags(&self, group_type: Option<&str>, reload: bool) {
         if group_type.is_some_and(|kind| kind.trim().is_empty()) {
             return;
         }
@@ -125,7 +127,7 @@ impl Client {
         );
     }
 
-    fn mutate_flag_targeting(&self, update: impl FnOnce(&mut FlagState), reload: Option<bool>) {
+    fn mutate_flag_targeting(&self, update: impl FnOnce(&mut FlagState), reload: bool) {
         if self.is_disabled() || self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -138,7 +140,7 @@ impl Client {
                 state.retarget_flags();
             })
             .is_ok()
-            && reload.unwrap_or(true)
+            && reload
         {
             self.reload_feature_flags();
         }
