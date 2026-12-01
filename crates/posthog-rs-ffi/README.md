@@ -150,9 +150,12 @@ Functions return a `PostHogStatus`, and constructors return `NULL` on error. `po
   "group_properties": { "company": { "size": 50 } },
   "only_evaluate_locally": false,
   "disable_geoip": true,
-  "flag_keys": ["new-export-dialog"]
+  "flag_keys": ["new-export-dialog"],
+  "device_id": "device-1"
 }
 ```
+
+`device_id` is only needed for flags that bucket on a device ID. Without it, a non-empty `$device_id` person property is used.
 
 Local evaluation is for servers you run. Set a project secret key (`phs_...`) with `posthog_options_set_secret_key` and call `posthog_options_set_enable_local_evaluation(options, true)`. With it enabled, `posthog_client_new` blocks while it fetches the first flag definitions, for up to `request_timeout_seconds`, so don't create the client on a UI thread.
 

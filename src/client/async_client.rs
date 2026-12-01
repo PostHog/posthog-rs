@@ -1122,8 +1122,8 @@ impl Client {
     /// # Parameters
     ///
     /// - `distinct_id`: User distinct ID. Empty values return an empty snapshot.
-    /// - `options`: Optional groups, properties, GeoIP override, local-only
-    ///   mode, and flag-key filtering.
+    /// - `options`: Optional groups, properties, device ID, GeoIP override,
+    ///   local-only mode, and flag-key filtering.
     ///
     /// # Errors
     ///
@@ -1276,6 +1276,9 @@ impl Client {
         });
         if let Some(flag_keys) = &options.flag_keys {
             payload["flag_keys_to_evaluate"] = json!(flag_keys);
+        }
+        if let Some(device_id) = options.device_id.as_deref().filter(|id| !id.is_empty()) {
+            payload["device_id"] = json!(device_id);
         }
 
         let response = self

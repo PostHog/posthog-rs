@@ -697,3 +697,107 @@ fn flag_request_failure_with_local_results_reports_the_failure() {
 
     remote.assert_calls(1);
 }
+
+#[test]
+fn device_id_is_sent_to_flags() {
+    let server = MockServer::start();
+    let flags_mock = server.mock(|when, then| {
+        when.method(POST)
+            .path("/flags/")
+            .json_body_includes(r#"{"device_id":"device-1"}"#);
+        then.status(200).json_body(json!({"flags": {}}));
+    });
+
+    unsafe {
+        let client = new_client(&server);
+        let mut flags = ptr::null_mut();
+        let options = c(r#"{"device_id":"device-1"}"#);
+        let status =
+            posthog_evaluate_flags(client, c("user-1").as_ptr(), options.as_ptr(), &mut flags);
+        assert_eq!(
+            status,
+            PostHogStatus::POSTHOG_STATUS_OK,
+            "{:?}",
+            last_error()
+        );
+        posthog_flags_free(flags);
+        posthog_client_free(client);
+    }
+
+    flags_mock.assert_calls(1);
+}
+
+#[test]
+fn null_device_id_is_rejected_without_a_request() {
+    let server = MockServer::start();
+    let flags_mock = server.mock(|when, then| {
+        when.method(POST).path("/flags/");
+        then.status(200).json_body(json!({"flags": {}}));
+    });
+
+    unsafe {
+        let client = new_client(&server);
+        let mut flags = ptr::null_mut();
+        let options = c(r#"{"device_id":null}"#);
+        let status =
+            posthog_evaluate_flags(client, c("user-1").as_ptr(), options.as_ptr(), &mut flags);
+        assert_eq!(status, PostHogStatus::POSTHOG_STATUS_INVALID_JSON);
+        assert!(flags.is_null());
+        assert!(last_error().unwrap().contains("device_id"));
+        posthog_client_free(client);
+    }
+
+    flags_mock.assert_calls(0);
+}
+
+#[test]
+fn device_id_resolves_a_device_bucketed_flag_locally() {
+    let server = MockServer::start();
+    // "device-flag" hashes 0.1331 for device-2 and 0.8285 for user-2, so only
+    // the device ID puts user-2 inside its 50% rollout.
+    server.mock(|when, then| {
+        when.method(GET).path("/flags/definitions/");
+        then.status(200).json_body(json!({
+            "flags": [{
+                "key": "device-flag",
+                "active": true,
+                "bucketing_identifier": "device_id",
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 50}]}
+            }],
+            "group_type_mapping": {},
+            "cohorts": {}
+        }));
+    });
+    let remote = server.mock(|when, then| {
+        when.method(POST).path("/flags/");
+        then.status(200).json_body(json!({"flags": {}}));
+    });
+
+    unsafe {
+        let options = posthog_options_new(c("phc_test").as_ptr());
+        posthog_options_set_host(options, c(&server.base_url()).as_ptr());
+        posthog_options_set_secret_key(options, c("phs_test").as_ptr());
+        posthog_options_set_enable_local_evaluation(options, true);
+        let client = posthog_client_new(options);
+        posthog_options_free(options);
+        assert!(!client.is_null(), "{:?}", last_error());
+
+        let mut flags = ptr::null_mut();
+        let options = c(r#"{"device_id":"device-2","flag_keys":["device-flag"]}"#);
+        let status =
+            posthog_evaluate_flags(client, c("user-2").as_ptr(), options.as_ptr(), &mut flags);
+        assert_eq!(
+            status,
+            PostHogStatus::POSTHOG_STATUS_OK,
+            "{:?}",
+            last_error()
+        );
+        let mut enabled = false;
+        posthog_flags_is_enabled(flags, c("device-flag").as_ptr(), &mut enabled);
+        assert!(enabled, "the device ID puts user-2 inside the rollout");
+        posthog_flags_free(flags);
+        posthog_client_free(client);
+    }
+
+    remote.assert_calls(0);
+}
