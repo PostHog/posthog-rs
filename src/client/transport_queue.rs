@@ -14,6 +14,7 @@
 //! dropped and its file deleted, and a file that cannot be deleted is left
 //! behind and picked up again after a restart.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::AtomicUsize;
@@ -36,7 +37,7 @@ use crate::client::capture::{self, Step};
 use crate::client::event_store::{EventStore, StoreKey};
 use crate::client::{CaptureFailure, ClientOptions, PostHogError, StorageOperation};
 use crate::endpoints::Endpoint;
-use crate::error::Error;
+use crate::error::{is_missing_tls, request_error_message, Error};
 
 /// The largest capture response body read, as in posthog-android. A larger
 /// body is unreadable.
@@ -90,8 +91,9 @@ enum Verdict {
 }
 
 enum Outcome {
-    /// No response was read: a network error or timeout.
-    Network(String),
+    /// No response was read: a network error or timeout. `missing_tls` marks a
+    /// build without TLS sending to an https host.
+    Network { message: String, missing_tls: bool },
     Response {
         status: u16,
         retry_after: Option<Duration>,
@@ -666,6 +668,9 @@ pub(super) struct Executor {
     pub(super) lane: LaneConfig,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) deadline: Arc<Mutex<Option<Instant>>>,
+    /// Whether queued events are on disk and survive a restart.
+    pub(super) persistent: bool,
+    pub(super) missing_tls_reported: Cell<bool>,
 }
 
 impl Executor {
@@ -714,13 +719,39 @@ impl Executor {
         let mut server_retry_after = None;
         let mut error_body = None;
         let step = match outcome {
-            Outcome::Network(message) => capture::transport_error_step(
-                &self.options,
-                &request_id,
-                attempt,
+            Outcome::Network {
                 message,
-                is_final,
-            ),
+                missing_tls,
+            } => {
+                // Events on disk stay queued, so a later run built with TLS
+                // can still send them. Say why once rather than on every retry.
+                // Events held only in memory can't outlive this process.
+                let keep = missing_tls && self.persistent;
+                if keep && !self.missing_tls_reported.replace(true) {
+                    let error = Error::Connection(message.clone());
+                    if self.options.on_error.is_empty() {
+                        warn!(
+                            "posthog-rs: keeping {count} event(s) for {}: {error}",
+                            self.lane.endpoint
+                        );
+                    } else {
+                        let report = Report {
+                            request_id: &request_id,
+                            attempt,
+                            status: None,
+                            results: &results,
+                        };
+                        self.report(&report, Some(&error), None, 0);
+                    }
+                }
+                capture::transport_error_step(
+                    &self.options,
+                    &request_id,
+                    attempt,
+                    message,
+                    is_final || (missing_tls && !self.persistent),
+                )
+            }
             Outcome::Unsendable(message) => Step::Fail(Error::Serialization(message)),
             Outcome::Response {
                 status: code,
@@ -851,7 +882,10 @@ impl Executor {
             Duration::from_secs(self.options.request_timeout_seconds),
         );
         match request.send() {
-            Err(error) => Outcome::Network(error.to_string()),
+            Err(error) => Outcome::Network {
+                message: request_error_message(&error),
+                missing_tls: is_missing_tls(&error),
+            },
             Ok(response) => {
                 let status = response.status().as_u16();
                 let retry_after = capture::parse_retry_after(response.headers());
