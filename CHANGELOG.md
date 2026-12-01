@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.9.1 — 2026-11-30
+
+### Patch changes
+
+- [53cf0ee](https://github.com/posthog/posthog-rs/commit/53cf0eea0fbf2050bed7cdcef4877fd3fa99c794) MCP analytics (the `mcp` feature) is now supported by PostHog. The `posthog::mcp` docs no longer call it experimental. — Thanks @lucasheriques!
+
 ## 1.9.0 — 2026-11-30
 
 ### Minor changes
