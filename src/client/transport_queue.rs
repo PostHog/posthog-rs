@@ -668,6 +668,8 @@ pub(super) struct Executor {
     pub(super) lane: LaneConfig,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) deadline: Arc<Mutex<Option<Instant>>>,
+    /// Whether queued events are on disk and survive a restart.
+    pub(super) persistent: bool,
     pub(super) missing_tls_reported: Cell<bool>,
 }
 
@@ -721,9 +723,11 @@ impl Executor {
                 message,
                 missing_tls,
             } => {
-                // The events stay queued, so a later run built with TLS can
-                // still send them. Say why once rather than on every retry.
-                if missing_tls && !self.missing_tls_reported.replace(true) {
+                // Events on disk stay queued, so a later run built with TLS
+                // can still send them. Say why once rather than on every retry.
+                // Events held only in memory can't outlive this process.
+                let keep = missing_tls && self.persistent;
+                if keep && !self.missing_tls_reported.replace(true) {
                     let error = Error::Connection(message.clone());
                     if self.options.on_error.is_empty() {
                         warn!(
@@ -745,7 +749,7 @@ impl Executor {
                     &request_id,
                     attempt,
                     message,
-                    is_final,
+                    is_final || (missing_tls && !self.persistent),
                 )
             }
             Outcome::Unsendable(message) => Step::Fail(Error::Serialization(message)),

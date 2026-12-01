@@ -790,6 +790,41 @@ fn without_tls_an_https_host_keeps_the_events_and_reports_once() {
     harness.handle.join();
 }
 
+#[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
+#[test]
+fn without_tls_or_a_store_an_https_host_drops_the_events_at_once() {
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let observed = messages.clone();
+    let mut builder = options("https://127.0.0.1:1".to_string());
+    builder
+        .retry_initial_backoff_ms(1_000u64)
+        .on_error(move |error| {
+            if let PostHogError::Capture(failure) = error {
+                let message = failure.error().map(ToString::to_string);
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((message, failure.event_count()));
+            }
+        });
+    let harness = spawn(&mut builder, None, 64 * 1024);
+
+    admit(&harness.handle, "event");
+    flush(&harness.handle);
+    harness.clock.advance(Duration::from_secs(60));
+    harness.handle.tick();
+    flush(&harness.handle);
+
+    let messages = messages.lock().unwrap();
+    assert_eq!(messages.len(), 1, "{:?}", messages);
+    let (message, lost) = &messages[0];
+    assert!(message.as_deref().unwrap_or_default().contains("`tls`"));
+    assert_eq!(*lost, 1);
+    drop(messages);
+    harness.handle.request_close_before(harness.clock.now());
+    harness.handle.join();
+}
+
 // -- storage faults -----------------------------------------------------------
 
 #[test]
