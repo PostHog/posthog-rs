@@ -1,9 +1,9 @@
 use crate::client::{apply_on_error_hooks, OnErrorHook, SdkIdentity};
 use crate::feature_flags::{
     match_feature_flag_with_version, match_flag_definition, match_flag_definition_with_results,
-    match_property_with_version, metadata_result, person_bucketing_id, resolve_device_id,
-    CohortDefinition, DefinitionMetadata, DefinitionMetadataMap, DependencyResults,
-    EvaluationContext, FeatureFlag, FlagValue, InconclusiveMatchError, MatchError, WireFlag,
+    metadata_result, person_bucketing_id, resolve_device_id, CohortDefinition, DefinitionMetadata,
+    DefinitionMetadataMap, DependencyResults, EvaluationContext, FeatureFlag, FlagValue,
+    InconclusiveMatchError, MatchError, WireFlag,
 };
 use crate::{Error, LocalEvaluationFailure, PostHogError};
 use reqwest::header::{HeaderMap, ETAG, IF_NONE_MATCH, USER_AGENT};
@@ -1137,18 +1137,17 @@ impl LocalEvaluator {
                     distinct_id,
                     resolve_device_id(None, person_properties),
                 );
-                let property_matching_version = snapshot.property_matching_version;
+                // This evaluator supports no cohort or flag dependency, so either
+                // is a definition cause here.
                 let result = metadata_result(
                     flag,
                     person_properties,
                     &snapshot.flag_metadata,
                     person_bucketing_id,
                     groups,
-                    group_properties,
                     &snapshot.group_type_mapping,
-                    &|property, properties| {
-                        match_property_with_version(property, properties, property_matching_version)
-                    },
+                    &HashMap::new(),
+                    &HashMap::new(),
                 )
                 .unwrap_or_else(|| {
                     match_feature_flag_with_version(
@@ -1756,7 +1755,7 @@ mod tests {
         }
 
         #[test]
-        fn a_holdout_missing_its_identity_reports_a_higher_precedence_condition_cause() {
+        fn a_holdout_missing_its_identity_reports_only_a_higher_precedence_definition_cause() {
             let flag = |filters: serde_json::Value| {
                 let mut flag = json!({
                     "key": "device-flag",
@@ -1802,16 +1801,42 @@ mod tests {
                 "operator": "flag_evaluates_to",
                 "dependency_chain": ["parent"]
             }));
+            // The holdout stops evaluation, so a skipped condition's dependency
+            // contributes no cause (sdk-specs: a holdout without its identity
+            // skips release-condition causes). Without a holdout to stop at, the
+            // dependency's cause is reported.
+            let mut with_dependency = flag(depends_on_parent.clone());
             assert_eq!(
                 reason_of(
-                    &evaluator(json!([flag(depends_on_parent), unresolved_parent])),
+                    &evaluator(json!([with_dependency.clone(), unresolved_parent.clone()])),
+                    "device-flag",
+                    &pro
+                ),
+                UnresolvedFlagReason::MissingContext
+            );
+            with_dependency["filters"]["holdout"]["exclusion_percentage"] = json!(0);
+            assert_eq!(
+                reason_of(
+                    &evaluator(json!([with_dependency, unresolved_parent])),
                     "device-flag",
                     &pro
                 ),
                 UnresolvedFlagReason::UnresolvedDependency
             );
 
-            // A filter that rules its condition out contributes no cause.
+            // A dependency on a flag with no loaded definition is a definition
+            // cause, so it still outranks the missing identity.
+            assert_eq!(
+                reason_of(
+                    &evaluator(json!([flag(depends_on_parent)])),
+                    "device-flag",
+                    &pro
+                ),
+                UnresolvedFlagReason::UnsupportedDefinition
+            );
+
+            // The definition cause counts even when another filter would rule
+            // its condition out, because no filter is evaluated.
             let mut free = Inputs::new("user-1", None);
             free.person_properties
                 .insert("plan".to_string(), json!("free"));
@@ -1824,7 +1849,7 @@ mod tests {
             }]});
             assert_eq!(
                 reason_of(&evaluator(json!([flag(ruled_out)])), "device-flag", &free),
-                UnresolvedFlagReason::MissingContext
+                UnresolvedFlagReason::UnsupportedDefinition
             );
 
             // The group-key holdout branch combines the same way. A condition

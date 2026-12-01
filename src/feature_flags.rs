@@ -1394,19 +1394,15 @@ fn evaluate_flag_in_scope(
         ..
     } = scope;
     let person_bucketing_id = person_bucketing_id(flag, metadata, ctx.distinct_id, device_id);
-    let property_matcher =
-        |property: &Property, properties: &HashMap<String, serde_json::Value>| {
-            match_property_in_scope(property, properties, scope)
-        };
     if let Some(result) = metadata_result(
         flag,
         person_properties,
         metadata,
         person_bucketing_id,
         ctx.groups,
-        ctx.group_properties,
         ctx.group_type_mapping,
-        &property_matcher,
+        ctx.flags,
+        ctx.cohorts,
     ) {
         return result;
     }
@@ -1417,7 +1413,7 @@ fn evaluate_flag_in_scope(
         ctx.groups,
         ctx.group_properties,
         ctx.group_type_mapping,
-        property_matcher,
+        |property, properties| match_property_in_scope(property, properties, scope),
     )
 }
 
@@ -1425,19 +1421,16 @@ fn evaluate_flag_in_scope(
 /// conditions are read: experience continuity, then feature enrollment, then
 /// the holdout. `person_bucketing_id` is from [`person_bucketing_id`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn metadata_result<F>(
+pub(crate) fn metadata_result(
     flag: &FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
     metadata: &DefinitionMetadataMap,
     person_bucketing_id: Option<&str>,
     groups: &HashMap<String, String>,
-    group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
     group_type_mapping: &HashMap<String, String>,
-    property_matcher: &F,
-) -> Option<Result<FlagValue, MatchError>>
-where
-    F: Fn(&Property, &HashMap<String, serde_json::Value>) -> Result<bool, MatchError>,
-{
+    flags: &HashMap<String, FeatureFlag>,
+    cohorts: &HashMap<String, CohortDefinition>,
+) -> Option<Result<FlagValue, MatchError>> {
     let metadata = metadata.get(&flag.key).filter(|_| flag.active)?;
     if metadata.ensure_experience_continuity {
         return Some(Err(MatchError::with_reason(
@@ -1479,60 +1472,43 @@ where
         Err(_) if holdout.clamped_percentage() <= 0.0 => return None,
         Err(error) => error,
     };
-    // No release condition can decide the flag, but a cause in one that
-    // outranks the missing identity is reported instead.
-    let condition_cause = release_condition_cause(
-        flag,
-        person_bucketing_id,
-        person_properties,
-        groups,
-        group_properties,
-        group_type_mapping,
-        property_matcher,
-    );
-    Some(Err(match condition_cause {
+    // The holdout stops evaluation, so the release conditions it skips
+    // contribute no cause, as the sdk-specs require. Only a cause in the flag's
+    // own definition, which passing the identity can't fix, outranks it.
+    Some(Err(match definition_cause(flag, flags, cohorts) {
         Some(cause) => keep_higher_precedence(Some(identity_error), cause),
         None => identity_error,
     }))
 }
 
-/// The highest-precedence cause the release conditions' filters report, for a
-/// flag whose holdout leaves it inconclusive. A filter that rules its condition
-/// out contributes none, and the rollout is never read.
-fn release_condition_cause<F>(
+/// An `unsupported_definition` cause in the release conditions, found without
+/// evaluating any filter, dependency or cohort membership: an unsupported
+/// filter type or operator, a malformed target, or a dependency or cohort with
+/// no loaded definition.
+fn definition_cause(
     flag: &FeatureFlag,
-    person_bucketing_id: Option<&str>,
-    person_properties: &HashMap<String, serde_json::Value>,
-    groups: &HashMap<String, String>,
-    group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
-    group_type_mapping: &HashMap<String, String>,
-    property_matcher: &F,
-) -> Option<MatchError>
-where
-    F: Fn(&Property, &HashMap<String, serde_json::Value>) -> Result<bool, MatchError>,
-{
-    let no_properties = HashMap::new();
-    let mut cause = None;
-    for condition in &flag.filters.groups {
-        let properties = match resolve_condition_target(
-            condition,
-            flag.filters.aggregation_group_type_index,
-            person_bucketing_id,
-            person_properties,
-            groups,
-            group_properties,
-            group_type_mapping,
-        ) {
-            ConditionTarget::Use { properties, .. }
-            | ConditionTarget::MissingDeviceId { properties } => properties,
-            ConditionTarget::Inconclusive => &no_properties,
-            ConditionTarget::Skip => continue,
-        };
-        if let Err(error) = condition_filters_match(condition, properties, property_matcher) {
-            cause = Some(keep_higher_precedence(cause, error));
-        }
-    }
-    cause
+    flags: &HashMap<String, FeatureFlag>,
+    cohorts: &HashMap<String, CohortDefinition>,
+) -> Option<MatchError> {
+    flag.filters
+        .groups
+        .iter()
+        .flat_map(|condition| &condition.properties)
+        .find_map(|property| match property.property_type.as_deref() {
+            Some("flag") => (!flags.contains_key(&property.key)).then(|| {
+                MatchError::new(&format!("Flag '{}' not found in local cache", property.key))
+            }),
+            Some("cohort") => match cohort_id_to_string(&property.value) {
+                Some(id) if cohorts.contains_key(&id) => None,
+                Some(id) => Some(MatchError::new(&format!(
+                    "Cohort '{id}' not found in local cache"
+                ))),
+                None => Some(MatchError::new("Cohort ID must be a string or number")),
+            },
+            _ => check_property_filter_type(property)
+                .and_then(|()| check_filter_definition(property))
+                .err(),
+        })
 }
 
 const HOLDOUT_HASH_PREFIX: &str = "holdout-";
