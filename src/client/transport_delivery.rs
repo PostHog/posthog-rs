@@ -2,6 +2,7 @@
 //! the queue and an executor thread that sends requests. See
 //! [`queue`](super::queue) for the design.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
@@ -156,6 +157,7 @@ impl TransportHandle {
                         lane,
                         clock,
                         deadline,
+                        missing_tls_reported: Cell::new(false),
                     }
                     .run(jobs_rx, results);
                 })

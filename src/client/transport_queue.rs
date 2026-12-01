@@ -14,6 +14,7 @@
 //! dropped and its file deleted, and a file that cannot be deleted is left
 //! behind and picked up again after a restart.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::AtomicUsize;
@@ -90,9 +91,9 @@ enum Verdict {
 }
 
 enum Outcome {
-    /// No response was read: a network error or timeout. A `permanent` error,
-    /// such as a build without TLS sending to an https host, can never succeed.
-    Network { message: String, permanent: bool },
+    /// No response was read: a network error or timeout. `missing_tls` marks a
+    /// build without TLS sending to an https host.
+    Network { message: String, missing_tls: bool },
     Response {
         status: u16,
         retry_after: Option<Duration>,
@@ -667,6 +668,7 @@ pub(super) struct Executor {
     pub(super) lane: LaneConfig,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) deadline: Arc<Mutex<Option<Instant>>>,
+    pub(super) missing_tls_reported: Cell<bool>,
 }
 
 impl Executor {
@@ -715,13 +717,37 @@ impl Executor {
         let mut server_retry_after = None;
         let mut error_body = None;
         let step = match outcome {
-            Outcome::Network { message, permanent } => capture::transport_error_step(
-                &self.options,
-                &request_id,
-                attempt,
+            Outcome::Network {
                 message,
-                is_final || permanent,
-            ),
+                missing_tls,
+            } => {
+                // The events stay queued, so a later run built with TLS can
+                // still send them. Say why once rather than on every retry.
+                if missing_tls && !self.missing_tls_reported.replace(true) {
+                    let error = Error::Connection(message.clone());
+                    if self.options.on_error.is_empty() {
+                        warn!(
+                            "posthog-rs: keeping {count} event(s) for {}: {error}",
+                            self.lane.endpoint
+                        );
+                    } else {
+                        let report = Report {
+                            request_id: &request_id,
+                            attempt,
+                            status: None,
+                            results: &results,
+                        };
+                        self.report(&report, Some(&error), None, 0);
+                    }
+                }
+                capture::transport_error_step(
+                    &self.options,
+                    &request_id,
+                    attempt,
+                    message,
+                    is_final,
+                )
+            }
             Outcome::Unsendable(message) => Step::Fail(Error::Serialization(message)),
             Outcome::Response {
                 status: code,
@@ -854,7 +880,7 @@ impl Executor {
         match request.send() {
             Err(error) => Outcome::Network {
                 message: request_error_message(&error),
-                permanent: is_missing_tls(&error),
+                missing_tls: is_missing_tls(&error),
             },
             Ok(response) => {
                 let status = response.status().as_u16();
