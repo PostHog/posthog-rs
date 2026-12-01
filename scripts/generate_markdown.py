@@ -47,8 +47,8 @@ class Docs:
                 fence = not fence
             elif fence and (bare == "#" or bare.startswith("# ")):
                 continue  # rustdoc hides these example lines
-            elif not fence and re.match(r"\[[^\]]+\]:", bare) and not (out and out[-1].strip()):
-                continue  # intra-doc link targets that only rustdoc resolves; they can't interrupt a paragraph
+            elif not fence and bare.startswith("[") and "]: " in bare:
+                continue  # intra-doc link targets that only rustdoc resolves
             elif not fence and line.startswith("#"):
                 line = "#" * level + line.lstrip("#")
             out.append(line)

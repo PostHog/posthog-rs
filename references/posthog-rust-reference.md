@@ -4079,9 +4079,9 @@ pub fn get_flag(&self, key: &str) -> Option<FeatureFlag>
 
 Return a cached feature flag by key.
 
-[`LocalEvaluator`](#localevaluator) also uses parts of the definition that are not on
-[`FeatureFlag`](#featureflag): early-access enrollment, experience continuity, device
-ID bucketing and the experiment holdout.
+[`LocalEvaluator`](#localevaluator) also uses parts of the definition that are not
+on [`FeatureFlag`](#featureflag): early-access enrollment, experience continuity,
+device ID bucketing and the experiment holdout.
 
 #### `FlagCache::get_all_flags`
 
