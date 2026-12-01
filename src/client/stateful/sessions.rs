@@ -334,9 +334,24 @@ impl Client {
         self.session_operation(Operation::Maintain)
     }
 
-    /// Inspect the stored ID without creating, expiring, rotating or touching it.
-    /// The returned session can be expired. Disabled/closed clients return None.
-    pub fn peek_session_id(&self) -> Option<Uuid> {
+    /// Whether an active, non-expired session exists without creating, expiring,
+    /// rotating or touching it. Disabled/closed clients return false.
+    pub fn is_session_active(&self) -> bool {
+        if self.is_disabled() || self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = self.session_now();
+        self.state
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .sessions
+            .active_id(now)
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn peek_session_id(&self) -> Option<Uuid> {
         if self.is_disabled() || self.closed.load(Ordering::Acquire) {
             return None;
         }

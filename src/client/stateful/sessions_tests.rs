@@ -657,3 +657,59 @@ fn started_session_is_used_by_the_next_capture_after_a_filtered_first_capture() 
     let seen = events.lock().unwrap();
     assert_eq!(seen[0].properties()["$session_id"], started.to_string());
 }
+
+#[test]
+fn is_session_active_checks_expiry_without_mutating() {
+    let now = time();
+    let clock = Arc::new(TestClock(Mutex::new(now)));
+    let (client, _) = filtering_client(clock.clone());
+    assert!(!client.is_session_active());
+    assert_eq!(client.peek_session_id(), None);
+
+    client.start_session();
+    let id = client.peek_session_id().unwrap();
+    assert!(client.is_session_active());
+
+    *clock.0.lock().unwrap() = later(now, IDLE - Duration::from_millis(1));
+    assert!(client.is_session_active());
+
+    // Calling is_session_active does not extend activity, and returns false once expired
+    // without clearing or rotating the stored session.
+    *clock.0.lock().unwrap() = later(now, IDLE);
+    assert!(!client.is_session_active());
+    assert_eq!(client.peek_session_id(), Some(id));
+
+    // Opt-out preserves active inspection until explicitly ended.
+    *clock.0.lock().unwrap() = now;
+    client.reset_session();
+    client.opt_out();
+    assert!(client.is_session_active());
+    client.end_session();
+    assert!(!client.is_session_active());
+
+    // Closed clients always report inactive.
+    client.opt_in();
+    client.start_session();
+    assert!(client.is_session_active());
+    client.shutdown_blocking(Some(Duration::ZERO));
+    assert!(!client.is_session_active());
+
+    // Manual sessions do not auto-expire on inactivity.
+    let mut manual_config = super::super::Config::new("phc_test");
+    manual_config.persistence = super::super::Persistence::Memory;
+    manual_config.host = "http://127.0.0.1:1".into();
+    manual_config.session_mode = SessionMode::Manual;
+    let mut manual = Client::init_blocking(manual_config);
+    manual.producer.as_mut().unwrap().session_clock = clock.clone();
+    assert!(!manual.is_session_active());
+    manual.start_session();
+    *clock.0.lock().unwrap() = later(now, MAX_AGE + IDLE);
+    assert!(manual.is_session_active());
+    manual.shutdown_blocking(Some(Duration::ZERO));
+
+    // Disabled clients always report inactive.
+    let mut disabled_config = super::super::Config::new("phc_test");
+    disabled_config.disabled = true;
+    let disabled = Client::init_blocking(disabled_config);
+    assert!(!disabled.is_session_active());
+}
