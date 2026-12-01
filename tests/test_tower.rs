@@ -184,3 +184,10 @@ async fn tracing_headers_are_read_by_default_and_can_be_turned_off() {
         .insert(RequestContext::new().distinct_id("authenticated-user"));
     app.oneshot(request).await.unwrap();
 }
+
+#[test]
+fn bare_unit_layer_still_works() {
+    let _ = PostHogLayer.layer(service_fn(|_: Request<()>| async {
+        Ok::<_, Infallible>(Response::new(()))
+    }));
+}

@@ -17,8 +17,12 @@ pub struct PostHogLayer {
     capture_tracing_headers: bool,
 }
 
+/// Keeps the bare `PostHogLayer` value working from when the layer was a unit struct.
+#[allow(non_upper_case_globals)]
+pub const PostHogLayer: PostHogLayer = PostHogLayer::new();
+
 impl PostHogLayer {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             capture_tracing_headers: true,
         }

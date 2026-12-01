@@ -164,7 +164,7 @@ pub mod posthog::tower
 pub struct posthog::tower::PostHogLayer
 impl posthog::tower::PostHogLayer
 pub fn posthog::tower::PostHogLayer::capture_tracing_headers(self, bool) -> Self
-pub fn posthog::tower::PostHogLayer::new() -> Self
+pub const fn posthog::tower::PostHogLayer::new() -> Self
 impl core::default::Default for posthog::tower::PostHogLayer
 pub fn posthog::tower::PostHogLayer::default() -> Self
 impl<S> tower_layer::Layer<S> for posthog::tower::PostHogLayer
@@ -177,6 +177,7 @@ pub type posthog::tower::PostHogService<S>::Future = core::pin::Pin<alloc::boxed
 pub type posthog::tower::PostHogService<S>::Response = <S as tower_service::Service<http::request::Request<B>>>::Response
 pub fn posthog::tower::PostHogService<S>::call(&mut self, http::request::Request<B>) -> Self::Future
 pub fn posthog::tower::PostHogService<S>::poll_ready(&mut self, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::result::Result<(), Self::Error>>
+pub const posthog::tower::PostHogLayer: posthog::tower::PostHogLayer
 pub enum posthog::CaptureCompression
 pub posthog::CaptureCompression::Br
 pub posthog::CaptureCompression::Deflate
