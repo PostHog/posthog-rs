@@ -1354,12 +1354,9 @@ impl Pipeline {
         let mut http_status: Option<u16> = None;
         let mut response_body: Option<String> = None;
         let step = match request.send() {
-            Err(e) => capture::after_transport_error(
-                &self.options,
-                &batch.request_id,
-                batch.attempt,
-                e.to_string(),
-            ),
+            Err(e) => {
+                capture::after_transport_error(&self.options, &batch.request_id, batch.attempt, &e)
+            }
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 http_status = Some(status);

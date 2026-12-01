@@ -130,6 +130,11 @@ pub struct EvaluateFlagsOptions {
     /// network call, [`only`](FeatureFlagEvaluations::only) trims which flags
     /// get attached to a captured event after evaluation.
     pub flag_keys: Option<Vec<String>>,
+    /// Device ID for flags that bucket on the device instead of the distinct
+    /// ID. When `None` or empty, local evaluation reads a non-empty string
+    /// `$device_id` person property instead. Only an explicit value is sent to
+    /// `/flags`, as the top-level `device_id`.
+    pub device_id: Option<String>,
 }
 
 /// A snapshot of evaluated feature flags for one `distinct_id`.

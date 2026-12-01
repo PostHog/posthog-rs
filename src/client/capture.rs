@@ -18,7 +18,7 @@ use crate::capture_event::{
     EventResult, EventStatus,
 };
 use crate::endpoints::Endpoint;
-use crate::error::Error;
+use crate::error::{is_missing_tls, request_error_message, Error};
 use crate::event::Event;
 
 // ---------------------------------------------------------------------------
@@ -451,10 +451,16 @@ pub(crate) fn after_transport_error(
     opts: &ClientOptions,
     request_id: &Uuid,
     attempt: u32,
-    err_msg: String,
+    err: &reqwest::Error,
 ) -> Step {
-    let is_final = attempt >= opts.max_capture_attempts;
-    transport_error_step(opts, request_id, attempt, err_msg, is_final)
+    let is_final = attempt >= opts.max_capture_attempts || is_missing_tls(err);
+    transport_error_step(
+        opts,
+        request_id,
+        attempt,
+        request_error_message(err),
+        is_final,
+    )
 }
 
 /// [`after_transport_error`] for a caller that decides which attempt is final.
@@ -1175,7 +1181,7 @@ mod tests {
                 &opts,
                 &rid,
                 attempt,
-                "timeout".into(),
+                &request_error(),
             ));
             assert!(
                 (base * 3 / 4..=base * 5 / 4).contains(&wait),
@@ -1186,7 +1192,7 @@ mod tests {
             );
         }
         let waits: Vec<u64> = (0..50)
-            .map(|_| ms(after_transport_error(&opts, &rid, 3, "timeout".into())))
+            .map(|_| ms(after_transport_error(&opts, &rid, 3, &request_error())))
             .collect();
         assert!(
             waits.iter().any(|w| *w != waits[0]),
@@ -1217,11 +1223,19 @@ mod tests {
 
     // -- after_transport_error -----------------------------------------------
 
+    /// A transport error that is not caused by a missing TLS backend.
+    fn request_error() -> reqwest::Error {
+        reqwest::blocking::Client::new()
+            .get("ftp://example.com")
+            .send()
+            .unwrap_err()
+    }
+
     #[test]
     fn after_transport_error_fails_at_max() {
         let opts = test_opts();
         let rid = Uuid::now_v7();
-        let step = after_transport_error(&opts, &rid, 3, "timeout".into());
+        let step = after_transport_error(&opts, &rid, 3, &request_error());
         assert!(matches!(step, Step::Fail(Error::Connection(_))));
     }
 
@@ -1229,8 +1243,26 @@ mod tests {
     fn after_transport_error_backs_off_below_max() {
         let opts = test_opts();
         let rid = Uuid::now_v7();
-        let step = after_transport_error(&opts, &rid, 1, "timeout".into());
+        let step = after_transport_error(&opts, &rid, 1, &request_error());
         assert!(matches!(step, Step::Backoff(_)));
+    }
+
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
+    #[test]
+    fn after_transport_error_fails_at_once_without_tls() {
+        let err = crate::error::missing_tls_error();
+        let opts = test_opts();
+        let rid = Uuid::now_v7();
+
+        let step = after_transport_error(&opts, &rid, 1, &err);
+
+        match step {
+            Step::Fail(Error::Connection(msg)) => assert!(msg.contains("`tls`"), "{}", msg),
+            other => panic!(
+                "expected an immediate failure naming the tls feature, got {:?}",
+                other
+            ),
+        }
     }
 
     // -- after_response ------------------------------------------------------

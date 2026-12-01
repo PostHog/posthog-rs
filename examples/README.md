@@ -155,7 +155,7 @@ Custom HTTP clients are separate from TLS crypto-provider selection with the
 `tls` and `tls-no-provider` features; changing the provider does not change the
 reqwest client types.
 
-### 6. MCP Analytics (experimental)
+### 6. MCP Analytics
 
 An MCP server over stdio, built on `rmcp`, whose tool calls are captured as `$mcp_*` events:
 

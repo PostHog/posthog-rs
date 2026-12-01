@@ -379,7 +379,10 @@ pub fn posthog::stateful::Screen::from(alloc::string::String) -> Self
 pub mod posthog::tower
 pub struct posthog::tower::PostHogLayer
 impl posthog::tower::PostHogLayer
-pub fn posthog::tower::PostHogLayer::new() -> Self
+pub fn posthog::tower::PostHogLayer::capture_tracing_headers(self, bool) -> Self
+pub const fn posthog::tower::PostHogLayer::new() -> Self
+impl core::default::Default for posthog::tower::PostHogLayer
+pub fn posthog::tower::PostHogLayer::default() -> Self
 impl<S> tower_layer::Layer<S> for posthog::tower::PostHogLayer
 pub type posthog::tower::PostHogLayer::Service = posthog::tower::PostHogService<S>
 pub fn posthog::tower::PostHogLayer::layer(&self, S) -> Self::Service
@@ -390,6 +393,7 @@ pub type posthog::tower::PostHogService<S>::Future = core::pin::Pin<alloc::boxed
 pub type posthog::tower::PostHogService<S>::Response = <S as tower_service::Service<http::request::Request<B>>>::Response
 pub fn posthog::tower::PostHogService<S>::call(&mut self, http::request::Request<B>) -> Self::Future
 pub fn posthog::tower::PostHogService<S>::poll_ready(&mut self, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::result::Result<(), Self::Error>>
+pub const posthog::tower::PostHogLayer: posthog::tower::PostHogLayer
 pub enum posthog::CaptureCompression
 pub posthog::CaptureCompression::Br
 pub posthog::CaptureCompression::Deflate
@@ -743,6 +747,7 @@ pub fn posthog::ErrorTrackingOptionsBuilder::trace_context_provider<F>(&mut self
 impl core::default::Default for posthog::ErrorTrackingOptionsBuilder
 pub fn posthog::ErrorTrackingOptionsBuilder::default() -> Self
 #[non_exhaustive] pub struct posthog::EvaluateFlagsOptions
+pub posthog::EvaluateFlagsOptions::device_id: core::option::Option<alloc::string::String>
 pub posthog::EvaluateFlagsOptions::disable_geoip: core::option::Option<bool>
 pub posthog::EvaluateFlagsOptions::flag_keys: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub posthog::EvaluateFlagsOptions::group_properties: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>>>
