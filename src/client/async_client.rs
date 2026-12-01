@@ -436,6 +436,8 @@ impl Client {
     /// attachments and retries.
     ///
     /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+    /// Use 1.1.2 or later of either: earlier releases call the
+    /// `/api/projects/@current/messaging/` routes, which PostHog is removing.
     pub fn emails(&self) -> Emails<'_> {
         Emails::new(
             &self.options,

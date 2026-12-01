@@ -19,6 +19,8 @@ pub(crate) struct SendOptions {
 /// The template sets its own sender, subject and content. Only
 /// [`new`](Self::new) is required. Needs `posthog` 1.0.0 or later, or
 /// `posthog-rs` 0.31.0 or later.
+/// Use 1.1.2 or later of either: earlier releases call the
+/// `/api/projects/@current/messaging/` routes, which PostHog is removing.
 ///
 /// ```
 /// use posthog::TemplateEmail;
@@ -85,7 +87,9 @@ impl TemplateEmail {
 /// it from the `html`. To send a React email, render it to HTML in your app
 /// and pass the HTML.
 ///
-/// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later. On
+/// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+/// Use 1.1.2 or later of either: earlier releases call the
+/// `/api/projects/@current/messaging/` routes, which PostHog is removing. On
 /// `posthog-rs`, [`sensitive`](Self::sensitive) and
 /// [`tracking`](Self::tracking) need 0.32.0, and [`cc`](Self::cc),
 /// [`bcc`](Self::bcc) and [`attachment`](Self::attachment) need 0.33.0.
