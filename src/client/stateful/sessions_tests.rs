@@ -522,6 +522,36 @@ fn helper_events_from_before_a_reset_do_not_join_the_next_session() {
 }
 
 #[test]
+fn helper_events_from_before_an_identify_keep_the_active_session() {
+    let mut config = super::super::Config::new("phc_test");
+    config.persistence = super::super::Persistence::Memory;
+    config.host = "http://127.0.0.1:1".into();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = events.clone();
+    config.before_send(move |event| {
+        seen.lock().unwrap().push(event.clone());
+        None
+    });
+    let client = Client::init_blocking(config);
+    let session = client.get_session_id().unwrap();
+    let before_identify = client.state.as_ref().unwrap().snapshot();
+    client.identify("user-1");
+    assert_eq!(client.get_session_id(), Some(session));
+    events.lock().unwrap().clear();
+    client.capture_snapshot(super::super::Capture::new("group-helper"), &before_identify);
+    let seen = events.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let session_str = session.to_string();
+    assert_eq!(
+        seen[0]
+            .properties()
+            .get("$session_id")
+            .and_then(|value| value.as_str()),
+        Some(session_str.as_str())
+    );
+}
+
+#[test]
 fn session_calls_between_prepare_and_commit_keep_the_events_session() {
     for operation in [
         || Operation::Maintain,

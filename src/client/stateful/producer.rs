@@ -509,7 +509,7 @@ impl Client {
     /// Passive identity/group events may create attribution, without touching idle time.
     /// The caller owns the recursion guard and the operation's identity snapshot.
     pub(super) fn capture_snapshot(&self, input: Capture, snapshot: &Snapshot) -> CaptureOutcome {
-        let session = self.prepare_admission_session(snapshot.generation);
+        let session = self.prepare_admission_session(snapshot.reset_generation);
         self.capture_with_session(input, snapshot, session, false, CapturePolicy::Standard)
     }
 
@@ -518,15 +518,16 @@ impl Client {
     /// so the event is sent without a session instead.
     pub(super) fn prepare_admission_session(
         &self,
-        generation: u64,
+        reset_generation: u64,
     ) -> Option<super::sessions::AdmissionSession> {
         let now = self.session_now();
         self.state
             .as_ref()
             .unwrap()
             .mutate(|snapshot| {
-                (snapshot.generation == generation && !self.snapshot_opted_out(snapshot))
-                    .then(|| snapshot.sessions.prepare_admission(now))
+                (snapshot.reset_generation == reset_generation
+                    && !self.snapshot_opted_out(snapshot))
+                .then(|| snapshot.sessions.prepare_admission(now))
             })
             .ok()
             .and_then(|(_, token)| token)

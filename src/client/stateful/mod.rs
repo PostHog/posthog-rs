@@ -159,6 +159,8 @@ struct Snapshot {
     #[serde(skip)]
     replay_consent_generation: u64,
     #[serde(skip)]
+    reset_generation: u64,
+    #[serde(skip)]
     person_properties: Option<[u8; 20]>,
 }
 
@@ -230,6 +232,7 @@ impl Snapshot {
             generation: 0,
             #[cfg(feature = "session-replay")]
             replay_consent_generation: 0,
+            reset_generation: 0,
             person_properties: None,
         }
     }
@@ -255,6 +258,7 @@ impl Snapshot {
             generation: _,
             #[cfg(feature = "session-replay")]
                 replay_consent_generation: _,
+            reset_generation: _,
             person_properties: _,
         } = self;
         *device_id == other.device_id

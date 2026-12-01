@@ -142,7 +142,7 @@ pub(super) struct CachedFlag {
     pub(super) context: Arc<FlagContext>,
     pub(super) partial: bool,
     pub(super) record: EvaluatedFlagRecord,
-    pub(super) request_id: Option<String>,
+    pub(super) request_id: Option<Arc<str>>,
     pub(super) evaluated_at: Option<i64>,
 }
 
@@ -170,7 +170,7 @@ struct StoredFlagRef<'a> {
     context: usize,
     partial: bool,
     record: &'a EvaluatedFlagRecord,
-    request_id: &'a Option<String>,
+    request_id: Option<&'a str>,
     evaluated_at: Option<i64>,
 }
 
@@ -224,7 +224,7 @@ impl Serialize for FlagCache {
                         context: index,
                         partial: flag.partial,
                         record: &flag.record,
-                        request_id: &flag.request_id,
+                        request_id: flag.request_id.as_deref(),
                         evaluated_at: flag.evaluated_at,
                     },
                 )
@@ -248,6 +248,7 @@ impl<'de> Deserialize<'de> for FlagCache {
             .first()
             .cloned()
             .ok_or_else(|| serde::de::Error::custom("missing flag cache context"))?;
+        let mut request_ids: HashSet<Arc<str>> = HashSet::new();
         let flags = stored
             .flags
             .into_iter()
@@ -256,13 +257,23 @@ impl<'de> Deserialize<'de> for FlagCache {
                     .get(flag.context)
                     .cloned()
                     .ok_or_else(|| serde::de::Error::custom("unknown flag context"))?;
+                let request_id = flag
+                    .request_id
+                    .map(|id| match request_ids.get(id.as_str()) {
+                        Some(shared) => shared.clone(),
+                        None => {
+                            let shared: Arc<str> = Arc::from(id);
+                            request_ids.insert(shared.clone());
+                            shared
+                        }
+                    });
                 Ok((
                     key,
                     CachedFlag {
                         context,
                         partial: flag.partial,
                         record: flag.record,
-                        request_id: flag.request_id,
+                        request_id,
                         evaluated_at: flag.evaluated_at,
                     },
                 ))
@@ -293,6 +304,7 @@ impl FlagCache {
         // A partial response keeps an earlier value for a failed key, as
         // posthog-ios does: the failure is only a diagnostic.
         failed.extend(loaded.failed);
+        let request_id: Option<Arc<str>> = loaded.request_id.map(Arc::from);
         for (key, record) in loaded.records {
             failed.remove(&key);
             flags.insert(
@@ -301,7 +313,7 @@ impl FlagCache {
                     context: context.clone(),
                     partial: loaded.partial,
                     record,
-                    request_id: loaded.request_id.clone(),
+                    request_id: request_id.clone(),
                     evaluated_at: loaded.evaluated_at,
                 },
             );

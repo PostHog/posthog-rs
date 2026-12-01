@@ -437,3 +437,58 @@ fn large_flag_sets_persist_each_context_once() {
     ));
     assert_eq!(restored, snapshot);
 }
+
+#[test]
+fn flags_from_one_response_share_request_id_in_memory_and_after_restore() {
+    let mut snapshot = Snapshot::anonymous("anonymous".into());
+    let context = Arc::new(FlagContext::current(&snapshot, false));
+    let records = ["flag-a", "flag-b"]
+        .iter()
+        .map(|key| {
+            (
+                (*key).to_string(),
+                EvaluatedFlagRecord {
+                    enabled: true,
+                    variant: None,
+                    payload: None,
+                    id: None,
+                    version: None,
+                    reason: None,
+                    locally_evaluated: false,
+                    has_experiment: None,
+                    minimal_flag_called_events: false,
+                },
+            )
+        })
+        .collect();
+    snapshot.flags.cache = Some(Arc::new(FlagCache::updated(
+        None,
+        context,
+        crate::client::transport::flags::LoadedFlags {
+            records,
+            request_id: Some("req-shared".into()),
+            evaluated_at: Some(42),
+            partial: false,
+            invalid_payloads: false,
+            failed: Default::default(),
+        },
+    )));
+    let in_memory = snapshot.flags.cache.as_ref().unwrap();
+    assert!(Arc::ptr_eq(
+        in_memory.flags["flag-a"].request_id.as_ref().unwrap(),
+        in_memory.flags["flag-b"].request_id.as_ref().unwrap()
+    ));
+
+    let bytes = encode_snapshot(&snapshot).unwrap();
+    let restored = FileStateStore::decode(&bytes).unwrap();
+    let cache = restored.flags.cache.as_ref().unwrap();
+    assert!(Arc::ptr_eq(
+        cache.flags["flag-a"].request_id.as_ref().unwrap(),
+        cache.flags["flag-b"].request_id.as_ref().unwrap()
+    ));
+    assert_eq!(
+        cache.flags["flag-a"].request_id.as_deref(),
+        Some("req-shared")
+    );
+    assert_eq!(restored, snapshot);
+}

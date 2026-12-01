@@ -76,7 +76,7 @@ impl FeatureFlagResult {
             },
             payload: flag.record.payload.clone(),
             context: FeatureFlagContext::new(flag.context.clone()),
-            request_id: flag.request_id.clone(),
+            request_id: flag.request_id.as_deref().map(str::to_owned),
             evaluated_at: flag.evaluated_at,
             partial: flag.partial,
             id: flag.record.id,
