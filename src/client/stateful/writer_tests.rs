@@ -111,12 +111,15 @@ fn shared_access_validates_candidates_without_owning_writer_lifetime() {
     );
     // Dropping the writer requests closure without joining, so the worker
     // releases the lease asynchronously. Shared access must not extend it.
+    let contended = fs2::lock_contended_error();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let lease = loop {
         match StorageDirectory::open(&path) {
             Ok(lease) => break lease,
             Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock
+                if (error.kind() == io::ErrorKind::WouldBlock
+                    || (contended.raw_os_error().is_some()
+                        && error.raw_os_error() == contended.raw_os_error()))
                     && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(1));
