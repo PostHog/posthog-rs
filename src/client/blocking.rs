@@ -1005,8 +1005,16 @@ impl Client {
     /// # Errors
     ///
     /// Returns [`Error::Connection`] or [`Error::Serialization`] when remote
-    /// evaluation is required and the `/flags` request fails before any local
-    /// results are available.
+    /// evaluation is required and the `/flags` request fails when local
+    /// evaluation produced no value and left no flag unresolved.
+    ///
+    /// When local evaluation produced values or left flags unresolved, a failed
+    /// `/flags` request returns the snapshot instead, so the values and
+    /// [`FeatureFlagEvaluations::unresolved_flags`] can be read. The snapshot's
+    /// `$feature_flag_called` events report the failure. To observe the failed
+    /// request itself, register a hook with
+    /// [`ClientOptionsBuilder::on_error`](crate::ClientOptionsBuilder::on_error),
+    /// which receives it as [`PostHogError::FeatureFlags`](crate::PostHogError::FeatureFlags).
     ///
     /// [`Event::with_flags`]: crate::Event::with_flags
     pub fn evaluate_flags<S: Into<String>>(
@@ -1015,7 +1023,11 @@ impl Client {
         options: EvaluateFlagsOptions,
     ) -> Result<FeatureFlagEvaluations, Error> {
         match self.evaluate_flags_with_request_error(distinct_id, options) {
-            (flags, Some(error)) if flags.keys().is_empty() => Err(error),
+            (flags, Some(error))
+                if flags.keys().is_empty() && flags.unresolved_flags().is_empty() =>
+            {
+                Err(error)
+            }
             (flags, _) => Ok(flags),
         }
     }

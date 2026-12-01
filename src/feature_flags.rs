@@ -815,7 +815,7 @@ pub enum FeatureFlagsResponse {
         /// Whether the response was returned without evaluation because the
         /// project is over its feature-flag quota.
         #[serde(rename = "quotaLimited")]
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_quota_limited")]
         quota_limited: bool,
         /// Unique identifier for this evaluation request, propagated to
         /// `$feature_flag_called` events as `$feature_flag_request_id`
@@ -843,6 +843,22 @@ pub enum FeatureFlagsResponse {
         #[serde(default)]
         errors: Option<Vec<String>>,
     },
+}
+
+/// `/flags` sends `quotaLimited` as the list of resources whose quota is spent,
+/// such as `["feature_flags"]`. Only `feature_flags` limits flag evaluation.
+/// Other values are ignored, and `null` means nothing is limited.
+fn deserialize_quota_limited<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(resources) => resources
+            .iter()
+            .any(|resource| resource.as_str() == Some("feature_flags")),
+        serde_json::Value::Bool(limited) => limited,
+        _ => false,
+    })
 }
 
 // Filter at the shared wire boundary so normalization and snapshots cannot
@@ -7066,5 +7082,36 @@ mod tests {
             UnresolvedFlagReason::MissingContext.as_str(),
             "missing_context"
         );
+    }
+
+    #[test]
+    fn quota_limited_reads_the_resources_the_flags_service_sends() {
+        let quota_limited = |value: serde_json::Value| {
+            let response =
+                json!({"flags": {}, "errorsWhileComputingFlags": false, "quotaLimited": value});
+            match serde_json::from_value::<FeatureFlagsResponse>(response).unwrap() {
+                FeatureFlagsResponse::V2 { quota_limited, .. } => quota_limited,
+                other => panic!("expected the v2 response, got {:?}", other),
+            }
+        };
+        assert!(quota_limited(json!(["feature_flags"])));
+        assert!(quota_limited(json!(["recordings", "feature_flags"])));
+        assert!(!quota_limited(json!(["recordings"])));
+        assert!(!quota_limited(json!(["futureResource", 7])));
+        assert!(!quota_limited(json!([])));
+        assert!(!quota_limited(json!(null)));
+        assert!(quota_limited(json!(true)));
+        assert!(!quota_limited(json!(false)));
+
+        let absent: FeatureFlagsResponse =
+            serde_json::from_value(json!({"flags": {}, "errorsWhileComputingFlags": false}))
+                .unwrap();
+        assert!(matches!(
+            absent,
+            FeatureFlagsResponse::V2 {
+                quota_limited: false,
+                ..
+            }
+        ));
     }
 }

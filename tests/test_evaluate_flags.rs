@@ -217,8 +217,6 @@ fn expected_unresolved() -> std::collections::HashMap<String, posthog::Unresolve
     ])
 }
 
-/// "device-flag" hashes 0.1331 for device-2 and 0.8285 for user-2, so only the
-/// device ID puts user-2 inside its 50% rollout.
 fn device_bucketed_definitions_fixture() -> serde_json::Value {
     json!({
         "flags": [{
@@ -444,6 +442,73 @@ mod blocking {
     fn create_test_client(base_url: String) -> posthog::Client {
         let options: posthog::ClientOptions = ("test_api_key", base_url.as_str()).into();
         posthog::client(options)
+    }
+
+    #[test]
+    fn a_quota_limited_response_reports_quota_limited() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["feature_flags"],
+                "requestId": "req-quota"
+            }));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "alpha", "$feature_flag_error": "quota_limited,flag_missing"}),
+            )],
+        );
+        let client = create_test_client(server.base_url());
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .expect("a quota-limited response is a valid response");
+
+        assert!(snapshot.keys().is_empty());
+        assert!(!snapshot.is_enabled("alpha"));
+        client.flush();
+        capture_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn other_quota_limited_resources_do_not_limit_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {"alpha": {"key": "alpha", "enabled": true, "variant": null}},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["recordings"],
+                "requestId": "req-recordings"
+            }));
+        });
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
+        let unexpected_error = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("$feature_flag_error");
+            then.status(200).json_body(json!({"results": {}}));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
+        let client = create_test_client(server.base_url());
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .expect("a response limited on another resource is a valid response");
+
+        assert!(snapshot.is_enabled("alpha"));
+        client.flush();
+        unexpected_error.assert_calls(0);
+        capture_mock.assert_calls(1);
     }
 
     #[test]
@@ -821,6 +886,72 @@ mod blocking {
         opts.flag_keys = Some(vec!["alpha".into(), "beta".into()]);
         let _ = client.evaluate_flags("user-1", opts).unwrap();
         flags_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn a_failed_fallback_still_errors_when_no_requested_flag_is_unresolved() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["typo-flag".into()]);
+        let err = client
+            .evaluate_flags("user-123", options)
+            .expect_err("a key with no local definition is never unresolved");
+
+        assert!(err.to_string().contains("500"));
+        flags_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn a_failed_fallback_returns_the_unresolved_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({
+                    "$feature_flag": "checkout",
+                    "$feature_flag_error": "errors_while_computing_flags,local_evaluation_inconclusive"
+                }),
+            )],
+        );
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["checkout".into()]);
+        let snapshot = client
+            .evaluate_flags("user-123", options)
+            .expect("unresolved flags make the snapshot worth returning");
+
+        assert!(snapshot.keys().is_empty());
+        assert_eq!(
+            snapshot.unresolved_flags(),
+            &std::collections::HashMap::from([(
+                "checkout".to_string(),
+                posthog::UnresolvedFlagReason::ExperienceContinuity
+            )])
+        );
+        assert!(!snapshot.is_enabled("checkout"));
+        client.flush();
+        flags_mock.assert_calls(1);
+        capture_mock.assert_calls(1);
     }
 
     #[test]
@@ -1335,6 +1466,75 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn a_quota_limited_response_reports_quota_limited() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["feature_flags"],
+                "requestId": "req-quota"
+            }));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "alpha", "$feature_flag_error": "quota_limited,flag_missing"}),
+            )],
+        );
+        let client = create_test_client(server.base_url()).await;
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .expect("a quota-limited response is a valid response");
+
+        assert!(snapshot.keys().is_empty());
+        assert!(!snapshot.is_enabled("alpha"));
+        client.flush().await;
+        capture_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn other_quota_limited_resources_do_not_limit_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {"alpha": {"key": "alpha", "enabled": true, "variant": null}},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["recordings"],
+                "requestId": "req-recordings"
+            }));
+        });
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
+        let unexpected_error = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("$feature_flag_error");
+            then.status(200).json_body(json!({"results": {}}));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
+        let client = create_test_client(server.base_url()).await;
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .expect("a response limited on another resource is a valid response");
+
+        assert!(snapshot.is_enabled("alpha"));
+        client.flush().await;
+        unexpected_error.assert_calls(0);
+        capture_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
     async fn evaluate_flags_returns_snapshot_with_one_request() {
         let server = MockServer::start();
         let flags_mock = server.mock(|when, then| {
@@ -1602,6 +1802,74 @@ mod async_tests {
         opts.flag_keys = Some(vec!["alpha".into()]);
         let _ = client.evaluate_flags("user-1", opts).await.unwrap();
         flags_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fallback_still_errors_when_no_requested_flag_is_unresolved() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["typo-flag".into()]);
+        let err = client
+            .evaluate_flags("user-123", options)
+            .await
+            .expect_err("a key with no local definition is never unresolved");
+
+        assert!(err.to_string().contains("500"));
+        flags_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fallback_returns_the_unresolved_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({
+                    "$feature_flag": "checkout",
+                    "$feature_flag_error": "errors_while_computing_flags,local_evaluation_inconclusive"
+                }),
+            )],
+        );
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["checkout".into()]);
+        let snapshot = client
+            .evaluate_flags("user-123", options)
+            .await
+            .expect("unresolved flags make the snapshot worth returning");
+
+        assert!(snapshot.keys().is_empty());
+        assert_eq!(
+            snapshot.unresolved_flags(),
+            &std::collections::HashMap::from([(
+                "checkout".to_string(),
+                posthog::UnresolvedFlagReason::ExperienceContinuity
+            )])
+        );
+        assert!(!snapshot.is_enabled("checkout"));
+        client.flush().await;
+        flags_mock.assert_calls(1);
+        capture_mock.assert_calls(1);
     }
 
     #[tokio::test]
