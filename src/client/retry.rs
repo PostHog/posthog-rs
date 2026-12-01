@@ -40,6 +40,9 @@ pub(crate) fn is_retryable_status(status: u16) -> bool {
 
 /// Classify transport errors from remote feature-flag requests.
 pub(crate) fn is_retryable_feature_flags_error(err: &reqwest::Error) -> bool {
+    if crate::error::is_missing_tls(err) {
+        return false;
+    }
     if err.is_timeout() {
         return true;
     }

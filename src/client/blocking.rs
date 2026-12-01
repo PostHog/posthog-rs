@@ -779,12 +779,9 @@ impl Client {
                     .body(body)
                     .send()
                 {
-                    Err(e) => capture::after_transport_error(
-                        &self.options,
-                        &prep.request_id,
-                        attempt,
-                        e.to_string(),
-                    ),
+                    Err(e) => {
+                        capture::after_transport_error(&self.options, &prep.request_id, attempt, &e)
+                    }
                     Ok(response) => {
                         let status = response.status().as_u16();
                         let retry_after = capture::parse_retry_after(response.headers());
@@ -890,10 +887,9 @@ impl Client {
             .get(url)
             .header(AUTHORIZATION, authorization_header(secret_key)?)
             .header(USER_AGENT, self.options.sdk_identity.user_agent());
-        let response = self
-            .flags_request_timeout(request)
-            .send()
-            .map_err(|e| Error::Connection(e.without_url().to_string()))?;
+        let response = self.flags_request_timeout(request).send().map_err(|e| {
+            Error::Connection(crate::error::request_error_message(&e.without_url()))
+        })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1124,7 +1120,7 @@ impl Client {
                     super::retry::FeatureFlagsResponseStep::Done => return Ok(response),
                 },
                 Err(e) => {
-                    let err_msg = e.to_string();
+                    let err_msg = crate::error::request_error_message(&e);
                     match super::retry::feature_flags_after_transport_error(
                         &self.options,
                         attempt,

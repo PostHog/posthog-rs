@@ -36,7 +36,7 @@ use crate::client::capture::{self, Step};
 use crate::client::event_store::{EventStore, StoreKey};
 use crate::client::{CaptureFailure, ClientOptions, PostHogError, StorageOperation};
 use crate::endpoints::Endpoint;
-use crate::error::Error;
+use crate::error::{is_missing_tls, request_error_message, Error};
 
 /// The largest capture response body read, as in posthog-android. A larger
 /// body is unreadable.
@@ -90,8 +90,9 @@ enum Verdict {
 }
 
 enum Outcome {
-    /// No response was read: a network error or timeout.
-    Network(String),
+    /// No response was read: a network error or timeout. A `permanent` error,
+    /// such as a build without TLS sending to an https host, can never succeed.
+    Network { message: String, permanent: bool },
     Response {
         status: u16,
         retry_after: Option<Duration>,
@@ -714,12 +715,12 @@ impl Executor {
         let mut server_retry_after = None;
         let mut error_body = None;
         let step = match outcome {
-            Outcome::Network(message) => capture::transport_error_step(
+            Outcome::Network { message, permanent } => capture::transport_error_step(
                 &self.options,
                 &request_id,
                 attempt,
                 message,
-                is_final,
+                is_final || permanent,
             ),
             Outcome::Unsendable(message) => Step::Fail(Error::Serialization(message)),
             Outcome::Response {
@@ -851,7 +852,10 @@ impl Executor {
             Duration::from_secs(self.options.request_timeout_seconds),
         );
         match request.send() {
-            Err(error) => Outcome::Network(error.to_string()),
+            Err(error) => Outcome::Network {
+                message: request_error_message(&error),
+                permanent: is_missing_tls(&error),
+            },
             Ok(response) => {
                 let status = response.status().as_u16();
                 let retry_after = capture::parse_retry_after(response.headers());

@@ -22,6 +22,7 @@ use super::types::{
     SendEmailResult, SendOptions, TemplateEmail,
 };
 use crate::client::ClientOptions;
+use crate::error::{is_missing_tls, MISSING_TLS_MESSAGE};
 
 pub(crate) const SEND_PATH: &str = "/api/messaging/send/email/";
 const UPLOADS_PATH: &str = "/api/messaging/attachments/uploads/";
@@ -419,6 +420,9 @@ impl Upload {
     /// drops the URL from the source, because a presigned URL's query signs the
     /// upload.
     pub(crate) fn request_error(&self, error: reqwest::Error) -> EmailError {
+        if is_missing_tls(&error) {
+            return missing_tls_error().with_field(Some(self.field()));
+        }
         let (code, failed) = if error.is_builder() {
             ("unexpected_error", "could not be built")
         } else {
@@ -653,6 +657,9 @@ pub(crate) fn connect(options: &ClientOptions, key_needed: &str) -> Result<Conne
 
 /// A failed request with no answer from PostHog.
 pub(crate) fn request_error(error: reqwest::Error) -> EmailError {
+    if is_missing_tls(&error) {
+        return missing_tls_error();
+    }
     if error.is_builder() {
         return EmailError::new(
             "unexpected_error",
@@ -661,6 +668,14 @@ pub(crate) fn request_error(error: reqwest::Error) -> EmailError {
         .with_source(error);
     }
     EmailError::new("network_error", "The request to PostHog failed.").with_source(error)
+}
+
+/// Not a `network_error`, so it isn't retried: it can never succeed.
+fn missing_tls_error() -> EmailError {
+    EmailError::new(
+        "missing_tls",
+        format!("No email was sent: {MISSING_TLS_MESSAGE}"),
+    )
 }
 
 pub(crate) fn upload_client_error(error: reqwest::Error) -> EmailError {

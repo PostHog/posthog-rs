@@ -81,6 +81,34 @@ impl From<EmailError> for Error {
     }
 }
 
+/// Hyper's connector refuses a non-`http` URL with this message only when
+/// reqwest was built without TLS.
+const NOT_HTTP_CONNECT_ERROR: &str = "invalid URL, scheme is not http";
+
+pub(crate) const MISSING_TLS_MESSAGE: &str = "this build has no TLS, so it can't send to an https host. Enable the posthog crate's `tls` or `tls-no-provider` Cargo feature.";
+
+/// Whether `error` failed because reqwest was built without TLS. Such a
+/// request can never succeed, so callers must not retry it.
+pub(crate) fn is_missing_tls(error: &reqwest::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.to_string() == NOT_HTTP_CONNECT_ERROR {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Describe a failed request, naming the missing TLS feature when that is why.
+pub(crate) fn request_error_message(error: &reqwest::Error) -> String {
+    if is_missing_tls(error) {
+        MISSING_TLS_MESSAGE.to_string()
+    } else {
+        error.to_string()
+    }
+}
+
 impl Error {
     /// Construct an error from an HTTP response's status and body.
     /// Returns `None` for success (2xx) status codes.
