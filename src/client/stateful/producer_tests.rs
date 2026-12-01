@@ -322,3 +322,24 @@ fn unspecified_uuid_is_fresh_per_capture_and_explicit_time_is_kept() {
     assert_eq!(first.timestamp, "2024-01-01T00:00:00.000Z");
     assert_eq!(first.timestamp, second.timestamp);
 }
+
+#[test]
+fn platform_context_process_person_profile_never_reaches_identity_events() {
+    let mut config = Config::new("phc_test");
+    config
+        .platform_context
+        .insert("$process_person_profile".into(), json!(false));
+    let producer = Producer::new(&config);
+    let mut state = snapshot();
+    state.identified = true;
+
+    let ordinary = producer
+        .prepare(Capture::new("clicked"), &state, now())
+        .unwrap();
+    assert_eq!(ordinary.options["process_person_profile"], false);
+
+    for name in crate::event::IDENTIFY_STYLE_EVENTS {
+        let wire = producer.prepare(Capture::new(name), &state, now()).unwrap();
+        assert_eq!(wire.options["process_person_profile"], true, "{name}");
+    }
+}
