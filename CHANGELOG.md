@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.11.0 — 2026-12-01
+
+### Minor changes
+
+- [cb3e414](https://github.com/posthog/posthog-rs/commit/cb3e414faaa970f1a30eec8736241c2e83543910) `PostHogLayer::capture_tracing_headers(false)` stops the Tower layer from reading the `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id` headers. It defaults to `true`, so nothing changes unless you set it. With it off, the layer still adds `$request_method`, `$request_path` and any `RequestContext` your middleware placed in the request extensions. — Thanks @eli-r-ph!
+
 ## 1.10.1 — 2026-12-01
 
 ### Patch changes
