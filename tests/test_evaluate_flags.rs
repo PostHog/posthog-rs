@@ -432,6 +432,73 @@ mod blocking {
     }
 
     #[test]
+    fn a_quota_limited_response_reports_quota_limited() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["feature_flags"],
+                "requestId": "req-quota"
+            }));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "alpha", "$feature_flag_error": "quota_limited,flag_missing"}),
+            )],
+        );
+        let client = create_test_client(server.base_url());
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .expect("a quota-limited response is a valid response");
+
+        assert!(snapshot.keys().is_empty());
+        assert!(!snapshot.is_enabled("alpha"));
+        client.flush();
+        capture_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn other_quota_limited_resources_do_not_limit_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {"alpha": {"key": "alpha", "enabled": true, "variant": null}},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["recordings"],
+                "requestId": "req-recordings"
+            }));
+        });
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
+        let unexpected_error = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("$feature_flag_error");
+            then.status(200).json_body(json!({"results": {}}));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
+        let client = create_test_client(server.base_url());
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .expect("a response limited on another resource is a valid response");
+
+        assert!(snapshot.is_enabled("alpha"));
+        client.flush();
+        unexpected_error.assert_calls(0);
+        capture_mock.assert_calls(1);
+    }
+
+    #[test]
     fn evaluate_flags_returns_snapshot_with_one_request() {
         let server = MockServer::start();
         let flags_mock = server.mock(|when, then| {
@@ -1315,6 +1382,75 @@ mod async_tests {
     async fn create_test_client(base_url: String) -> posthog::Client {
         let options: posthog::ClientOptions = ("test_api_key", base_url.as_str()).into();
         posthog::client(options).await
+    }
+
+    #[tokio::test]
+    async fn a_quota_limited_response_reports_quota_limited() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["feature_flags"],
+                "requestId": "req-quota"
+            }));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "alpha", "$feature_flag_error": "quota_limited,flag_missing"}),
+            )],
+        );
+        let client = create_test_client(server.base_url()).await;
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .expect("a quota-limited response is a valid response");
+
+        assert!(snapshot.keys().is_empty());
+        assert!(!snapshot.is_enabled("alpha"));
+        client.flush().await;
+        capture_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn other_quota_limited_resources_do_not_limit_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {"alpha": {"key": "alpha", "enabled": true, "variant": null}},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["recordings"],
+                "requestId": "req-recordings"
+            }));
+        });
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
+        let unexpected_error = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("$feature_flag_error");
+            then.status(200).json_body(json!({"results": {}}));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
+        let client = create_test_client(server.base_url()).await;
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .expect("a response limited on another resource is a valid response");
+
+        assert!(snapshot.is_enabled("alpha"));
+        client.flush().await;
+        unexpected_error.assert_calls(0);
+        capture_mock.assert_calls(1);
     }
 
     #[tokio::test]
