@@ -1026,6 +1026,7 @@ mod tests {
             "only_evaluate_locally",
             "disable_geoip",
             "flag_keys",
+            "device_id",
         ] {
             let error = evaluate_flags_options(Some(serde_json::json!({ key: null }))).unwrap_err();
             assert_eq!(

@@ -217,6 +217,21 @@ fn expected_unresolved() -> std::collections::HashMap<String, posthog::Unresolve
     ])
 }
 
+/// "device-flag" hashes 0.1331 for device-2 and 0.8285 for user-2, so only the
+/// device ID puts user-2 inside its 50% rollout.
+fn device_bucketed_definitions_fixture() -> serde_json::Value {
+    json!({
+        "flags": [{
+            "key": "device-flag",
+            "active": true,
+            "bucketing_identifier": "device_id",
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 50}]}
+        }],
+        "group_type_mapping": {},
+        "cohorts": {}
+    })
+}
+
 fn local_evaluation_options(base_url: String) -> posthog::ClientOptions {
     posthog::ClientOptionsBuilder::default()
         .api_key("test_api_key".to_string())
@@ -831,9 +846,49 @@ mod blocking {
         client
             .evaluate_flags("user-1", EvaluateFlagsOptions::default())
             .unwrap();
+        let mut empty = EvaluateFlagsOptions::default();
+        empty.device_id = Some(String::new());
+        client.evaluate_flags("user-1", empty).unwrap();
 
         with_device.assert_calls(1);
-        without_device.assert_calls(1);
+        without_device.assert_calls(2);
+    }
+
+    #[test]
+    fn device_id_option_resolves_a_device_bucketed_flag_locally() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200)
+                .json_body(device_bucketed_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.device_id = Some("device-2".into());
+        // Scoped to the flag, so a local result needs no `/flags` request.
+        options.flag_keys = Some(vec!["device-flag".into()]);
+        let snapshot = client.evaluate_flags("user-2", options).unwrap();
+        assert_eq!(
+            snapshot.get_flag("device-flag"),
+            Some(FlagValue::Boolean(true))
+        );
+        assert!(snapshot.unresolved_flags().is_empty());
+        flags_mock.assert_calls(0);
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.only_evaluate_locally = true;
+        let snapshot = client.evaluate_flags("user-2", options).unwrap();
+        assert_eq!(snapshot.get_flag("device-flag"), None);
+        assert_eq!(
+            snapshot.unresolved_flags().get("device-flag"),
+            Some(&posthog::UnresolvedFlagReason::MissingContext)
+        );
+        flags_mock.assert_calls(0);
     }
 
     #[test]
@@ -1573,9 +1628,49 @@ mod async_tests {
             .evaluate_flags("user-1", EvaluateFlagsOptions::default())
             .await
             .unwrap();
+        let mut empty = EvaluateFlagsOptions::default();
+        empty.device_id = Some(String::new());
+        client.evaluate_flags("user-1", empty).await.unwrap();
 
         with_device.assert_calls(1);
-        without_device.assert_calls(1);
+        without_device.assert_calls(2);
+    }
+
+    #[tokio::test]
+    async fn device_id_option_resolves_a_device_bucketed_flag_locally() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200)
+                .json_body(device_bucketed_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.device_id = Some("device-2".into());
+        // Scoped to the flag, so a local result needs no `/flags` request.
+        options.flag_keys = Some(vec!["device-flag".into()]);
+        let snapshot = client.evaluate_flags("user-2", options).await.unwrap();
+        assert_eq!(
+            snapshot.get_flag("device-flag"),
+            Some(FlagValue::Boolean(true))
+        );
+        assert!(snapshot.unresolved_flags().is_empty());
+        flags_mock.assert_calls(0);
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.only_evaluate_locally = true;
+        let snapshot = client.evaluate_flags("user-2", options).await.unwrap();
+        assert_eq!(snapshot.get_flag("device-flag"), None);
+        assert_eq!(
+            snapshot.unresolved_flags().get("device-flag"),
+            Some(&posthog::UnresolvedFlagReason::MissingContext)
+        );
+        flags_mock.assert_calls(0);
     }
 
     #[tokio::test]
