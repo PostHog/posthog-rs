@@ -139,6 +139,7 @@ async fn middleware_preserves_body_response_errors_and_concurrent_context() {
 #[tokio::test]
 async fn tracing_headers_are_read_by_default_and_can_be_turned_off() {
     for (layer, reads_headers) in [
+        (PostHogLayer, true),
         (PostHogLayer::new(), true),
         (PostHogLayer::default(), true),
         (PostHogLayer::new().capture_tracing_headers(false), false),
@@ -183,11 +184,4 @@ async fn tracing_headers_are_read_by_default_and_can_be_turned_off() {
         .extensions_mut()
         .insert(RequestContext::new().distinct_id("authenticated-user"));
     app.oneshot(request).await.unwrap();
-}
-
-#[test]
-fn bare_unit_layer_still_works() {
-    let _ = PostHogLayer.layer(service_fn(|_: Request<()>| async {
-        Ok::<_, Infallible>(Response::new(()))
-    }));
 }
