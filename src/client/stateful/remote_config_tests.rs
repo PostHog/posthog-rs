@@ -60,9 +60,9 @@ fn no_flags_hint_preserves_bootstrap_after_suppressed_property_changes() {
             .unwrap();
         let properties = HashMap::from([("plan".into(), json!("pro"))]);
         if group_properties {
-            client.set_group_properties_for_flags("organization", properties, Some(false));
+            client.set_group_properties_for_flags("organization", properties, false);
         } else {
-            client.set_person_properties_for_flags(properties, Some(false));
+            client.set_person_properties_for_flags(properties, false);
         }
         release_tx.send(()).unwrap();
         client.transport.as_ref().unwrap().request_barrier();
