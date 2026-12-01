@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // targeting with the final identity/group context before requesting a refresh.
     client.set_person_properties_for_flags(
         HashMap::from([("application".into(), json!("rust-example"))]),
-        Some(false),
+        false,
     );
     client.reload_feature_flags();
     let mut event = Capture::new("example opened");

@@ -236,7 +236,7 @@ fn property_change_in_flight_installs_the_response_and_follows_up() {
     seed(&client);
     client.reload_feature_flags();
     server.request();
-    client.set_person_properties_for_flags(HashMap::from([("plan".into(), json!(2))]), Some(false));
+    client.set_person_properties_for_flags(HashMap::from([("plan".into(), json!(2))]), false);
     server.respond();
     // The response for the old targeting is installed, and the load continues
     // with a follow-up for the current targeting instead of being lost.
@@ -337,7 +337,7 @@ fn group_targeting_change_in_flight_installs_the_response_and_follows_up() {
     client.set_group_properties_for_flags(
         "company",
         HashMap::from([("tier".into(), json!(2))]),
-        Some(false),
+        false,
     );
     server.respond();
     // The response for the old targeting is installed, and the load continues
@@ -784,11 +784,8 @@ fn a_targeting_change_reverted_in_flight_installs_the_response() {
     client.reload_feature_flags();
     server.request();
     let writer = client.state.as_ref().unwrap();
-    client.set_person_properties_for_flags(
-        HashMap::from([("plan".into(), json!("pro"))]),
-        Some(false),
-    );
-    client.reset_person_properties_for_flags(Some(false));
+    client.set_person_properties_for_flags(HashMap::from([("plan".into(), json!("pro"))]), false);
+    client.reset_person_properties_for_flags(false);
     server.respond();
     // The revision moved, so a follow-up runs even though the targeting matches again.
     let follow_up = server.request();
@@ -1036,10 +1033,7 @@ fn preload_uses_restored_targeting_after_identified_bootstrap_reconciliation() {
     initial.preload_feature_flags = false;
     initial.persistence = Persistence::Directory(directory.clone());
     let client = Client::init_blocking(initial);
-    client.set_person_properties_for_flags(
-        HashMap::from([("plan".into(), json!("pro"))]),
-        Some(false),
-    );
+    client.set_person_properties_for_flags(HashMap::from([("plan".into(), json!("pro"))]), false);
     seed(&client);
     assert_eq!(
         client.shutdown_blocking(None).state,
@@ -1134,8 +1128,7 @@ fn targeting_change_in_flight_installs_the_completed_response_then_follows_up() 
     }
     client.reload_feature_flags();
     server.request();
-    client
-        .set_person_properties_for_flags(HashMap::from([("level".into(), json!(1))]), Some(false));
+    client.set_person_properties_for_flags(HashMap::from([("level".into(), json!(1))]), false);
     server.respond();
     let follow_up = server.request();
     assert_eq!(follow_up["person_properties"]["level"], json!(1));
@@ -1177,7 +1170,7 @@ fn reload_in_flight_installs_the_completed_response_before_the_pending_one() {
     let client = Client::init_blocking(config(&server.host));
     client.reload_feature_flags();
     server.request();
-    client.set_person_properties_for_flags(HashMap::from([("level".into(), json!(1))]), None);
+    client.set_person_properties_for_flags(HashMap::from([("level".into(), json!(1))]), true);
     server.respond();
     let pending = server.request();
     assert_eq!(pending["person_properties"]["level"], json!(1));

@@ -110,14 +110,10 @@ fn targeting_setters_merge_and_reset_with_default_or_suppressed_reload_while_out
     let client = Client::init_blocking(conf);
     client.set_person_properties_for_flags(
         properties(json!({"plan":"free", "nullable":null})),
-        Some(false),
+        false,
     );
-    client.set_group_properties_for_flags("company", properties(json!({"tier":1})), Some(false));
-    client.set_group_properties_for_flags(
-        "project",
-        properties(json!({"active":true})),
-        Some(false),
-    );
+    client.set_group_properties_for_flags("company", properties(json!({"tier":1})), false);
+    client.set_group_properties_for_flags("project", properties(json!({"active":true})), false);
     reload(
         &server,
         &client,
@@ -126,7 +122,7 @@ fn targeting_setters_merge_and_reset_with_default_or_suppressed_reload_while_out
         json!({}),
         json!({"company":{"tier":1},"project":{"active":true}}),
         || {
-            client.set_person_properties_for_flags(properties(json!({"plan":"pro"})), None);
+            client.set_person_properties_for_flags(properties(json!({"plan":"pro"})), true);
         },
     );
     reload(
@@ -140,7 +136,7 @@ fn targeting_setters_merge_and_reset_with_default_or_suppressed_reload_while_out
             client.set_group_properties_for_flags(
                 "company",
                 properties(json!({"tier":2,"extra":true})),
-                Some(true),
+                true,
             );
         },
     );
@@ -152,7 +148,7 @@ fn targeting_setters_merge_and_reset_with_default_or_suppressed_reload_while_out
         json!({}),
         json!({"company":{"tier":2,"extra":true},"project":{"active":true}}),
         || {
-            client.reset_person_properties_for_flags(None);
+            client.reset_person_properties_for_flags(true);
         },
     );
     reload(
@@ -163,10 +159,10 @@ fn targeting_setters_merge_and_reset_with_default_or_suppressed_reload_while_out
         json!({}),
         json!({"project":{"active":true}}),
         || {
-            client.reset_group_properties_for_flags(Some("company"), None);
+            client.reset_group_properties_for_flags(Some("company"), true);
         },
     );
-    client.reset_group_properties_for_flags(None, Some(false));
+    client.reset_group_properties_for_flags(None, false);
     reload(
         &server,
         &client,
@@ -175,7 +171,7 @@ fn targeting_setters_merge_and_reset_with_default_or_suppressed_reload_while_out
         json!({}),
         json!({}),
         || {
-            client.reset_group_properties_for_flags(None, None);
+            client.reset_group_properties_for_flags(None, true);
         },
     );
     assert_eq!(hooks.load(Ordering::SeqCst), 0);
@@ -190,32 +186,32 @@ fn empty_or_invalid_setters_do_not_reload_but_unchanged_nonempty_setters_do() {
         then.status(200).json_body(json!({"featureFlags":{}}));
     });
     let client = Client::init_blocking(config(&server));
-    client.set_person_properties_for_flags(HashMap::new(), None);
-    client.set_group_properties_for_flags("company", HashMap::new(), None);
-    client.set_group_properties_for_flags("  ", properties(json!({"p":1})), None);
-    client.reset_group_properties_for_flags(Some(" "), None);
+    client.set_person_properties_for_flags(HashMap::new(), true);
+    client.set_group_properties_for_flags("company", HashMap::new(), true);
+    client.set_group_properties_for_flags("  ", properties(json!({"p":1})), true);
+    client.reset_group_properties_for_flags(Some(" "), true);
     client.flush_blocking();
     calls.assert_calls(0);
     for count in 1..=2 {
         complete(&client, || {
-            client.set_person_properties_for_flags(properties(json!({"p":1})), None)
+            client.set_person_properties_for_flags(properties(json!({"p":1})), true)
         });
         calls.assert_calls(count);
     }
-    complete(&client, || client.reset_person_properties_for_flags(None));
-    complete(&client, || client.reset_person_properties_for_flags(None));
+    complete(&client, || client.reset_person_properties_for_flags(true));
+    complete(&client, || client.reset_person_properties_for_flags(true));
     calls.assert_calls(4);
     client.shutdown_blocking(None);
-    client.set_person_properties_for_flags(properties(json!({"p":2})), None);
-    client.set_group_properties_for_flags("company", properties(json!({"p":2})), None);
-    client.reset_person_properties_for_flags(None);
-    client.reset_group_properties_for_flags(None, None);
+    client.set_person_properties_for_flags(properties(json!({"p":2})), true);
+    client.set_group_properties_for_flags("company", properties(json!({"p":2})), true);
+    client.reset_person_properties_for_flags(true);
+    client.reset_group_properties_for_flags(None, true);
     calls.assert_calls(4);
     let mut disabled = config(&server);
     disabled.disabled = true;
     let disabled = Client::init_blocking(disabled);
-    disabled.set_person_properties_for_flags(properties(json!({"p":2})), None);
-    disabled.reset_group_properties_for_flags(None, None);
+    disabled.set_person_properties_for_flags(properties(json!({"p":2})), true);
+    disabled.reset_group_properties_for_flags(None, true);
     calls.assert_calls(4);
 }
 
@@ -228,7 +224,7 @@ fn identity_mirroring_merges_set_once_and_set_and_only_anonymous_transitions_rel
         let client = Client::init_blocking(conf);
         client.set_person_properties_for_flags(
             properties(json!({"keep":"old", "nullable":null})),
-            Some(false),
+            false,
         );
         let id = if same_id { "device" } else { "person" };
         let mut input = Identify::new(id);
@@ -288,7 +284,7 @@ fn analytics_dedup_does_not_prevent_restoring_explicitly_cleared_targeting() {
     let set = properties(json!({"plan":"pro"}));
     client.set_person_properties(set.clone());
     assert_eq!(hooks.load(Ordering::SeqCst), 1);
-    client.reset_person_properties_for_flags(Some(false));
+    client.reset_person_properties_for_flags(false);
     client.set_person_properties(set.clone());
     assert_eq!(hooks.load(Ordering::SeqCst), 1);
     reload(
@@ -305,7 +301,7 @@ fn analytics_dedup_does_not_prevent_restoring_explicitly_cleared_targeting() {
     input.set = set;
     client.identify(input.clone());
     let before = hooks.load(Ordering::SeqCst);
-    client.reset_person_properties_for_flags(Some(false));
+    client.reset_person_properties_for_flags(false);
     client.identify(input);
     assert_eq!(hooks.load(Ordering::SeqCst), before);
     reload(
@@ -325,7 +321,7 @@ fn group_mirroring_is_scoped_to_membership_and_only_membership_changes_refresh()
     let mut conf = config(&server);
     conf.before_send(|_| None);
     let client = Client::init_blocking(conf);
-    client.set_group_properties_for_flags("company", properties(json!({"old":true})), Some(false));
+    client.set_group_properties_for_flags("company", properties(json!({"old":true})), false);
     reload(
         &server,
         &client,
@@ -475,7 +471,7 @@ fn asynchronous_initialization_exposes_the_same_synchronous_targeting_api() {
         json!({}),
         json!({}),
         || {
-            client.set_person_properties_for_flags(properties(json!({"plan":"pro"})), None);
+            client.set_person_properties_for_flags(properties(json!({"plan":"pro"})), true);
         },
     );
     futures::executor::block_on(client.shutdown(None));
