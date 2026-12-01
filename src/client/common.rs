@@ -516,9 +516,6 @@ impl EvaluationState {
                 self.request_id = response.request_id;
                 self.errors_while_computing = response.errors_while_computing_flags;
                 self.quota_limited = response.quota_limited;
-                if self.quota_limited {
-                    warn!("feature flags quota limited; /flags returned no flag evaluations");
-                }
                 if response.quota_limited {
                     warn!(
                         "/flags reports the project's feature flag quota is spent; \
