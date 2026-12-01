@@ -131,8 +131,6 @@ posthog = { version = "1", default-features = false, features = ["tls"] }
 
 Cargo features are additive, so `tls-no-provider` only avoids the built-in provider when no dependency enables `tls`.
 
-Without either feature, the client can only reach `http` hosts, unless another dependency turns on TLS in reqwest. A request to an `https` host fails without being retried, with an error naming these features.
-
 The `posthog-rs` package takes the same features in 1.x.x (see [Rename the crate](#rename-the-crate)).
 
 ### Fix removed APIs
