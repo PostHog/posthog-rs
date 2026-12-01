@@ -180,7 +180,7 @@ fn defaults_overrides_and_consent_share_accepted_dedup() {
             Some("blue".into())
         );
         assert_eq!(events.lock().unwrap().len(), 2);
-        assert_eq!(client.peek_session_id(), None);
+        assert!(!client.is_session_active());
         client.shutdown_blocking(None);
         assert_eq!(
             client.feature_flag("a").get().map(|flag| flag.enabled),
@@ -242,7 +242,8 @@ fn minimization_is_pinned_and_final_after_hooks_with_wire_options_preserved() {
             let client = Client::init_blocking(c);
             client.register(HashMap::from([("private-super".into(), json!(true))]));
             client.start_session();
-            let session = client.peek_session_id();
+            assert!(client.is_session_active());
+            let session = client.get_session_id();
             reload(&client);
             let result = client.feature_flag("flag").get().unwrap();
             assert!(!result.enabled);
@@ -256,7 +257,8 @@ fn minimization_is_pinned_and_final_after_hooks_with_wire_options_preserved() {
                 client.feature_flag("flag").get().map(|flag| flag.enabled),
                 Some(false)
             );
-            assert_eq!(client.peek_session_id(), session);
+            assert!(client.is_session_active());
+            assert_eq!(client.get_session_id(), session);
             client.flush_blocking();
             flags.assert_calls(1);
             wire.assert_calls(1);
@@ -336,7 +338,7 @@ fn minimized_first_session_event_preserves_exact_registered_attribution() {
     attribution.insert("private-super".into(), json!("private"));
     client.register(attribution);
     client.start_session();
-    let session = client.peek_session_id().unwrap();
+    let session = client.get_session_id().unwrap();
     reload(&client);
     assert!(client.feature_flag("a").get().unwrap().enabled);
     client.flush_blocking();

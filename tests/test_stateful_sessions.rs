@@ -74,16 +74,18 @@ fn defaults_getters_capture_and_manual_boundaries() {
     assert_eq!(conf.session_mode, SessionMode::Automatic);
     assert_eq!(conf.session_persistence, SessionPersistence::Memory);
     let (client, events) = observed(conf);
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     let first = client.get_session_id().unwrap();
     assert_eq!(first.get_version_num(), 7);
     assert_eq!(client.get_session_id(), Some(first));
     client.start_session();
-    assert_eq!(client.peek_session_id(), Some(first));
+    assert!(client.is_session_active());
+    assert_eq!(client.get_session_id(), Some(first));
     client.capture("first");
     client.screen("screen");
     client.reset_session();
-    let next = client.peek_session_id().unwrap();
+    assert!(client.is_session_active());
+    let next = client.get_session_id().unwrap();
     assert_ne!(first, next);
     client.capture("next");
     let seen = events.lock().unwrap();
@@ -130,15 +132,17 @@ fn consent_disabled_closed_invalid_and_recursive_capture_do_not_create() {
     assert_eq!(client.get_session_id(), None);
     assert_eq!(client.capture("blocked"), CaptureOutcome::OptedOut);
     client.opt_in();
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     assert_eq!(client.capture(" "), CaptureOutcome::Invalid);
     client.start_session();
-    let original = client.peek_session_id();
+    assert!(client.is_session_active());
+    let original = client.get_session_id();
     client.opt_out();
     client.reset_session();
-    assert_eq!(client.peek_session_id(), original);
+    assert!(client.is_session_active());
+    assert_eq!(client.get_session_id(), original);
     client.end_session();
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     client.shutdown_blocking(None);
     client.start_session();
     assert_eq!(client.get_session_id(), None);
@@ -149,7 +153,7 @@ fn consent_disabled_closed_invalid_and_recursive_capture_do_not_create() {
     client.reset_session();
     client.session_activity();
     assert_eq!(client.get_session_id(), None);
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
 
     let slot = Arc::new(Mutex::new(Weak::<Client>::new()));
     let hook_slot = slot.clone();
@@ -158,7 +162,7 @@ fn consent_disabled_closed_invalid_and_recursive_capture_do_not_create() {
         let client = hook_slot.lock().unwrap().upgrade().unwrap();
         client.end_session();
         assert_eq!(client.capture("recursive"), CaptureOutcome::Reentrant);
-        assert_eq!(client.peek_session_id(), None);
+        assert!(!client.is_session_active());
         Some(event)
     });
     let client = Arc::new(Client::init_blocking(conf));
@@ -171,15 +175,15 @@ fn background_state_survives_reset_and_dropped_passive_helpers_do_not_commit() {
     let (client, events) = observed(config());
     client.group(("company", "a"));
     client.identify("person");
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     client.set_app_in_background(true);
     client.capture("background");
     assert_eq!(client.get_session_id(), None);
     client.reset();
     client.capture("still background");
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     client.set_app_in_background(false);
-    assert!(client.peek_session_id().is_some());
+    assert!(client.is_session_active());
     let events = events.lock().unwrap();
     assert!(events
         .iter()
@@ -206,7 +210,8 @@ fn canonical_event_registered_and_platform_session_precedence() {
         .properties
         .insert("$session_id".into(), json!("event"));
     client.capture(event);
-    assert_eq!(client.peek_session_id(), Some(managed));
+    assert!(client.is_session_active());
+    assert_eq!(client.get_session_id(), Some(managed));
     let seen = events.lock().unwrap();
     for (index, value) in ["platform", "registered", "event"].iter().enumerate() {
         assert_eq!(seen[index].properties()["$session_id"], *value);
@@ -227,13 +232,14 @@ fn persistent_session_continues_but_memory_mode_clears_disk_session() {
     assert_eq!(directory.state()["version"], 1);
     assert_eq!(directory.state()["state"]["session"]["id"], id.to_string());
     let client = Client::init_blocking(directory.config());
-    assert_eq!(client.peek_session_id(), Some(id));
+    assert!(client.is_session_active());
+    assert_eq!(client.get_session_id(), Some(id));
     client.shutdown_blocking(None);
     drop(client);
     let mut conf = directory.config();
     conf.session_persistence = SessionPersistence::Memory;
     let client = Client::init_blocking(conf);
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     assert_ne!(client.get_session_id(), Some(id));
     client.register(HashMap::from([("plan".into(), json!("pro"))]));
     assert_eq!(
@@ -243,7 +249,7 @@ fn persistent_session_continues_but_memory_mode_clears_disk_session() {
     drop(client);
     assert_eq!(directory.state()["state"]["session"], Value::Null);
     let client = Client::init_blocking(directory.config());
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     assert_ne!(client.get_session_id(), Some(id));
 }
 
@@ -268,7 +274,7 @@ fn reset_clears_persisted_session_and_retains_manual_policy() {
     conf.session_mode = SessionMode::Manual;
     let client = Client::init_blocking(conf);
     client.start_session();
-    assert!(client.peek_session_id().is_some());
+    assert!(client.is_session_active());
     client.reset();
     assert_eq!(client.get_session_id(), None);
     client.shutdown_blocking(None);
@@ -298,7 +304,7 @@ fn invalid_optional_session_cache_is_repaired_without_discarding_identity() {
         let client = Client::init_blocking(directory.config());
         assert_eq!(client.get_distinct_id(), identity);
         assert!(!client.is_disabled());
-        assert_eq!(client.peek_session_id(), None);
+        assert!(!client.is_session_active());
         assert!(client.get_session_id().is_some());
         assert_eq!(
             client.shutdown_blocking(None).state,
@@ -325,7 +331,7 @@ fn expired_or_future_wall_timing_is_not_restored_but_identity_survives() {
         directory.replace(&value);
         let client = Client::init_blocking(directory.config());
         assert_eq!(client.get_distinct_id(), "person");
-        assert_eq!(client.peek_session_id(), None);
+        assert!(!client.is_session_active());
         client.shutdown_blocking(None);
         drop(client);
         assert_eq!(directory.state()["state"]["session"], Value::Null);
@@ -345,9 +351,11 @@ fn session_state_write_failure_preserves_live_session_and_retries() {
         client.flush_blocking().state,
         PersistenceOutcome::WriteFailed
     );
-    assert_eq!(client.peek_session_id(), Some(id));
+    assert!(client.is_session_active());
+    assert_eq!(client.get_session_id(), Some(id));
     client.reset_session();
-    let next = client.peek_session_id();
+    assert!(client.is_session_active());
+    let next = client.get_session_id();
     std::fs::remove_dir(temp).unwrap();
     assert_eq!(
         client.shutdown_blocking(None).state,
@@ -355,7 +363,8 @@ fn session_state_write_failure_preserves_live_session_and_retries() {
     );
     drop(client);
     let client = Client::init_blocking(directory.config());
-    assert_eq!(client.peek_session_id(), next);
+    assert!(client.is_session_active());
+    assert_eq!(client.get_session_id(), next);
 }
 
 #[test]
@@ -386,7 +395,7 @@ fn queued_wire_and_hook_snapshot_keep_old_session_across_reset() {
         client.capture("old"),
         CaptureOutcome::Accepted { .. }
     ));
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     client.flush_blocking();
     old.assert_calls(1);
     assert_ne!(client.get_session_id(), Some(old_id));
@@ -448,7 +457,8 @@ fn recovery_sends_queued_events_with_their_original_session() {
     assert!(reject.calls() >= 1);
     client.reset();
     client.session_activity();
-    assert_ne!(client.peek_session_id(), Some(old));
+    assert!(client.is_session_active());
+    assert_ne!(client.get_session_id(), Some(old));
     client.shutdown_blocking(None);
     drop(client);
     reject.delete();
@@ -463,7 +473,7 @@ fn recovery_sends_queued_events_with_their_original_session() {
     conf.before_send(|_| panic!("recovery must not rerun hooks"));
     let client = Client::init_blocking(conf);
     client.flush_blocking();
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     client.shutdown_blocking(None);
     accept.assert_calls(1);
 }
@@ -494,7 +504,8 @@ fn hook_can_replace_or_remove_wire_session_without_changing_manager() {
     client.capture("remove");
     client.flush_blocking();
     wire.assert_calls(1);
-    assert_eq!(client.peek_session_id(), id);
+    assert!(client.is_session_active());
+    assert_eq!(client.get_session_id(), id);
 }
 
 #[cfg(feature = "async-client")]

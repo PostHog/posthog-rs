@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .properties
         .insert("source".into(), json!("rust-example"));
     println!("capture: {:?}", client.capture(event));
-    println!("session active: {}", client.peek_session_id().is_some());
+    println!("session active: {}", client.is_session_active());
     println!("screen: {:?}", client.screen("Example"));
     println!("flush: {:?}", client.flush_blocking());
     if let Ok(key) = std::env::var("POSTHOG_FLAG_KEY") {
