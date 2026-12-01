@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -50,14 +51,19 @@ impl Client {
     /// 100 levels deep is rejected as a whole.
     /// Memory changes immediately; persistence is asynchronous.
     pub fn register(&self, properties: HashMap<String, Value>) {
-        self.change_context(|state| state.registered.extend(properties));
+        if properties.is_empty() {
+            return;
+        }
+        self.change_context(|state| Arc::make_mut(&mut state.registered).extend(properties));
     }
 
     /// Remove one registered property locally, including while opted out.
     /// Already captured events are unchanged; a missing key is a no-op.
     pub fn unregister(&self, key: &str) {
         self.change_context(|state| {
-            state.registered.remove(key);
+            if state.registered.contains_key(key) {
+                Arc::make_mut(&mut state.registered).remove(key);
+            }
         });
     }
 
@@ -94,8 +100,16 @@ impl Client {
             return;
         }
         let result = self.state.as_ref().unwrap().mutate(|state| {
-            state.flags.group_properties.remove(group_type);
-            state.groups.remove(group_type).is_some()
+            if state.flags.group_properties.contains_key(group_type) {
+                Arc::make_mut(&mut state.flags.group_properties).remove(group_type);
+            }
+            if state.groups.contains_key(group_type) {
+                Arc::make_mut(&mut state.groups)
+                    .remove(group_type)
+                    .is_some()
+            } else {
+                false
+            }
         });
         if matches!(result, Ok((_, true))) {
             self.reload_feature_flags();
@@ -140,8 +154,10 @@ impl Client {
             state.person_processing = true;
             let changed = remember && state.groups.get(&group_type) != Some(&group_key);
             if changed {
-                state.flags.group_properties.remove(&group_type);
-                state.groups.insert(group_type.clone(), group_key.clone());
+                if state.flags.group_properties.contains_key(&group_type) {
+                    Arc::make_mut(&mut state.flags.group_properties).remove(&group_type);
+                }
+                Arc::make_mut(&mut state.groups).insert(group_type.clone(), group_key.clone());
             }
             // A direct profile update for another group must not target the
             // currently remembered group of the same type.

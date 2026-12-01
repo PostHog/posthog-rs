@@ -150,7 +150,7 @@ fn install(
     let follow_up = access.mutate(|state| {
         if state.distinct_id != request.context.distinct_id
             || state.anonymous_id != request.context.anonymous_id
-            || state.groups != request.context.groups
+            || *state.groups != request.context.groups
         {
             return None;
         }

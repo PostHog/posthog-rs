@@ -1029,3 +1029,66 @@ fn shutdown_outcome_waits_for_a_reader_instead_of_reporting_timeout() {
     holder.join().unwrap();
     assert_eq!(outcome, DrainOutcome::Persisted);
 }
+
+#[test]
+fn capture_admission_shares_unchanged_context_and_targeting_maps() {
+    use super::super::{CaptureOutcome, Client, Config, Persistence};
+    use std::collections::HashMap;
+    let mut config = Config::new("phc_test");
+    config.persistence = Persistence::Memory;
+    config.preload_feature_flags = false;
+    config.host = "http://127.0.0.1:1".into();
+    let client = Client::init_blocking(config);
+    client.register(HashMap::from([("plan".into(), serde_json::json!("pro"))]));
+    client.group(("company", "acme"));
+    client.set_person_properties_for_flags(
+        HashMap::from([("tier".into(), serde_json::json!("enterprise"))]),
+        false,
+    );
+    client.set_group_properties_for_flags(
+        "company",
+        HashMap::from([("seats".into(), serde_json::json!(50))]),
+        false,
+    );
+    let before = client.state.as_ref().unwrap().snapshot();
+    assert!(matches!(
+        client.capture("clicked"),
+        CaptureOutcome::Accepted { .. }
+    ));
+    let after_first = client.state.as_ref().unwrap().snapshot();
+    assert!(matches!(
+        client.capture("clicked-again"),
+        CaptureOutcome::Accepted { .. }
+    ));
+    let after_second = client.state.as_ref().unwrap().snapshot();
+
+    for after in [&after_first, &after_second] {
+        assert!(Arc::ptr_eq(&before.registered, &after.registered));
+        assert!(Arc::ptr_eq(&before.groups, &after.groups));
+        assert!(Arc::ptr_eq(
+            &before.flags.person_properties,
+            &after.flags.person_properties
+        ));
+        assert!(Arc::ptr_eq(
+            &before.flags.group_properties,
+            &after.flags.group_properties
+        ));
+    }
+
+    // Mutating one map copy-on-writes only that map and leaves earlier snapshots intact.
+    client.register(HashMap::from([("plan".into(), serde_json::json!("scale"))]));
+    let mutated = client.state.as_ref().unwrap().snapshot();
+    assert!(!Arc::ptr_eq(&after_second.registered, &mutated.registered));
+    assert_eq!(after_second.registered["plan"], "pro");
+    assert_eq!(mutated.registered["plan"], "scale");
+    assert!(Arc::ptr_eq(&after_second.groups, &mutated.groups));
+    assert!(Arc::ptr_eq(
+        &after_second.flags.person_properties,
+        &mutated.flags.person_properties
+    ));
+    assert!(Arc::ptr_eq(
+        &after_second.flags.group_properties,
+        &mutated.flags.group_properties
+    ));
+    client.shutdown_blocking(Some(Duration::ZERO));
+}

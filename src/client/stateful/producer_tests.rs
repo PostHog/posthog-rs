@@ -324,11 +324,11 @@ fn registered_context_matches_stateless_fill_and_wire_precedence() {
         "$session_id": "registered-session", "$process_person_profile": true
     });
     let mut state = snapshot();
-    state.registered = serde_json::from_value(registered.clone()).unwrap();
-    state.groups = HashMap::from([
+    state.registered = Arc::new(serde_json::from_value(registered.clone()).unwrap());
+    state.groups = Arc::new(HashMap::from([
         ("company".into(), "remembered".into()),
         ("remembered".into(), "m".into()),
-    ]);
+    ]));
     let mut config = Config::new("phc_test");
     config.platform_context = serde_json::from_value(json!({
         "scalar": "platform", "registered_null": 3,
@@ -364,7 +364,7 @@ fn registered_context_matches_stateless_fill_and_wire_precedence() {
     );
     for defaults in [
         registered,
-        serde_json::to_value(&state.groups)
+        serde_json::to_value(&*state.groups)
             .map(|v| json!({"$groups":v}))
             .unwrap(),
         serde_json::to_value(&config.platform_context).unwrap(),
@@ -416,10 +416,8 @@ fn registered_context_matches_stateless_fill_and_wire_precedence() {
 fn raw_group_scalars_and_nulls_keep_canonical_fill_until_typed_groups_override() {
     let producer = Producer::new(&Config::new("phc_test"));
     let mut state = snapshot();
-    state.groups.insert("company".into(), "remembered".into());
-    state
-        .registered
-        .insert("$groups".into(), json!({"registered":"r"}));
+    Arc::make_mut(&mut state.groups).insert("company".into(), "remembered".into());
+    Arc::make_mut(&mut state.registered).insert("$groups".into(), json!({"registered":"r"}));
     for value in [Value::Null, json!(7), json!(["a"])] {
         for typed in [false, true] {
             let mut input = Capture::new("groups");
@@ -461,7 +459,10 @@ fn a_registered_process_person_profile_never_reaches_identity_events() {
     // Identity calls turn person processing on before sending their event.
     let mut state = snapshot();
     state.person_processing = true;
-    state.registered = HashMap::from([("$process_person_profile".into(), json!(false))]);
+    state.registered = Arc::new(HashMap::from([(
+        "$process_person_profile".into(),
+        json!(false),
+    )]));
     let producer = Producer::new(&Config::new("phc_test"));
     let ordinary = producer
         .prepare(Capture::new("ordinary"), &state, now(), None)

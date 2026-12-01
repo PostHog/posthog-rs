@@ -377,9 +377,7 @@ fn startup_rewrites_invalid_optional_caches_and_session_without_mutation() {
     fs::create_dir_all(directory.scope()).unwrap();
     let mut snapshot = super::Snapshot::anonymous("restored-anonymous".into());
     snapshot.opt_out = Some(true);
-    snapshot
-        .flags
-        .person_properties
+    Arc::make_mut(&mut snapshot.flags.person_properties)
         .insert("plan".into(), serde_json::json!("pro"));
     let mut value = serde_json::json!({"version":1,"state":snapshot});
     value["state"]["flags"]["cache"] = serde_json::json!(false);
