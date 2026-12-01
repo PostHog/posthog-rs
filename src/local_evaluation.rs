@@ -367,9 +367,9 @@ impl FlagCache {
 
     /// Return a cached feature flag by key.
     ///
-    /// [`LocalEvaluator`] also uses parts of the definition that are not on
-    /// [`FeatureFlag`]: early-access enrollment, experience continuity, device
-    /// ID bucketing and the experiment holdout.
+    /// [`LocalEvaluator`] also uses parts of the definition that are not
+    /// on [`FeatureFlag`]: early-access enrollment, experience continuity,
+    /// device ID bucketing and the experiment holdout.
     pub fn get_flag(&self, key: &str) -> Option<FeatureFlag> {
         self.snapshot.read().unwrap().flags.get(key).cloned()
     }
