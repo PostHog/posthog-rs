@@ -256,7 +256,12 @@ pub struct ClientOptions {
     ///
     /// [`Client::emails`] needs a Project Secret API Key with the
     /// `transactional_email:write` scope to send email, or
-    /// `transactional_email:read` to read an email's status.
+    /// `transactional_email:read` to read an email's status. The client also
+    /// sends this key to `host` when `enable_local_evaluation` loads flag
+    /// definitions and when you call [`Client::get_remote_config_payload`].
+    /// When `host` is a proxy that must not see the key, send email from its
+    /// own client whose `host` is PostHog's, and leave `secret_key` off the
+    /// proxy client.
     #[builder(setter(into, strip_option), default)]
     pub(crate) secret_key: Option<String>,
 
@@ -264,7 +269,12 @@ pub struct ClientOptions {
     /// [`Client::emails`]. Needed only when `host` is not PostHog Cloud, such
     /// as a reverse proxy: email requests carry the secret key, so they never
     /// go to a custom `host`. Without it, a PostHog Cloud `host` such as
-    /// `https://eu.i.posthog.com` sends email to its region's app host.
+    /// `https://eu.i.posthog.com` sends email to its region's app host, and
+    /// any other `host` fails each email request with `missing_app_host`.
+    ///
+    /// From 1.1.2, email requests go to `/api/messaging/` on this host. A
+    /// self-hosted PostHog serves it from its 2026-11-18 version, and an older
+    /// one answers `404`.
     #[builder(setter(into, strip_option), default)]
     pub(crate) app_host: Option<String>,
 
@@ -274,9 +284,13 @@ pub struct ClientOptions {
     pub(crate) email_request_timeout_seconds: u64,
 
     /// Maximum number of retries of an email request after a network error,
-    /// a rate limit, a send with the same idempotency key in flight, or an
-    /// unavailable service. Defaults to `2`. Set to `0` when a job runner
-    /// already retries the send. A send can override it.
+    /// a rate limit other than `quota_limited`, a send with the same
+    /// idempotency key in flight, or an unavailable service. Defaults to `2`.
+    /// Retry `n`, counting from 0, waits about `2^n` seconds, at most 30, so
+    /// 1 and then 2 seconds by default, or the server's `Retry-After` when
+    /// that is longer. A `Retry-After` over 30 seconds fails at once.
+    /// Set to `0` when a job runner already retries the send. A send can
+    /// override it with `max_retries`.
     #[builder(default = "2")]
     pub(crate) email_request_max_retries: u32,
 

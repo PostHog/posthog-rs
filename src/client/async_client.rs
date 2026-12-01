@@ -428,8 +428,16 @@ impl Client {
     /// Transactional email: send email from templates made in PostHog or from
     /// content your code rendered, and read the status of each email sent.
     ///
-    /// Needs `secret_key` set to a Project Secret API Key with the
-    /// `transactional_email:write` scope. See [`Emails`] for setup.
+    /// Send a [`CodeEmail`](crate::CodeEmail) or a
+    /// [`TemplateEmail`](crate::TemplateEmail) with [`Emails::send`], and read
+    /// its status with [`Emails::get`]. Needs `secret_key` set to a Project
+    /// Secret API Key with the `transactional_email:write` scope, and
+    /// `app_host` when `host` isn't PostHog Cloud. See [`Emails`] for setup,
+    /// attachments and retries.
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+    /// Use 1.1.2 or later of either: earlier releases call the
+    /// `/api/projects/@current/messaging/` routes, which PostHog is removing.
     pub fn emails(&self) -> Emails<'_> {
         Emails::new(
             &self.options,

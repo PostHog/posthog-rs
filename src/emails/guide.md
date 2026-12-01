@@ -15,6 +15,12 @@ status of each email it sent. Get it with
    `https://eu.i.posthog.com`, and the client sends email to that region's
    app host. For any other `host`, such as a reverse proxy, set `app_host`
    to your PostHog app host: the proxy must not receive the secret key.
+   The client also sends the secret key to `host` when
+   `enable_local_evaluation` loads flag definitions and when you call
+   `get_remote_config_payload`. When that proxy must not see the key, send
+   email from its own client whose `host` is PostHog's, and leave
+   `secret_key` off the proxy client. From 1.1.2, email goes to `/api/messaging/` on the app host,
+   which a self-hosted PostHog serves from its 2026-11-18 version.
 3. To send a template made in PostHog, open it under Workflows, make it
    transactional and copy its ID.
 
@@ -63,15 +69,18 @@ code doesn't reach them.
 # Timeouts and retries
 
 Each request times out after `email_request_timeout_seconds`, 15 by
-default. A request retries network errors, rate limits, a send still in
-flight and an unavailable service `email_request_max_retries` times, 2 by
-default, after about 1 and then 2 seconds, or after the server's
-`Retry-After` when that is longer. A `Retry-After` over 30 seconds fails at
+default. A request retries network errors, rate limits other than
+`quota_limited`, a send still in flight and an unavailable service
+`email_request_max_retries` times, 2 by default. Retry `n`, counting from
+0, waits about `2^n` seconds, at most 30, so 1 and then 2 seconds by
+default, or the server's `Retry-After` when that is longer. A `Retry-After` over 30 seconds fails at
 once. An upload also retries the file store's `500`, `502` and `504`. An
 upload gets one more second for each 128 KiB of its file, so a
 29 MB file has about 4 minutes. Every attempt of a send carries the same
 idempotency key, so a retry never sends twice. When a job runner already retries the send, set
 `max_retries(0)` on it and pass an idempotency key that names the email.
+PostHog keeps an idempotency key for 7 days, so finish every retry within
+7 days. A status read retries the same errors, but never `not_found`.
 
 # Moving from another email provider
 
