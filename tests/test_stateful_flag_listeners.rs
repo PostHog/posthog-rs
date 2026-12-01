@@ -158,7 +158,7 @@ fn setup_runtime_order_panic_isolation_drop_and_silent_opted_out_reads() {
     }
     flags.assert_calls(1);
     assert_eq!(events.load(Ordering::SeqCst), 0);
-    assert_eq!(client.peek_session_id(), None);
+    assert!(!client.is_session_active());
     client.shutdown_blocking(None);
 }
 
