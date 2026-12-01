@@ -1332,6 +1332,25 @@ mod tests {
         assert_eq!(retry_delay(&error, 0, 2), None);
     }
 
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
+    #[test]
+    fn missing_tls_upload_is_reported_for_its_file_and_not_retried() {
+        let slot = json!({"method": "PUT", "url": "https://files.example/upload", "headers": {}});
+        let upload = upload(
+            1,
+            &EmailAttachment::new("invoice.pdf", b"pdf".to_vec()),
+            slot.as_object().unwrap(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let error = upload.request_error(crate::error::missing_tls_error());
+
+        assert_eq!(error.code(), "missing_tls");
+        assert_eq!(error.field(), Some("attachments__1"));
+        assert_eq!(retry_delay(&error, 0, 2), None);
+    }
+
     #[test]
     fn retry_waits_for_backoff_or_a_longer_retry_after() {
         let first = retry_delay(&answered(503, "unavailable", None), 0, 2).unwrap();
