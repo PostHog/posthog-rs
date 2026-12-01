@@ -1,6 +1,7 @@
 //! A build without TLS can't reach an https host. Every request must fail at
 //! once with an error naming the missing Cargo feature, rather than being
-//! retried as a network error.
+//! retried as a network error. These tests assume no other crate in the test
+//! build turns on reqwest's TLS.
 #![cfg(not(any(feature = "tls", feature = "tls-no-provider", feature = "async-client")))]
 
 use std::sync::{Arc, Mutex};
@@ -12,16 +13,6 @@ use posthog::{
 // Nothing listens on this port; only a request that reached the network
 // could take long enough to notice.
 const HTTPS_HOST: &str = "https://127.0.0.1:1";
-
-/// Another crate in the build can turn on reqwest's TLS even when posthog's
-/// TLS features are off, so check reqwest itself before expecting failures.
-fn reqwest_has_tls() -> bool {
-    let error = reqwest::blocking::Client::new()
-        .get(HTTPS_HOST)
-        .send()
-        .unwrap_err();
-    !format!("{:?}", error).contains("scheme is not http")
-}
 
 fn builder() -> ClientOptionsBuilder {
     let mut builder = ClientOptionsBuilder::default();
@@ -46,9 +37,6 @@ fn assert_names_tls_feature(error: &Error) {
 
 #[test]
 fn capture_immediate_fails_without_retrying() {
-    if reqwest_has_tls() {
-        return;
-    }
     let client = posthog::client(builder().build().unwrap());
 
     let error = client
@@ -60,9 +48,6 @@ fn capture_immediate_fails_without_retrying() {
 
 #[test]
 fn background_capture_reports_through_on_error() {
-    if reqwest_has_tls() {
-        return;
-    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let client = posthog::client(
@@ -88,9 +73,6 @@ fn background_capture_reports_through_on_error() {
 
 #[test]
 fn remote_flags_fail_without_retrying() {
-    if reqwest_has_tls() {
-        return;
-    }
     let client = posthog::client(
         builder()
             .feature_flags_request_max_retries(5u32)
@@ -106,9 +88,6 @@ fn remote_flags_fail_without_retrying() {
 
 #[test]
 fn email_send_fails_without_retrying() {
-    if reqwest_has_tls() {
-        return;
-    }
     let client = posthog::client(
         builder()
             .app_host(HTTPS_HOST)

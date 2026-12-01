@@ -1322,13 +1322,10 @@ mod tests {
         );
     }
 
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
     #[test]
     fn missing_tls_is_reported_and_not_retried() {
-        let Some(error) = crate::error::missing_tls_error() else {
-            return;
-        };
-
-        let error = request_error(error);
+        let error = request_error(crate::error::missing_tls_error());
 
         assert_eq!(error.code(), "missing_tls");
         assert!(error.message().contains("`tls`"), "{}", error.message());

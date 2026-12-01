@@ -1247,11 +1247,10 @@ mod tests {
         assert!(matches!(step, Step::Backoff(_)));
     }
 
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
     #[test]
     fn after_transport_error_fails_at_once_without_tls() {
-        let Some(err) = crate::error::missing_tls_error() else {
-            return;
-        };
+        let err = crate::error::missing_tls_error();
         let opts = test_opts();
         let rid = Uuid::now_v7();
 
