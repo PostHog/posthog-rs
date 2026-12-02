@@ -69,24 +69,25 @@ impl<'a> Emails<'a> {
     ///     .unwrap();
     /// let posthog = posthog::client(options);
     ///
-    /// // A template made in PostHog.
+    /// // Content your code rendered, such as React Email output.
     /// let sent = posthog
+    ///     .emails()
+    ///     .send(
+    ///         CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
+    ///             .html(rendered_html)
+    ///             .distinct_id("user_123")
+    ///             .idempotency_key("password-reset:user_123"),
+    ///     )?;
+    /// println!("queued {}", sent.id);
+    ///
+    /// // A template made in PostHog.
+    /// posthog
     ///     .emails()
     ///     .send(
     ///         TemplateEmail::new("jane@example.com", "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b")
     ///             .template_data(json!({ "name": "Jane" }))
     ///             .distinct_id("user_123")
     ///             .idempotency_key("welcome:user_123"),
-    ///     )?;
-    /// println!("queued {}", sent.id);
-    ///
-    /// // Content your code rendered, such as React Email output.
-    /// posthog
-    ///     .emails()
-    ///     .send(
-    ///         CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
-    ///             .html(rendered_html)
-    ///             .distinct_id("user_123"),
     ///     )?;
     /// # Ok(())
     /// # }
