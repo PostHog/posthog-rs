@@ -16,7 +16,11 @@ pub(crate) struct SendOptions {
 /// One email from an email template made transactional in PostHog, sent by
 /// the template's ID.
 ///
-/// The template sets its own sender, subject and content.
+/// The template sets its own sender, subject and content. Only
+/// [`new`](Self::new) is required. Needs `posthog` 1.0.0 or later, or
+/// `posthog-rs` 0.31.0 or later.
+/// Use 1.1.2 or later of either: earlier releases call the
+/// `/api/projects/@current/messaging/` routes, which PostHog is removing.
 ///
 /// ```
 /// use posthog::TemplateEmail;
@@ -78,9 +82,17 @@ impl TemplateEmail {
 /// One email whose content your code rendered, such as React Email output,
 /// named by a key. PostHog sends it as is.
 ///
-/// It needs [`html`](Self::html), [`text`](Self::text) or both. Without
-/// `text`, PostHog derives it from the `html`. To send a React email, render
-/// it to HTML in your app and pass the HTML.
+/// It needs [`new`](Self::new), and [`html`](Self::html), [`text`](Self::text)
+/// or both. Every other method is optional. Without `text`, PostHog derives
+/// it from the `html`. To send a React email, render it to HTML in your app
+/// and pass the HTML.
+///
+/// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+/// Use 1.1.2 or later of either: earlier releases call the
+/// `/api/projects/@current/messaging/` routes, which PostHog is removing. On
+/// `posthog-rs`, [`sensitive`](Self::sensitive) and
+/// [`tracking`](Self::tracking) need 0.32.0, and [`cc`](Self::cc),
+/// [`bcc`](Self::bcc) and [`attachment`](Self::attachment) need 0.33.0.
 ///
 /// ```
 /// use posthog::CodeEmail;
@@ -108,6 +120,7 @@ pub struct CodeEmail {
     pub(crate) sensitive: Option<bool>,
     pub(crate) tracking: Option<EmailTracking>,
     pub(crate) capture_engagement: Option<bool>,
+    pub(crate) category: Option<String>,
     pub(crate) options: SendOptions,
 }
 
@@ -138,6 +151,7 @@ impl CodeEmail {
             sensitive: None,
             tracking: None,
             capture_engagement: None,
+            category: None,
             options: SendOptions::default(),
         }
     }
@@ -170,6 +184,8 @@ impl CodeEmail {
     /// Adds an address that gets a visible copy. Call it again to add more,
     /// at most 10. Each is a bare address, such as `"finance@example.com"`,
     /// with no name.
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
     pub fn cc(mut self, address: impl Into<String>) -> Self {
         self.cc.push(address.into());
         self
@@ -177,6 +193,8 @@ impl CodeEmail {
 
     /// Adds an address that gets a copy the other recipients never see. Call
     /// it again to add more, at most 10. Each is a bare address, with no name.
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
     pub fn bcc(mut self, address: impl Into<String>) -> Self {
         self.bcc.push(address.into());
         self
@@ -187,6 +205,8 @@ impl CodeEmail {
     /// 29 MB for the files. The 40 MB counts the bodies too, and the HTML twice
     /// without text, because PostHog derives the text from it. PostHog refuses a file type that mailbox providers
     /// block, such as `.exe`.
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
     pub fn attachment(mut self, attachment: EmailAttachment) -> Self {
         self.attachments.push(attachment);
         self
@@ -260,6 +280,8 @@ impl CodeEmail {
     /// key is the email's `template_key`, or is sensitive when no template has
     /// that key.
     ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.32.0 or later.
+    ///
     /// ```
     /// use posthog::CodeEmail;
     ///
@@ -281,6 +303,8 @@ impl CodeEmail {
     /// Without it, PostHog counts opens, captures engagement events, and
     /// rewrites links to count clicks only when the email isn't
     /// [`sensitive`](Self::sensitive).
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.32.0 or later.
     ///
     /// ```
     /// use posthog::{CodeEmail, EmailTrackingOptions};
@@ -306,6 +330,35 @@ impl CodeEmail {
         self
     }
 
+    /// The key of one of the project's message categories, such as
+    /// `"newsletter"`. A marketing category skips recipients who opted out of
+    /// it or of all marketing email, fills `{{ unsubscribe_url }}` with the
+    /// recipient's preferences link, and adds List-Unsubscribe headers. A
+    /// marketing email can't have `cc` or `bcc`.
+    ///
+    /// PostHog refuses the send with:
+    ///
+    /// - `category_not_found` when the project has no category with this key,
+    /// - `marketing_copies_unsupported` when a marketing email has `cc` or
+    ///   `bcc`,
+    /// - `sandbox_fields_unsupported` when the project has no verified sending
+    ///   domain, so a marketing email would go out from the PostHog test
+    ///   sender,
+    /// - `workflow_can_wait` when a marketing email from a verified sending
+    ///   domain has attachments.
+    ///
+    /// ```
+    /// use posthog::CodeEmail;
+    ///
+    /// let email = CodeEmail::new("jane@example.com", "monthly-digest", "Your month in review")
+    ///     .html(r#"<p>What's new.</p><p><a href="{{ unsubscribe_url }}">Unsubscribe</a></p>"#)
+    ///     .category("newsletter");
+    /// ```
+    pub fn category(mut self, category: impl Into<String>) -> Self {
+        self.category = Some(category.into());
+        self
+    }
+
     /// The recipient's distinct ID in your product. The email's events go to
     /// this person. Without it, they go to a person whose distinct ID is the
     /// email address.
@@ -321,7 +374,8 @@ impl CodeEmail {
     /// `idempotency_key_reused`. Without a key, the client makes a UUID that
     /// covers its own retries of this call. Pass a key derived from what the
     /// email is for, such as `password-reset:user_123:<request id>`, to cover
-    /// retries outside this call too.
+    /// retries outside this call too. PostHog keeps a key for 7 days after it
+    /// queues the email, so a retry after that can send the email twice.
     pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
         self.options.idempotency_key = Some(key.into());
         self

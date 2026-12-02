@@ -577,8 +577,16 @@ pub fn emails(&self) -> Emails<'_>
 Transactional email: send email from templates made in PostHog or from
 content your code rendered, and read the status of each email sent.
 
-Needs `secret_key` set to a Project Secret API Key with the
-`transactional_email:write` scope. See [`Emails`](#emails) for setup.
+Send a [`CodeEmail`](#codeemail) or a
+[`TemplateEmail`](#templateemail) with [`Emails::send`](#emailssend), and read
+its status with [`Emails::get`](#emailsget). Needs `secret_key` set to a Project
+Secret API Key with the `transactional_email:write` scope, and
+`app_host` when `host` isn't PostHog Cloud. See [`Emails`](#emails) for setup,
+attachments and retries.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+Use 1.1.2 or later of either: earlier releases call the
+`/api/projects/@current/messaging/` routes, which PostHog is removing.
 
 ## Flush
 
@@ -687,6 +695,9 @@ When local evaluation produced values or left flags unresolved, a failed
 request itself, register a hook with
 [`ClientOptionsBuilder::on_error`](#clientoptionsbuilderon_error),
 which receives it as [`PostHogError::FeatureFlags`](#posthogerror).
+
+Returns [`Error::InvalidArgument`](#error) when a known-absent key list in
+`options` has more than 1000 keys.
 
 ## Get remote config payload
 
@@ -932,6 +943,13 @@ The matched flag value: `Boolean(false)` for inactive or unmatched flags,
 `Boolean(true)` for matched boolean flags, or `String(variant)` for matched
 multivariate flags.
 
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
+
 #### Errors
 
 Returns [`InconclusiveMatchError`](#inconclusivematcherror) when required properties are missing or an
@@ -949,6 +967,13 @@ This version supports cohort membership checks and flag dependency checks.
 `person_properties` carries person-level property values; group-level
 properties are looked up from `ctx.group_properties` when a condition (or
 the flag itself) targets a group via `aggregation_group_type_index`.
+
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
 
 #### Errors
 
@@ -1681,7 +1706,12 @@ Key (`phs_...`). Required when `enable_local_evaluation` is `true`.
 
 [`Client::emails`](#clientemails) needs a Project Secret API Key with the
 `transactional_email:write` scope to send email, or
-`transactional_email:read` to read an email's status.
+`transactional_email:read` to read an email's status. The client also
+sends this key to `host` when `enable_local_evaluation` loads flag
+definitions and when you call [`Client::get_remote_config_payload`](#clientget_remote_config_payload).
+When `host` is a proxy that must not see the key, send email from its
+own client whose `host` is PostHog's, and leave `secret_key` off the
+proxy client.
 
 #### `ClientOptionsBuilder::app_host`
 
@@ -1693,7 +1723,12 @@ Your PostHog app host, such as `https://posthog.example.com`, for
 [`Client::emails`](#clientemails). Needed only when `host` is not PostHog Cloud, such
 as a reverse proxy: email requests carry the secret key, so they never
 go to a custom `host`. Without it, a PostHog Cloud `host` such as
-`https://eu.i.posthog.com` sends email to its region's app host.
+`https://eu.i.posthog.com` sends email to its region's app host, and
+any other `host` fails each email request with `missing_app_host`.
+
+From 1.1.2, email requests go to `/api/messaging/` on this host. A
+self-hosted PostHog serves it from its 2026-11-18 version, and an older
+one answers `404`.
 
 #### `ClientOptionsBuilder::email_request_timeout_seconds`
 
@@ -1711,9 +1746,13 @@ pub fn email_request_max_retries(&mut self, value: u32) -> &mut Self
 ```
 
 Maximum number of retries of an email request after a network error,
-a rate limit, a send with the same idempotency key in flight, or an
-unavailable service. Defaults to `2`. Set to `0` when a job runner
-already retries the send. A send can override it.
+a rate limit other than `quota_limited`, a send with the same
+idempotency key in flight, or an unavailable service. Defaults to `2`.
+Retry `n`, counting from 0, waits about `2^n` seconds, at most 30, so
+1 and then 2 seconds by default, or the server's `Retry-After` when
+that is longer. A `Retry-After` over 30 seconds fails at once.
+Set to `0` when a job runner already retries the send. A send can
+override it with `max_retries`.
 
 #### `ClientOptionsBuilder::migrated_from`
 
@@ -2250,9 +2289,13 @@ pub enum PostHogError<'a>
 - `FeatureFlags(FlagsFailure<'a>)` - A remote `/flags` request that failed (transport error, non-success status, or an unparseable response body).
 - `LocalEvaluation(LocalEvaluationFailure<'a>)` - A background local-evaluation definitions poll that failed (transport error, non-success status, or an unparseable response body). The SDK keeps serving the previously cached definitions.
 - `Storage(StorageFailure<'a>)` - A persistence operation failed. For queued events, a failed write or read loses that event. For client state, the in-memory state remains usable, and what could not be persisted may be lost when the process exits.
+- `Initialization(InitializationFailure)` - A stateful client could not be enabled. The returned client is disabled.
+- `RemoteConfig(RemoteConfigFailure)` - A stateful remote-configuration request failed. Cached settings remain usable.
+- `Replay(ReplayFailure)` - A screenshot failed encoding, validation or terminal delivery.
 
-A delivery, network, or storage failure, passed by reference to each
-registered `on_error` hook.
+A delivery, feature flag, local evaluation, remote configuration, storage,
+or initialization failure, passed by reference to each registered `on_error`
+hook.
 
 `#[non_exhaustive]`: new variants may be added as more surfaces gain hook
 coverage, so a `match` must include a wildcard arm.
@@ -2363,9 +2406,17 @@ pub struct CodeEmail
 One email whose content your code rendered, such as React Email output,
 named by a key. PostHog sends it as is.
 
-It needs [`html`](#codeemailhtml), [`text`](#codeemailtext) or both. Without
-`text`, PostHog derives it from the `html`. To send a React email, render
-it to HTML in your app and pass the HTML.
+It needs [`new`](#codeemailnew), and [`html`](#codeemailhtml), [`text`](#codeemailtext)
+or both. Every other method is optional. Without `text`, PostHog derives
+it from the `html`. To send a React email, render it to HTML in your app
+and pass the HTML.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+Use 1.1.2 or later of either: earlier releases call the
+`/api/projects/@current/messaging/` routes, which PostHog is removing. On
+`posthog-rs`, [`sensitive`](#codeemailsensitive) and
+[`tracking`](#codeemailtracking) need 0.32.0, and [`cc`](#codeemailcc),
+[`bcc`](#codeemailbcc) and [`attachment`](#codeemailattachment) need 0.33.0.
 
 ```rust
 use posthog::CodeEmail;
@@ -2431,6 +2482,8 @@ Adds an address that gets a visible copy. Call it again to add more,
 at most 10. Each is a bare address, such as `"finance@example.com"`,
 with no name.
 
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
+
 #### `CodeEmail::bcc`
 
 ```rust
@@ -2439,6 +2492,8 @@ pub fn bcc(self, address: impl Into<String>) -> Self
 
 Adds an address that gets a copy the other recipients never see. Call
 it again to add more, at most 10. Each is a bare address, with no name.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
 
 #### `CodeEmail::attachment`
 
@@ -2451,6 +2506,8 @@ and 40 MB for the whole email after Base64 encoding, which leaves about
 29 MB for the files. The 40 MB counts the bodies too, and the HTML twice
 without text, because PostHog derives the text from it. PostHog refuses a file type that mailbox providers
 block, such as `.exe`.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
 
 #### `CodeEmail::sensitive`
 
@@ -2465,6 +2522,8 @@ off engagement events and keeps its content out of logs.
 Without it, the email takes the setting of the saved template whose
 key is the email's `template_key`, or is sensitive when no template has
 that key.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.32.0 or later.
 
 ```rust
 use posthog::CodeEmail;
@@ -2490,6 +2549,8 @@ Without it, PostHog counts opens, captures engagement events, and
 rewrites links to count clicks only when the email isn't
 [`sensitive`](#codeemailsensitive).
 
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.32.0 or later.
+
 ```rust
 use posthog::{CodeEmail, EmailTrackingOptions};
 
@@ -2510,6 +2571,37 @@ delivered, opened, clicked, bounced) as events of the recipient.
 Defaults to `true`. A project whose admin turned engagement capture off
 captures nothing, whatever the send asks. PostHog refuses a send that
 sets both this and [`tracking`](#codeemailtracking).
+
+#### `CodeEmail::category`
+
+```rust
+pub fn category(self, category: impl Into<String>) -> Self
+```
+
+The key of one of the project's message categories, such as
+`"newsletter"`. A marketing category skips recipients who opted out of
+it or of all marketing email, fills `{{ unsubscribe_url }}` with the
+recipient's preferences link, and adds List-Unsubscribe headers. A
+marketing email can't have `cc` or `bcc`.
+
+PostHog refuses the send with:
+
+- `category_not_found` when the project has no category with this key,
+- `marketing_copies_unsupported` when a marketing email has `cc` or
+  `bcc`,
+- `sandbox_fields_unsupported` when the project has no verified sending
+  domain, so a marketing email would go out from the PostHog test
+  sender,
+- `workflow_can_wait` when a marketing email from a verified sending
+  domain has attachments.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "monthly-digest", "Your month in review")
+    .html(r#"<p>What's new.</p><p><a href="{{ unsubscribe_url }}">Unsubscribe</a></p>"#)
+    .category("newsletter");
+```
 
 #### `CodeEmail::distinct_id`
 
@@ -2534,7 +2626,8 @@ returns the first send's result. The same key for another email returns
 `idempotency_key_reused`. Without a key, the client makes a UUID that
 covers its own retries of this call. Pass a key derived from what the
 email is for, such as `password-reset:user_123:<request id>`, to cover
-retries outside this call too.
+retries outside this call too. PostHog keeps a key for 7 days after it
+queues the email, so a retry after that can send the email twice.
 
 #### `CodeEmail::max_retries`
 
@@ -2856,6 +2949,12 @@ status of each email it sent. Get it with
    `https://eu.i.posthog.com`, and the client sends email to that region's
    app host. For any other `host`, such as a reverse proxy, set `app_host`
    to your PostHog app host: the proxy must not receive the secret key.
+   The client also sends the secret key to `host` when
+   `enable_local_evaluation` loads flag definitions and when you call
+   `get_remote_config_payload`. When that proxy must not see the key, send
+   email from its own client whose `host` is PostHog's, and leave
+   `secret_key` off the proxy client. From 1.1.2, email goes to `/api/messaging/` on the app host,
+   which a self-hosted PostHog serves from its 2026-11-18 version.
 3. To send a template made in PostHog, open it under Workflows, make it
    transactional and copy its ID.
 
@@ -2904,15 +3003,18 @@ code doesn't reach them.
 #### Timeouts and retries
 
 Each request times out after `email_request_timeout_seconds`, 15 by
-default. A request retries network errors, rate limits, a send still in
-flight and an unavailable service `email_request_max_retries` times, 2 by
-default, after about 1 and then 2 seconds, or after the server's
-`Retry-After` when that is longer. A `Retry-After` over 30 seconds fails at
+default. A request retries network errors, rate limits other than
+`quota_limited`, a send still in flight and an unavailable service
+`email_request_max_retries` times, 2 by default. Retry `n`, counting from
+0, waits about `2^n` seconds, at most 30, so 1 and then 2 seconds by
+default, or the server's `Retry-After` when that is longer. A `Retry-After` over 30 seconds fails at
 once. An upload also retries the file store's `500`, `502` and `504`. An
 upload gets one more second for each 128 KiB of its file, so a
 29 MB file has about 4 minutes. Every attempt of a send carries the same
 idempotency key, so a retry never sends twice. When a job runner already retries the send, set
 `max_retries(0)` on it and pass an idempotency key that names the email.
+PostHog keeps an idempotency key for 7 days, so finish every retry within
+7 days. A status read retries the same errors, but never `not_found`.
 
 #### Moving from another email provider
 
@@ -2929,9 +3031,11 @@ Queues one email, from a template made in PostHog or from content your
 code rendered.
 
 `Ok` means PostHog queued the email, not that it was delivered. Network
-errors, rate limits, a send with the same idempotency key still in
-flight and an unavailable service are retried with the same idempotency
-key.
+errors, rate limits other than `quota_limited`, a send with the same
+idempotency key still in flight and an unavailable service are retried with the same idempotency
+key, up to the email's `max_retries` or the client's
+`email_request_max_retries`. The result's `id` is the message ID that
+[`get`](#emailsget) takes.
 
 A [`CodeEmail`](#codeemail) with attachments first asks PostHog
 which files it lacks, uploads those straight to PostHog's file store,
@@ -2942,7 +3046,7 @@ then sends the email naming each file by its SHA-256.
 Returns an [`EmailError`](#emailerror) when an argument check fails, the client is
 disabled, shut down or has no `secret_key`, the file store refused an
 upload (`attachment_upload_failed`), or PostHog did not queue the
-email.
+email. Branch on [`EmailError::code`](#emailerrorcode), never on the message.
 
 ##### Examples
 
@@ -2989,14 +3093,18 @@ pub async fn get(&self, message_id: &str) -> Result<EmailStatus, EmailError>
 
 Reads the status of an email that [`send`](#emailssend) queued, for 30
 days after the send. A key with only `transactional_email:read` can read
-statuses but not send.
+statuses but not send. The [`EmailStatus`](#emailstatus) holds an
+[`EmailDeliveryStatus`](#emaildeliverystatus), and its `as_str()`
+gives the status as PostHog sends it.
 
 ##### Errors
 
 Returns an [`EmailError`](#emailerror) when `message_id` is not a message ID, the
 client can't reach PostHog, or PostHog answered with an error. The code
 is `not_found` when no email of this project has the ID, when the email
-is older than 30 days, or for a few seconds after the send.
+is older than 30 days, or for a few seconds after the send. The client
+doesn't retry `not_found`: right after a send, wait a few seconds and
+call again before you treat the email as missing.
 
 ### `SendEmail`
 
@@ -3038,7 +3146,11 @@ pub struct TemplateEmail
 One email from an email template made transactional in PostHog, sent by
 the template's ID.
 
-The template sets its own sender, subject and content.
+The template sets its own sender, subject and content. Only
+[`new`](#templateemailnew) is required. Needs `posthog` 1.0.0 or later, or
+`posthog-rs` 0.31.0 or later.
+Use 1.1.2 or later of either: earlier releases call the
+`/api/projects/@current/messaging/` routes, which PostHog is removing.
 
 ```rust
 use posthog::TemplateEmail;
@@ -3695,6 +3807,8 @@ pub struct EvaluateFlagsOptions
 - `groups: Option<std::collections::HashMap<String, String>>` - Group keys for group-targeted feature flags, keyed by group type (for example `{ "company": "company_123" }`). These groups are also attached to `$feature_flag_called` events emitted by the returned snapshot.
 - `person_properties: Option<std::collections::HashMap<String, serde_json::Value>>` - Person properties used by remote or local flag evaluation. Provide any properties referenced by release conditions when using local evaluation.
 - `group_properties: Option<std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>>>` - Group properties used by group-targeted or mixed-targeting flags, keyed first by group type and then by property name.
+- `person_property_keys_known_absent: Option<Vec<String>>` - Person property keys known to be absent for this evaluation. Local evaluation treats a listed key as absent even when `person_properties` holds a value for it: `is_not_set` and the negated operators (`is_not`, `not_icontains`, `not_starts_with`, `not_ends_with`, `not_regex`) match, and every other supported operator doesn't. The condition value isn't parsed, so an invalid regex, number, version or date gives the same result as a valid one. Operators this SDK doesn't support and a missing or null condition value stay inconclusive, except for `is_set` and `is_not_set`. Listed keys resolve `type: "person"` filters and person cohort leaves, including in conditions aggregated on a group; `person_metadata` and other filter types never resolve from the list. Keys starting with `__posthog_person_metadata__` are ignored locally. The list is also sent as `person_property_keys_known_absent` when the `/flags` request is made.
+- `group_property_keys_known_absent: Option<std::collections::HashMap<String, Vec<String>>>` - Group property keys known to be absent for this evaluation, keyed by group type. Keys listed for one group type only resolve `type: "group"` filters whose `group_type_index` names that group type, whatever the condition aggregates on, never cohort filters or any other filter type. Otherwise these follow [`person_property_keys_known_absent`](#evaluateflagsoptions), including the limit of 1000 keys per group type. Sent as `group_property_keys_known_absent` when the `/flags` request is made.
 - `only_evaluate_locally: bool` - When `true`, skip the remote `/flags` request and return only locally evaluated results. If local evaluation is not configured, the snapshot is empty.
 - `disable_geoip: Option<bool>` - Per-call override for GeoIP behavior on `/flags` and `$feature_flag_called` requests. `None` uses the client-level setting.
 - `flag_keys: Option<Vec<String>>` - Optional list of flag keys. When provided, only these flags are evaluated — the underlying `/flags` request asks the server for just this subset, which makes the response smaller and the request cheaper. An explicitly empty list returns an empty snapshot without local or remote evaluation; `None` evaluates all flags.

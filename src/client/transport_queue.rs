@@ -290,6 +290,16 @@ impl Coordinator {
             }
             // The stateless worker's own controls never reach a coordinator.
             Control::Capture { .. } | Control::HistoricalBatch { .. } => {}
+            Control::Flags(_) => unreachable!("request-worker-only flags"),
+            Control::RemoteConfig(_) => unreachable!("request-worker-only config"),
+            #[cfg(feature = "session-replay")]
+            Control::ReplayFrame(_)
+            | Control::ReplayFailure(_)
+            | Control::ReplayShutdownAbandoned => {
+                unreachable!("replay-lane-only control")
+            }
+            #[cfg(test)]
+            Control::RequestBarrier(_) => unreachable!("request-worker-only barrier"),
         }
     }
 
@@ -655,7 +665,7 @@ impl Coordinator {
     }
 
     fn report_storage(&self, operation: StorageOperation, error: &std::io::Error) {
-        super::storage::report_storage_error(&self.options.on_error, operation, error);
+        crate::client::common::report_storage_error(&self.options.on_error, operation, error);
     }
 }
 

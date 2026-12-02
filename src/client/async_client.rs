@@ -27,8 +27,8 @@ use crate::{Error, Event};
 
 use super::capture::ImmediateLane;
 use super::common::{
-    extract_flag_details, http_client_or_disable, report_flags_error, DetailedFlagsResponse,
-    EvaluationState, FlagEventHost,
+    add_known_absent_keys, extract_flag_details, http_client_or_disable, report_flags_error,
+    validate_known_absent_keys, DetailedFlagsResponse, EvaluationState, FlagEventHost,
 };
 use super::remote_config_payload::{
     authorization_header, decode_remote_config_payload, reject_unsendable_key,
@@ -428,8 +428,16 @@ impl Client {
     /// Transactional email: send email from templates made in PostHog or from
     /// content your code rendered, and read the status of each email sent.
     ///
-    /// Needs `secret_key` set to a Project Secret API Key with the
-    /// `transactional_email:write` scope. See [`Emails`] for setup.
+    /// Send a [`CodeEmail`](crate::CodeEmail) or a
+    /// [`TemplateEmail`](crate::TemplateEmail) with [`Emails::send`], and read
+    /// its status with [`Emails::get`]. Needs `secret_key` set to a Project
+    /// Secret API Key with the `transactional_email:write` scope, and
+    /// `app_host` when `host` isn't PostHog Cloud. See [`Emails`] for setup,
+    /// attachments and retries.
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+    /// Use 1.1.2 or later of either: earlier releases call the
+    /// `/api/projects/@current/messaging/` routes, which PostHog is removing.
     pub fn emails(&self) -> Emails<'_> {
         Emails::new(
             &self.options,
@@ -1138,6 +1146,9 @@ impl Client {
     /// [`ClientOptionsBuilder::on_error`](crate::ClientOptionsBuilder::on_error),
     /// which receives it as [`PostHogError::FeatureFlags`](crate::PostHogError::FeatureFlags).
     ///
+    /// Returns [`Error::InvalidArgument`] when a known-absent key list in
+    /// `options` has more than 1000 keys.
+    ///
     /// [`Event::with_flags`]: crate::Event::with_flags
     pub async fn evaluate_flags<S: Into<String>>(
         &self,
@@ -1146,6 +1157,7 @@ impl Client {
     ) -> Result<FeatureFlagEvaluations, Error> {
         let distinct_id: String = distinct_id.into();
         let host = self.flag_event_host();
+        validate_known_absent_keys(&options)?;
         if distinct_id.is_empty() || self.options.is_disabled() {
             return Ok(FeatureFlagEvaluations::empty(host));
         }
@@ -1279,6 +1291,7 @@ impl Client {
         if let Some(device_id) = options.device_id.as_deref().filter(|id| !id.is_empty()) {
             payload["device_id"] = json!(device_id);
         }
+        add_known_absent_keys(&mut payload, options);
 
         let response = self
             .send_feature_flags_request(&flags_endpoint, &payload)
