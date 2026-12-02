@@ -696,6 +696,9 @@ request itself, register a hook with
 [`ClientOptionsBuilder::on_error`](#clientoptionsbuilderon_error),
 which receives it as [`PostHogError::FeatureFlags`](#posthogerror).
 
+Returns [`Error::InvalidArgument`](#error) when a known-absent key list in
+`options` has more than 1000 keys.
+
 ## Get remote config payload
 
 ### `Client::get_remote_config_payload`
@@ -940,6 +943,13 @@ The matched flag value: `Boolean(false)` for inactive or unmatched flags,
 `Boolean(true)` for matched boolean flags, or `String(variant)` for matched
 multivariate flags.
 
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
+
 #### Errors
 
 Returns [`InconclusiveMatchError`](#inconclusivematcherror) when required properties are missing or an
@@ -957,6 +967,13 @@ This version supports cohort membership checks and flag dependency checks.
 `person_properties` carries person-level property values; group-level
 properties are looked up from `ctx.group_properties` when a condition (or
 the flag itself) targets a group via `aggregation_group_type_index`.
+
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
 
 #### Errors
 
@@ -3790,6 +3807,8 @@ pub struct EvaluateFlagsOptions
 - `groups: Option<std::collections::HashMap<String, String>>` - Group keys for group-targeted feature flags, keyed by group type (for example `{ "company": "company_123" }`). These groups are also attached to `$feature_flag_called` events emitted by the returned snapshot.
 - `person_properties: Option<std::collections::HashMap<String, serde_json::Value>>` - Person properties used by remote or local flag evaluation. Provide any properties referenced by release conditions when using local evaluation.
 - `group_properties: Option<std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>>>` - Group properties used by group-targeted or mixed-targeting flags, keyed first by group type and then by property name.
+- `person_property_keys_known_absent: Option<Vec<String>>` - Person property keys known to be absent for this evaluation. Local evaluation treats a listed key as absent even when `person_properties` holds a value for it: `is_not_set` and the negated operators (`is_not`, `not_icontains`, `not_starts_with`, `not_ends_with`, `not_regex`) match, and every other supported operator doesn't. The condition value isn't parsed, so an invalid regex, number, version or date gives the same result as a valid one. Operators this SDK doesn't support and a missing or null condition value stay inconclusive, except for `is_set` and `is_not_set`. Listed keys resolve `type: "person"` filters and person cohort leaves, including in conditions aggregated on a group; `person_metadata` and other filter types never resolve from the list. Keys starting with `__posthog_person_metadata__` are ignored locally. The list is also sent as `person_property_keys_known_absent` when the `/flags` request is made.
+- `group_property_keys_known_absent: Option<std::collections::HashMap<String, Vec<String>>>` - Group property keys known to be absent for this evaluation, keyed by group type. Keys listed for one group type only resolve `type: "group"` filters whose `group_type_index` names that group type, whatever the condition aggregates on, never cohort filters or any other filter type. Otherwise these follow [`person_property_keys_known_absent`](#evaluateflagsoptions), including the limit of 1000 keys per group type. Sent as `group_property_keys_known_absent` when the `/flags` request is made.
 - `only_evaluate_locally: bool` - When `true`, skip the remote `/flags` request and return only locally evaluated results. If local evaluation is not configured, the snapshot is empty.
 - `disable_geoip: Option<bool>` - Per-call override for GeoIP behavior on `/flags` and `$feature_flag_called` requests. `None` uses the client-level setting.
 - `flag_keys: Option<Vec<String>>` - Optional list of flag keys. When provided, only these flags are evaluated — the underlying `/flags` request asks the server for just this subset, which makes the response smaller and the request cheaper. An explicitly empty list returns an empty snapshot without local or remote evaluation; `None` evaluates all flags.

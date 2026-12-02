@@ -1,5 +1,18 @@
 # posthog-rs
 
+## 1.14.0 — 2026-12-02
+
+### Minor changes
+
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Add `person_property_keys_known_absent` and `group_property_keys_known_absent` to `EvaluateFlagsOptions`. Local evaluation treats a listed key as absent, so `is_not_set` and the negated operators match and every other supported operator doesn't, without falling back to `/flags`. The condition value isn't parsed, compiled or validated, as on the flags service, so an invalid regex, number, version or date gives the same result as a valid one. Unsupported operators and a missing or null condition value stay inconclusive, except for `is_set` and `is_not_set`. Person keys only resolve `type: "person"` filters, including person cohort leaves and in group conditions, and group keys only resolve `type: "group"` filters whose `group_type_index` names their group type, so `person_metadata` and other filter types never resolve from a listing. Flag dependencies use the keys for their own aggregation, and person keys starting with `__posthog_person_metadata__` are ignored. When `/flags` is called, the request carries both lists. A list with more than 1000 keys, or a group type with more than 1000, makes `evaluate_flags` return `Error::InvalidArgument` without evaluating or sending anything. — Thanks @marandaneto!
+
+### Patch changes
+
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation of definitions loaded by `LocalEvaluator` now reads a condition's explicit `aggregation_group_type_index: null` as a person condition, as the PostHog flags service does. On a group flag without a usable group key, that condition still runs and can match, directly or as a dependency, instead of being skipped with the group conditions. — Thanks @marandaneto!
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation now reads a `type: "person"` filter in a condition aggregated on a group, at the top of the condition or as a cohort leaf, from the person properties and the person known-absent keys, as the flags service does, instead of the group's properties. This covers direct evaluation and a group flag evaluated as a flag dependency. Group filters and group cohort leaves still read the condition's group. — Thanks @marandaneto!
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation of definitions loaded by `LocalEvaluator` now reads a condition's `type: "group"` filter from the group type its own `group_type_index` names, as the flags service does, instead of the group the condition aggregates on. With a usable key for that group, the filter reads its supplied properties and known-absent keys, and a missing key stays inconclusive. Without one, the supplied properties are complete, so a missing key is absent. An index the group type mapping doesn't know makes the filter not match when the request has any group context, and reads no properties otherwise. — Thanks @marandaneto!
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation of an early-access flag now treats a person listed as known absent for `$feature_enrollment/<flag key>` as not enrolled, even when a value was supplied for that key. The holdout and release conditions decide the flag instead, and the missing enrollment no longer makes it inconclusive. — Thanks @marandaneto!
+
 ## 1.13.0 — 2026-12-02
 
 ### Minor changes
