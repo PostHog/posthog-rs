@@ -15,7 +15,7 @@ use email_support::{
 };
 use posthog::{
     CodeEmail, EmailAttachment, EmailDeliveryStatus, EmailErrorKind, EmailTracking,
-    EmailTrackingOptions, SendEmail, TemplateEmail,
+    EmailTrackingOptions, TemplateEmail,
 };
 use serde_json::json;
 
@@ -99,7 +99,6 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
                 .tag("plan", "pro")
                 .tag("flow", "order-shipped")
                 .tracking(EmailTrackingOptions::new().clicks(true).engagement(false))
-                .category("account-security")
                 .distinct_id("user_123")
                 .idempotency_key("password-reset:user_123"),
         )
@@ -120,7 +119,6 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
             "headers": {"X-Entity-Ref-ID": "order-1234"},
             "tags": {"plan": "pro", "flow": "order-shipped"},
             "tracking": {"clicks": true, "engagement": false},
-            "category": "account-security",
             "distinct_id": "user_123",
             "to": "user@example.com",
         })
@@ -1022,78 +1020,34 @@ async fn quota_and_long_retry_after_fail_at_once() {
 
 #[tokio::test]
 async fn refusals_keep_posthogs_code_and_are_not_retried() {
-    let template = || SendEmail::from(TemplateEmail::new("user@example.com", TEMPLATE_ID));
-    let categorized = || {
-        SendEmail::from(
-            CodeEmail::new("user@example.com", "monthly-digest", "Your month")
-                .text("What's new.")
-                .category("newsletter"),
-        )
-    };
     let cases = [
-        (
-            400,
-            "invalid_input",
-            EmailErrorKind::ValidationError,
-            "to",
-            template(),
-        ),
-        (
-            403,
-            "permission_denied",
-            EmailErrorKind::InvalidPermission,
-            "to",
-            template(),
-        ),
-        (404, "not_found", EmailErrorKind::NotFound, "to", template()),
-        (
-            409,
-            "template_outdated",
-            EmailErrorKind::ValidationError,
-            "to",
-            template(),
-        ),
+        (400, "invalid_input", EmailErrorKind::ValidationError),
+        (403, "permission_denied", EmailErrorKind::InvalidPermission),
+        (404, "not_found", EmailErrorKind::NotFound),
+        (409, "template_outdated", EmailErrorKind::ValidationError),
         (
             422,
             "idempotency_key_reused",
             EmailErrorKind::InvalidIdempotentRequest,
-            "to",
-            template(),
         ),
-        (
-            422,
-            "recipient_suppressed",
-            EmailErrorKind::ValidationError,
-            "to",
-            template(),
-        ),
-        (
-            400,
-            "category_not_found",
-            EmailErrorKind::ValidationError,
-            "category",
-            categorized(),
-        ),
-        (
-            400,
-            "sandbox_fields_unsupported",
-            EmailErrorKind::ValidationError,
-            "category",
-            categorized(),
-        ),
+        (422, "recipient_suppressed", EmailErrorKind::ValidationError),
     ];
-    for (status, code, kind, attr, email) in cases {
+    for (status, code, kind) in cases {
         let server = ScriptedServer::start_async(vec![Answer::json(
             status,
-            json!({"code": code, "detail": "Refused.", "attr": attr, "fix": "Fix it."}),
+            json!({"code": code, "detail": "Refused.", "attr": "to", "fix": "Fix it."}),
         )])
         .await;
         let client = client_for(&server).await;
-        let error = client.emails().send(email).await.unwrap_err();
+        let error = client
+            .emails()
+            .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), code);
         assert_eq!(error.kind(), kind, "{status} {code}");
         assert_eq!(error.status(), Some(status));
-        assert_eq!(error.field(), Some(attr));
+        assert_eq!(error.field(), Some("to"));
         assert_eq!(error.fix(), Some("Fix it."));
         assert_eq!(server.requests().len(), 1, "{status} {code}");
     }
@@ -1176,6 +1130,44 @@ async fn sends_that_cannot_go_out_make_no_request() {
         .unwrap_err();
     assert_eq!(error.code(), "invalid_template_id");
     assert_eq!(error.kind(), EmailErrorKind::ValidationError);
+
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_code_send_with_a_category_is_refused_before_any_request() {
+    let server = ScriptedServer::start_async(vec![accepted()]).await;
+    let client = client_for(&server).await;
+
+    for (category, with_file) in [
+        ("newsletter", false),
+        ("newsletter", true),
+        ("transactional", false),
+        ("", false),
+    ] {
+        let mut email = CodeEmail::new("user@example.com", "monthly-digest", "Your month")
+            .text("What's new.")
+            .category(category);
+        if with_file {
+            email = email.attachment(EmailAttachment::new("invoice.pdf", PDF));
+        }
+        let error = client.emails().send(email).await.unwrap_err();
+        assert_eq!(error.code(), "invalid_form", "{:?}", category);
+        assert_eq!(error.kind(), EmailErrorKind::ValidationError);
+        assert_eq!(error.field(), Some("category"));
+        assert!(
+            error.message().contains("transactional only"),
+            "{}",
+            error.message()
+        );
+        let fix = error.fix().unwrap();
+        assert!(fix.contains("PostHog workflow"), "{}", fix);
+        let lower = fix.to_lowercase();
+        for word in ["remove", "omit", "drop"] {
+            assert!(!lower.contains(word), "{}", fix);
+        }
+    }
 
     assert!(server.requests().is_empty());
 }

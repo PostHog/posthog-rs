@@ -65,8 +65,7 @@ fn code_send_posts_the_rendered_content() {
         .send(
             CodeEmail::new("user@example.com", "password-reset", "Reset your password")
                 .html("<p>Reset</p>")
-                .from("Acme <security@example.com>")
-                .category("account-security"),
+                .from("Acme <security@example.com>"),
         )
         .unwrap();
 
@@ -77,7 +76,6 @@ fn code_send_posts_the_rendered_content() {
             "subject": "Reset your password",
             "html": "<p>Reset</p>",
             "from": "Acme <security@example.com>",
-            "category": "account-security",
             "to": "user@example.com",
         })
     );
@@ -136,6 +134,38 @@ fn a_refused_upload_sends_nothing_and_shows_the_buckets_answer() {
     );
     assert!(posthog.stored(PDF_SHA256).is_none());
     assert!(posthog.sent().is_empty(), "no email is sent");
+}
+
+#[test]
+#[allow(deprecated)]
+fn a_code_send_with_a_category_is_refused_before_any_request() {
+    let server = ScriptedServer::start(vec![accepted()]);
+    let client = client_for(&server);
+
+    for email in [
+        invoice().category("newsletter"),
+        CodeEmail::new("user@example.com", "monthly-digest", "Your month")
+            .text("What's new.")
+            .category(""),
+    ] {
+        let error = client.emails().send(email).unwrap_err();
+
+        assert_eq!(error.code(), "invalid_form");
+        assert_eq!(error.kind(), EmailErrorKind::ValidationError);
+        assert_eq!(error.field(), Some("category"));
+        assert!(
+            error.message().contains("transactional only"),
+            "{}",
+            error.message()
+        );
+        let fix = error.fix().unwrap();
+        assert!(fix.contains("PostHog workflow"), "{}", fix);
+        let lower = fix.to_lowercase();
+        for word in ["remove", "omit", "drop"] {
+            assert!(!lower.contains(word), "{}", fix);
+        }
+    }
+    assert!(server.requests().is_empty(), "no request is made");
 }
 
 #[test]
