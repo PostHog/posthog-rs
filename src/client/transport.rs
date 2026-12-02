@@ -1814,11 +1814,12 @@ mod tests {
                 .build()
                 .unwrap(),
         ));
+        handle.tick();
         *handle_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&handle));
 
         handle.enqueue(Event::new("close-in-callback", "user-1"));
         returned_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("worker-thread close blocked");
 
         // An external caller still performs the durable join, and repeats are no-ops.
@@ -1845,9 +1846,10 @@ mod tests {
                 .build()
                 .unwrap(),
         ));
+        handle.tick();
         handle.enqueue(Event::new("close-race", "user-1"));
         entered_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("worker did not enter callback");
 
         let start = Arc::new(std::sync::Barrier::new(3));

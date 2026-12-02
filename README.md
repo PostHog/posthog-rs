@@ -228,6 +228,11 @@ engagement events and keeps its content out of logs. Call
 PostHog counts its clicks too. `.tracking()` sets what PostHog tracks, whatever
 the email's sensitivity.
 
+Email sent from code is transactional only. `CodeEmail::category` is
+deprecated: a send that sets it fails with an `invalid_form` error for the
+field `category` and sends nothing. Send marketing email through a PostHog
+workflow, where opt-outs apply.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and test instructions.

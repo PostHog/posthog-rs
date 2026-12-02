@@ -137,6 +137,38 @@ fn a_refused_upload_sends_nothing_and_shows_the_buckets_answer() {
 }
 
 #[test]
+#[allow(deprecated)]
+fn a_code_send_with_a_category_is_refused_before_any_request() {
+    let server = ScriptedServer::start(vec![accepted()]);
+    let client = client_for(&server);
+
+    for email in [
+        invoice().category("newsletter"),
+        CodeEmail::new("user@example.com", "monthly-digest", "Your month")
+            .text("What's new.")
+            .category(""),
+    ] {
+        let error = client.emails().send(email).unwrap_err();
+
+        assert_eq!(error.code(), "invalid_form");
+        assert_eq!(error.kind(), EmailErrorKind::ValidationError);
+        assert_eq!(error.field(), Some("category"));
+        assert!(
+            error.message().contains("transactional only"),
+            "{}",
+            error.message()
+        );
+        let fix = error.fix().unwrap();
+        assert!(fix.contains("PostHog workflow"), "{}", fix);
+        let lower = fix.to_lowercase();
+        for word in ["remove", "omit", "drop"] {
+            assert!(!lower.contains(word), "{}", fix);
+        }
+    }
+    assert!(server.requests().is_empty(), "no request is made");
+}
+
+#[test]
 fn an_upload_grant_that_fills_a_header_map_sends_nothing() {
     let posthog = FakePostHog::start().with_grant_headers_that_fill_a_header_map();
     let client = client_of(&posthog);

@@ -95,6 +95,9 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
                 .from("Acme <security@example.com>")
                 .reply_to("help@example.com")
                 .reply_to("support@example.com")
+                .header("X-Entity-Ref-ID", "order-1234")
+                .tag("plan", "pro")
+                .tag("flow", "order-shipped")
                 .tracking(EmailTrackingOptions::new().clicks(true).engagement(false))
                 .distinct_id("user_123")
                 .idempotency_key("password-reset:user_123"),
@@ -113,6 +116,8 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
             "text": "Reset",
             "from": "Acme <security@example.com>",
             "reply_to": ["help@example.com", "support@example.com"],
+            "headers": {"X-Entity-Ref-ID": "order-1234"},
+            "tags": {"plan": "pro", "flow": "order-shipped"},
             "tracking": {"clicks": true, "engagement": false},
             "distinct_id": "user_123",
             "to": "user@example.com",
@@ -758,7 +763,7 @@ fn a_printed_send_never_shows_the_file() {
 }
 
 #[tokio::test]
-async fn code_send_leaves_out_sensitivity_tracking_and_engagement_capture_it_was_not_given() {
+async fn code_send_leaves_out_the_options_it_was_not_given() {
     let server = ScriptedServer::start_async(vec![accepted()]).await;
     let client = client_for(&server).await;
 
@@ -777,6 +782,30 @@ async fn code_send_leaves_out_sensitivity_tracking_and_engagement_capture_it_was
             "to": "user@example.com",
         })
     );
+}
+
+#[tokio::test]
+async fn header_names_that_differ_only_in_case_are_sent_as_two_headers() {
+    let server = ScriptedServer::start_async(vec![accepted()]).await;
+    let client = client_for(&server).await;
+
+    client
+        .emails()
+        .send(
+            CodeEmail::new("user@example.com", "welcome", "Welcome")
+                .text("Hi")
+                .header("X-Note", "a")
+                .header("X-Note", "b")
+                .header("x-note", "c")
+                .tag("plan", "free")
+                .tag("plan", "pro"),
+        )
+        .await
+        .unwrap();
+
+    let body = server.requests()[0].json();
+    assert_eq!(body["headers"], json!({"X-Note": "b", "x-note": "c"}));
+    assert_eq!(body["tags"], json!({"plan": "pro"}));
 }
 
 #[tokio::test]
@@ -1101,6 +1130,44 @@ async fn sends_that_cannot_go_out_make_no_request() {
         .unwrap_err();
     assert_eq!(error.code(), "invalid_template_id");
     assert_eq!(error.kind(), EmailErrorKind::ValidationError);
+
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_code_send_with_a_category_is_refused_before_any_request() {
+    let server = ScriptedServer::start_async(vec![accepted()]).await;
+    let client = client_for(&server).await;
+
+    for (category, with_file) in [
+        ("newsletter", false),
+        ("newsletter", true),
+        ("transactional", false),
+        ("", false),
+    ] {
+        let mut email = CodeEmail::new("user@example.com", "monthly-digest", "Your month")
+            .text("What's new.")
+            .category(category);
+        if with_file {
+            email = email.attachment(EmailAttachment::new("invoice.pdf", PDF));
+        }
+        let error = client.emails().send(email).await.unwrap_err();
+        assert_eq!(error.code(), "invalid_form", "{:?}", category);
+        assert_eq!(error.kind(), EmailErrorKind::ValidationError);
+        assert_eq!(error.field(), Some("category"));
+        assert!(
+            error.message().contains("transactional only"),
+            "{}",
+            error.message()
+        );
+        let fix = error.fix().unwrap();
+        assert!(fix.contains("PostHog workflow"), "{}", fix);
+        let lower = fix.to_lowercase();
+        for word in ["remove", "omit", "drop"] {
+            assert!(!lower.contains(word), "{}", fix);
+        }
+    }
 
     assert!(server.requests().is_empty());
 }

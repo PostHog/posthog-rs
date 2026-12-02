@@ -696,6 +696,9 @@ request itself, register a hook with
 [`ClientOptionsBuilder::on_error`](#clientoptionsbuilderon_error),
 which receives it as [`PostHogError::FeatureFlags`](#posthogerror).
 
+Returns [`Error::InvalidArgument`](#error) when a known-absent key list in
+`options` has more than 1000 keys.
+
 ## Get remote config payload
 
 ### `Client::get_remote_config_payload`
@@ -940,6 +943,13 @@ The matched flag value: `Boolean(false)` for inactive or unmatched flags,
 `Boolean(true)` for matched boolean flags, or `String(variant)` for matched
 multivariate flags.
 
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
+
 #### Errors
 
 Returns [`InconclusiveMatchError`](#inconclusivematcherror) when required properties are missing or an
@@ -957,6 +967,13 @@ This version supports cohort membership checks and flag dependency checks.
 `person_properties` carries person-level property values; group-level
 properties are looked up from `ctx.group_properties` when a condition (or
 the flag itself) targets a group via `aggregation_group_type_index`.
+
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
 
 #### Errors
 
@@ -2272,9 +2289,13 @@ pub enum PostHogError<'a>
 - `FeatureFlags(FlagsFailure<'a>)` - A remote `/flags` request that failed (transport error, non-success status, or an unparseable response body).
 - `LocalEvaluation(LocalEvaluationFailure<'a>)` - A background local-evaluation definitions poll that failed (transport error, non-success status, or an unparseable response body). The SDK keeps serving the previously cached definitions.
 - `Storage(StorageFailure<'a>)` - A persistence operation failed. For queued events, a failed write or read loses that event. For client state, the in-memory state remains usable, and what could not be persisted may be lost when the process exits.
+- `Initialization(InitializationFailure)` - A stateful client could not be enabled. The returned client is disabled.
+- `RemoteConfig(RemoteConfigFailure)` - A stateful remote-configuration request failed. Cached settings remain usable.
+- `Replay(ReplayFailure)` - A screenshot failed encoding, validation or terminal delivery.
 
-A delivery, network, or storage failure, passed by reference to each
-registered `on_error` hook.
+A delivery, feature flag, local evaluation, remote configuration, storage,
+or initialization failure, passed by reference to each registered `on_error`
+hook.
 
 `#[non_exhaustive]`: new variants may be added as more surfaces gain hook
 coverage, so a `match` must include a wildcard arm.
@@ -2488,6 +2509,70 @@ block, such as `.exe`.
 
 Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
 
+#### `CodeEmail::header`
+
+```rust
+pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Adds a header to the email itself, not to the request to PostHog. Call
+it again to add more. A name you set twice, with the same
+capitalization, keeps the last value. Names that differ only in case,
+such as `X-Note` and `x-note`, are two headers, and PostHog refuses the
+send with `invalid_header`.
+
+PostHog takes at most 8 headers: `In-Reply-To`, `References`,
+`List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` and any `X-`
+header, except `X-PostHog-` and `X-SES-` headers. A value is at most 870
+ASCII characters with no line breaks. Only an `X-` header takes
+non-ASCII text, up to 200 UTF-8 bytes. A header PostHog sets itself,
+such as `List-Unsubscribe` on marketing email, keeps PostHog's value.
+PostHog checks the headers, not the client, and refuses the send with
+`invalid_header`.
+
+A [`TemplateEmail`](#templateemail) takes no headers. PostHog's test sender refuses a
+send with headers with `sandbox_fields_unsupported`.
+
+Needs `posthog` or `posthog-rs` 1.15.0 or later.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "order-shipped", "Your order shipped")
+    .html("<p>Your order is on its way.</p>")
+    .header("X-Entity-Ref-ID", "order-1234");
+```
+
+#### `CodeEmail::tag`
+
+```rust
+pub fn tag(self, name: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Adds a tag that PostHog puts on the email's events as `$email_tags`, so
+you can break them down by it, such as by `properties.$email_tags.plan`.
+Call it again to add more. A name you set twice keeps the last value.
+
+The `$workflows_email_sent`, delivered, opened, clicked and bounced
+events carry the tags. PostHog takes at most 10 tags. A name is 1 to 64
+letters, digits, `_` and `-`, and starts with a letter or digit. A value
+is 1 to 256 of the same characters. PostHog checks the tags, not the
+client, and refuses the send with `invalid_tag`.
+
+A [`TemplateEmail`](#templateemail) takes no tags. PostHog's test sender refuses a send
+with tags with `sandbox_fields_unsupported`.
+
+Needs `posthog` or `posthog-rs` 1.15.0 or later.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "order-shipped", "Your order shipped")
+    .html("<p>Your order is on its way.</p>")
+    .tag("plan", "pro")
+    .tag("flow", "order-shipped");
+```
+
 #### `CodeEmail::sensitive`
 
 ```rust
@@ -2550,6 +2635,19 @@ delivered, opened, clicked, bounced) as events of the recipient.
 Defaults to `true`. A project whose admin turned engagement capture off
 captures nothing, whatever the send asks. PostHog refuses a send that
 sets both this and [`tracking`](#codeemailtracking).
+
+#### `CodeEmail::category`
+
+```rust
+pub fn category(self, category: impl Into<String>) -> Self
+```
+
+Deprecated: email sent from code is transactional only. A send that
+sets a category fails before any request with an
+[`EmailErrorKind::ValidationError`](#emailerrorkind)
+whose code is `invalid_form` and whose field is `category`, and sends
+nothing. The SDK never sends the category to PostHog. Send marketing
+email through a PostHog workflow, where opt-outs apply.
 
 #### `CodeEmail::distinct_id`
 
@@ -3755,6 +3853,8 @@ pub struct EvaluateFlagsOptions
 - `groups: Option<std::collections::HashMap<String, String>>` - Group keys for group-targeted feature flags, keyed by group type (for example `{ "company": "company_123" }`). These groups are also attached to `$feature_flag_called` events emitted by the returned snapshot.
 - `person_properties: Option<std::collections::HashMap<String, serde_json::Value>>` - Person properties used by remote or local flag evaluation. Provide any properties referenced by release conditions when using local evaluation.
 - `group_properties: Option<std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>>>` - Group properties used by group-targeted or mixed-targeting flags, keyed first by group type and then by property name.
+- `person_property_keys_known_absent: Option<Vec<String>>` - Person property keys known to be absent for this evaluation. Local evaluation treats a listed key as absent even when `person_properties` holds a value for it: `is_not_set` and the negated operators (`is_not`, `not_icontains`, `not_starts_with`, `not_ends_with`, `not_regex`) match, and every other supported operator doesn't. The condition value isn't parsed, so an invalid regex, number, version or date gives the same result as a valid one. Operators this SDK doesn't support and a missing or null condition value stay inconclusive, except for `is_set` and `is_not_set`. Listed keys resolve `type: "person"` filters and person cohort leaves, including in conditions aggregated on a group; `person_metadata` and other filter types never resolve from the list. Keys starting with `__posthog_person_metadata__` are ignored locally. The list is also sent as `person_property_keys_known_absent` when the `/flags` request is made.
+- `group_property_keys_known_absent: Option<std::collections::HashMap<String, Vec<String>>>` - Group property keys known to be absent for this evaluation, keyed by group type. Keys listed for one group type only resolve `type: "group"` filters whose `group_type_index` names that group type, whatever the condition aggregates on, never cohort filters or any other filter type. Otherwise these follow [`person_property_keys_known_absent`](#evaluateflagsoptions), including the limit of 1000 keys per group type. Sent as `group_property_keys_known_absent` when the `/flags` request is made.
 - `only_evaluate_locally: bool` - When `true`, skip the remote `/flags` request and return only locally evaluated results. If local evaluation is not configured, the snapshot is empty.
 - `disable_geoip: Option<bool>` - Per-call override for GeoIP behavior on `/flags` and `$feature_flag_called` requests. `None` uses the client-level setting.
 - `flag_keys: Option<Vec<String>>` - Optional list of flag keys. When provided, only these flags are evaluated — the underlying `/flags` request asks the server for just this subset, which makes the response smaller and the request cheaper. An explicitly empty list returns an empty snapshot without local or remote evaluation; `None` evaluates all flags.
