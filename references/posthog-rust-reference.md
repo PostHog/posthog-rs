@@ -2509,6 +2509,70 @@ block, such as `.exe`.
 
 Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
 
+#### `CodeEmail::header`
+
+```rust
+pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Adds a header to the email itself, not to the request to PostHog. Call
+it again to add more. A name you set twice, with the same
+capitalization, keeps the last value. Names that differ only in case,
+such as `X-Note` and `x-note`, are two headers, and PostHog refuses the
+send with `invalid_header`.
+
+PostHog takes at most 8 headers: `In-Reply-To`, `References`,
+`List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` and any `X-`
+header, except `X-PostHog-` and `X-SES-` headers. A value is at most 870
+ASCII characters with no line breaks. Only an `X-` header takes
+non-ASCII text, up to 200 UTF-8 bytes. A header PostHog sets itself,
+such as `List-Unsubscribe` on marketing email, keeps PostHog's value.
+PostHog checks the headers, not the client, and refuses the send with
+`invalid_header`.
+
+A [`TemplateEmail`](#templateemail) takes no headers. PostHog's test sender refuses a
+send with headers with `sandbox_fields_unsupported`.
+
+Needs `posthog` or `posthog-rs` 1.15.0 or later.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "order-shipped", "Your order shipped")
+    .html("<p>Your order is on its way.</p>")
+    .header("X-Entity-Ref-ID", "order-1234");
+```
+
+#### `CodeEmail::tag`
+
+```rust
+pub fn tag(self, name: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Adds a tag that PostHog puts on the email's events as `$email_tags`, so
+you can break them down by it, such as by `properties.$email_tags.plan`.
+Call it again to add more. A name you set twice keeps the last value.
+
+The `$workflows_email_sent`, delivered, opened, clicked and bounced
+events carry the tags. PostHog takes at most 10 tags. A name is 1 to 64
+letters, digits, `_` and `-`, and starts with a letter or digit. A value
+is 1 to 256 of the same characters. PostHog checks the tags, not the
+client, and refuses the send with `invalid_tag`.
+
+A [`TemplateEmail`](#templateemail) takes no tags. PostHog's test sender refuses a send
+with tags with `sandbox_fields_unsupported`.
+
+Needs `posthog` or `posthog-rs` 1.15.0 or later.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "order-shipped", "Your order shipped")
+    .html("<p>Your order is on its way.</p>")
+    .tag("plan", "pro")
+    .tag("flow", "order-shipped");
+```
+
 #### `CodeEmail::sensitive`
 
 ```rust
