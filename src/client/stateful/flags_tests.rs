@@ -192,14 +192,9 @@ fn public_reload_sends_exact_current_context_while_opted_out() {
         .as_ref()
         .unwrap()
         .mutate(|state| {
-            state.groups.insert("company".into(), "acme".into());
-            state
-                .flags
-                .person_properties
-                .insert("plan".into(), json!("pro"));
-            state
-                .flags
-                .group_properties
+            Arc::make_mut(&mut state.groups).insert("company".into(), "acme".into());
+            Arc::make_mut(&mut state.flags.person_properties).insert("plan".into(), json!("pro"));
+            Arc::make_mut(&mut state.flags.group_properties)
                 .insert("company".into(), HashMap::from([("tier".into(), json!(2))]));
         })
         .unwrap();
@@ -377,7 +372,7 @@ fn identity_and_group_changes_keep_the_cache_until_replaced_and_reject_late_resu
             .as_ref()
             .unwrap()
             .mutate(|state| {
-                state.groups.insert("company".into(), "old".into());
+                Arc::make_mut(&mut state.groups).insert("company".into(), "old".into());
             })
             .unwrap();
         client
@@ -385,7 +380,7 @@ fn identity_and_group_changes_keep_the_cache_until_replaced_and_reject_late_resu
             .as_ref()
             .unwrap()
             .mutate(|state| {
-                state.flags.group_properties.insert(
+                Arc::make_mut(&mut state.flags.group_properties).insert(
                     "company".into(),
                     HashMap::from([("old-target".into(), json!(true))]),
                 );
@@ -408,7 +403,7 @@ fn identity_and_group_changes_keep_the_cache_until_replaced_and_reject_late_resu
         client.transport.as_ref().unwrap().request_barrier();
         server.finish();
         assert_eq!(current["distinct_id"], before_release.distinct_id);
-        assert_eq!(current["groups"], json!(before_release.groups));
+        assert_eq!(current["groups"], json!(&*before_release.groups));
         // The late response is not applied. The earlier flags stay until the
         // current one replaces them, except after reset, which clears them.
         assert!(!after_obsolete
@@ -457,9 +452,7 @@ fn concurrent_reloads_keep_only_latest_requested_context_and_install_the_active_
                         .as_ref()
                         .unwrap()
                         .mutate(|state| {
-                            state
-                                .flags
-                                .person_properties
+                            Arc::make_mut(&mut state.flags.person_properties)
                                 .insert("version".into(), json!([i, j]));
                         })
                         .unwrap();
@@ -476,9 +469,7 @@ fn concurrent_reloads_keep_only_latest_requested_context_and_install_the_active_
         .as_ref()
         .unwrap()
         .mutate(|state| {
-            state
-                .flags
-                .person_properties
+            Arc::make_mut(&mut state.flags.person_properties)
                 .insert("version".into(), json!("latest"));
         })
         .unwrap();
@@ -538,10 +529,7 @@ fn partial_merge_preserves_record_provenance_through_a_restart() {
         .as_ref()
         .unwrap()
         .mutate(|state| {
-            state
-                .flags
-                .person_properties
-                .insert("plan".into(), json!("pro"));
+            Arc::make_mut(&mut state.flags.person_properties).insert("plan".into(), json!("pro"));
         })
         .unwrap();
     client.reload_feature_flags();
@@ -686,11 +674,15 @@ fn flag_load_revision_changes_only_with_effective_context_and_rejected_mutations
     assert_eq!(writer.snapshot().flag_load.revision, 0);
     assert!(writer.snapshot().flags.cache.is_some());
     writer
-        .mutate(|state| state.flags.person_properties.insert("p".into(), json!(1)))
+        .mutate(|state| {
+            Arc::make_mut(&mut state.flags.person_properties).insert("p".into(), json!(1))
+        })
         .unwrap();
     assert_eq!(writer.snapshot().flag_load.revision, 1);
     writer
-        .mutate(|state| state.flags.person_properties.insert("p".into(), json!(1)))
+        .mutate(|state| {
+            Arc::make_mut(&mut state.flags.person_properties).insert("p".into(), json!(1))
+        })
         .unwrap();
     assert_eq!(writer.snapshot().flag_load.revision, 1);
     let before = writer.snapshot();
@@ -703,9 +695,7 @@ fn flag_load_revision_changes_only_with_effective_context_and_rejected_mutations
     assert_eq!(writer.snapshot(), before);
     writer
         .mutate(|state| {
-            state
-                .flags
-                .group_properties
+            Arc::make_mut(&mut state.flags.group_properties)
                 .insert("company".into(), HashMap::from([("p".into(), json!(1))]))
         })
         .unwrap();
@@ -840,10 +830,7 @@ fn public_restart_restores_every_cached_record() {
         .as_ref()
         .unwrap()
         .mutate(|state| {
-            state
-                .flags
-                .person_properties
-                .insert("plan".into(), json!("pro"))
+            Arc::make_mut(&mut state.flags.person_properties).insert("plan".into(), json!("pro"))
         })
         .unwrap();
     client.reload_feature_flags();

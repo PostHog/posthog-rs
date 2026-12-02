@@ -10,14 +10,9 @@ fn with_cache(payload: Option<Value>) -> Snapshot {
     let mut snapshot = Snapshot::anonymous("device".into());
     snapshot.distinct_id = "person".into();
     snapshot.identified = true;
-    snapshot
-        .flags
-        .person_properties
-        .insert("plan".into(), json!("pro"));
-    snapshot.groups.insert("company".into(), "a".into());
-    snapshot
-        .flags
-        .group_properties
+    Arc::make_mut(&mut snapshot.flags.person_properties).insert("plan".into(), json!("pro"));
+    Arc::make_mut(&mut snapshot.groups).insert("company".into(), "a".into());
+    Arc::make_mut(&mut snapshot.flags.group_properties)
         .insert("company".into(), HashMap::from([("tier".into(), json!(2))]));
     snapshot.flags.cache = Some(Arc::new(FlagCache {
         context: Arc::new(FlagContext::current(&snapshot, false)),
@@ -127,7 +122,7 @@ fn optional_cache_codec_failure_isolated_from_mandatory_codec_failure() {
     assert_eq!(restored.distinct_id, "person");
     assert!(snapshot.flags.cache.is_some());
     // Optional omission must not hide invalid mandatory targeting.
-    snapshot.flags.person_properties.insert("deep".into(), deep);
+    Arc::make_mut(&mut snapshot.flags.person_properties).insert("deep".into(), deep);
     assert!(encode_snapshot(&snapshot).is_err());
 }
 
@@ -382,9 +377,7 @@ fn identify_keeps_the_cache_until_the_new_identity_response() {
 #[test]
 fn large_flag_sets_persist_each_context_once() {
     let mut snapshot = Snapshot::anonymous("device".into());
-    snapshot
-        .flags
-        .person_properties
+    Arc::make_mut(&mut snapshot.flags.person_properties)
         .insert("bio".into(), json!("x".repeat(4096)));
     let context = Arc::new(FlagContext::current(&snapshot, false));
     let records = (0..5_000)

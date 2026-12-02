@@ -186,11 +186,13 @@ fn fresh_state_roundtrips_and_atomic_replacement_keeps_latest_snapshot() {
 #[test]
 fn context_record_roundtrips_and_an_unreadable_or_missing_field_restores_empty() {
     let mut snapshot = Snapshot::anonymous("anonymous".into());
-    snapshot.registered = serde_json::from_value(serde_json::json!({
-        "number": 1.0_f64 / 3.0, "null": null, "array": [null, {"nested":false}]
-    }))
-    .unwrap();
-    snapshot.groups.insert("company".into(), "a".into());
+    snapshot.registered = std::sync::Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "number": 1.0_f64 / 3.0, "null": null, "array": [null, {"nested":false}]
+        }))
+        .unwrap(),
+    );
+    std::sync::Arc::make_mut(&mut snapshot.groups).insert("company".into(), "a".into());
     let directory = TestDirectory::new();
     let mut store = FileStateStore::open(directory.lease()).unwrap().store;
     store.save(&snapshot).unwrap();
@@ -222,8 +224,8 @@ fn context_record_roundtrips_and_an_unreadable_or_missing_field_restores_empty()
         }
         let mut expected = snapshot.clone();
         match field {
-            "registered" => expected.registered.clear(),
-            _ => expected.groups.clear(),
+            "registered" => expected.registered = Default::default(),
+            _ => expected.groups = Default::default(),
         }
         assert_eq!(
             FileStateStore::decode(&serde_json::to_vec(&value).unwrap()).unwrap(),
@@ -246,7 +248,10 @@ fn invalid_state_cannot_replace_persisted_state() {
             ..Snapshot::anonymous("valid".into())
         },
         Snapshot {
-            groups: std::collections::HashMap::from([(" ".into(), "key".into())]),
+            groups: std::sync::Arc::new(std::collections::HashMap::from([(
+                " ".into(),
+                "key".into(),
+            )])),
             ..Snapshot::anonymous("valid".into())
         },
     ] {
@@ -684,8 +689,10 @@ fn unreadable_flag_targeting_restores_empty_and_keeps_identity_and_consent() {
         let mut expected = original.clone();
         match path {
             "/state/flags" => expected.flags = Default::default(),
-            "/state/flags/person_properties" => expected.flags.person_properties.clear(),
-            _ => expected.flags.group_properties.clear(),
+            "/state/flags/person_properties" => {
+                expected.flags.person_properties = Default::default()
+            }
+            _ => expected.flags.group_properties = Default::default(),
         }
         assert_eq!(decoded.snapshot, expected, "{path}");
     }
@@ -699,8 +706,8 @@ fn unreadable_flag_targeting_restores_empty_and_keeps_identity_and_consent() {
             FileStateStore::decode_restored(&serde_json::to_vec(&value).unwrap()).unwrap();
         let mut expected = original.clone();
         match field {
-            "person_properties" => expected.flags.person_properties.clear(),
-            "group_properties" => expected.flags.group_properties.clear(),
+            "person_properties" => expected.flags.person_properties = Default::default(),
+            "group_properties" => expected.flags.group_properties = Default::default(),
             _ => expected.flags.cache = None,
         }
         assert_eq!(decoded.snapshot, expected, "missing {field}");
