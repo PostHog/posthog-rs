@@ -5,8 +5,8 @@
 mod mcp_support;
 
 use mcp_support::http::{call_params, modern_meta, HttpServer, MODERN_PROTOCOL};
-use mcp_support::recorder::{property, text_property, Recorder};
-use mcp_support::server::{confirmation, round, TestServer, REQUEST_STATE};
+use mcp_support::recorder::{property, serialized_properties_size, text_property, Recorder};
+use mcp_support::server::{confirmation, round, TestServer, PREFILLED, REQUEST_STATE};
 use posthog::mcp::{
     Connection, McpAnalytics, McpOptions, McpOptionsBuilder, ToolCallError, ToolCallRequest,
     ToolRegistration, TransportSession,
@@ -198,7 +198,7 @@ async fn a_manual_round_and_its_retry_match_the_automatic_ones() {
         }
     }
     let sent = Value::from(recorder.sent_events().await).to_string();
-    for never_sent in [REQUEST_STATE, "Baker Street", "ada@example.com"] {
+    for never_sent in [REQUEST_STATE, PREFILLED, "Baker Street", "ada@example.com"] {
         assert!(!sent.contains(never_sent), "{}", never_sent);
     }
 }
@@ -235,6 +235,35 @@ async fn a_manual_failure_carries_the_choice_before_it() {
         property(&call, "$mcp_input_responses"),
         &json!({ "confirm": { "action": "accept" } })
     );
+}
+
+#[tokio::test]
+async fn a_hundred_long_answer_keys_fit_the_event() {
+    for character in ["k", "é", "\u{1}", "\u{1f980}"] {
+        let recorder = Recorder::new().await;
+        let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+        let key = |index: usize| format!("{index:03}{}", character.repeat(1_997));
+        let answers: JsonObject = (0..100)
+            .map(|index| (key(index), json!({ "action": "accept" })))
+            .collect();
+
+        analytics
+            .start_tool_call(invoice_call(&json!({})).input_responses(&answers))
+            .complete(CallToolResult::success(vec![]));
+        analytics
+            .start_tool_call(invoice_call(&json!({})).input_responses(&answers))
+            .input_required(&round("confirm", confirmation("Again?")));
+
+        for name in ["$mcp_tool_call", "$mcp_input_required"] {
+            let event = recorder.only(name).await;
+            assert!(serialized_properties_size(&event) <= 102_400, "{}", name);
+            let choices = property(&event, "$mcp_input_responses")
+                .as_object()
+                .unwrap();
+            assert_eq!(choices.len(), 100, "{name} {character:?}");
+            assert!(choices.keys().all(|key| key.chars().count() <= 256));
+        }
+    }
 }
 
 #[tokio::test]

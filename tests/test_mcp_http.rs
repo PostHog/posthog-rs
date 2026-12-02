@@ -12,7 +12,7 @@ use mcp_support::http::{
     MODERN_PROTOCOL,
 };
 use mcp_support::recorder::{property, text_property, Recorder};
-use mcp_support::server::{TestServer, REQUEST_STATE};
+use mcp_support::server::{TestServer, PREFILLED, REQUEST_STATE};
 use posthog::mcp::{Identity, McpAnalytics, McpOptions, McpOptionsBuilder};
 use posthog::RequestContext;
 use serde_json::{json, Value};
@@ -247,6 +247,10 @@ async fn a_round_records_what_it_asks_for_and_the_retry_what_the_user_chose() {
         received["params"]["message"], "Send the invoice to ada@example.com?",
         "the client receives the round unchanged"
     );
+    assert_eq!(
+        received["params"]["requestedSchema"]["properties"]["recipient"]["default"],
+        PREFILLED
+    );
     assert_eq!(round.body["result"]["requestState"], REQUEST_STATE);
     let completed = modern_call(&http, "send_invoice", accepted("confirm")).await;
     assert_eq!(result_texts(&completed)[0], "Found 3 results");
@@ -259,7 +263,13 @@ async fn a_round_records_what_it_asks_for_and_the_retry_what_the_user_chose() {
             "params": {
                 "mode": "form",
                 "message": "Send the invoice to [redacted]?",
-                "requestedSchema": received["params"]["requestedSchema"],
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm": { "type": "boolean" },
+                        "recipient": { "type": "string" },
+                    },
+                },
             },
         } })
     );
@@ -277,7 +287,7 @@ async fn a_round_records_what_it_asks_for_and_the_retry_what_the_user_chose() {
     assert_eq!(called["$mcp_parameters"], parameters);
     assert!(called.get("$mcp_input_requests").is_none(), "{:#}", called);
     let sent = Value::from(recorder.sent_events().await).to_string();
-    for never_sent in [REQUEST_STATE, "Baker Street", "ada@example.com"] {
+    for never_sent in [REQUEST_STATE, PREFILLED, "Baker Street", "ada@example.com"] {
         assert!(!sent.contains(never_sent), "{}", never_sent);
     }
 }
@@ -310,6 +320,30 @@ async fn a_tool_that_asks_twice_records_the_first_choice_on_the_second_round() {
 }
 
 #[tokio::test]
+async fn a_question_named_like_a_secret_still_records_the_choice() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    modern_call(&http, "sign_in", json!({})).await;
+    let answer = json!({ "action": "accept", "content": { "password": "hunter2" } });
+    let retry = json!({ "inputResponses": { "password": answer } });
+    modern_call(&http, "sign_in", retry).await;
+
+    let asked = recorder.only("$mcp_input_required").await;
+    assert_eq!(
+        property(&asked, "$mcp_input_requests")["password"]["params"]["message"],
+        "Confirm your sign-in"
+    );
+    let called = recorder.only("$mcp_tool_call").await;
+    assert_eq!(
+        property(&called, "$mcp_input_responses"),
+        &json!({ "password": { "action": "accept" } })
+    );
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    assert!(!sent.contains("hunter2"));
+}
+
+#[tokio::test]
 async fn a_retry_that_fails_records_the_choice_on_the_failed_call() {
     let recorder = Recorder::new().await;
     let http = stateless(&recorder, TestServer::new());
@@ -336,6 +370,7 @@ async fn odd_answers_leave_the_call_alone_and_record_no_choice() {
         "confirm": "accept",
         "number": { "action": 5 },
         "roots": { "roots": [{ "uri": "file:///home/ada" }] },
+        "unknown": { "action": "approve" },
     } });
     let completed = modern_call(&http, "deploy", odd).await;
     assert_eq!(result_texts(&completed)[0], "deployed");
@@ -343,7 +378,7 @@ async fn odd_answers_leave_the_call_alone_and_record_no_choice() {
     let call = recorder.only("$mcp_tool_call").await;
     assert_eq!(
         property(&call, "$mcp_input_responses"),
-        &json!({ "confirm": {}, "number": {}, "roots": {} })
+        &json!({ "confirm": {}, "number": {}, "roots": {}, "unknown": {} })
     );
 }
 
@@ -364,7 +399,7 @@ async fn capture_options_decide_what_a_round_sends() {
         asked["$mcp_input_requests"],
         json!({ "auth": {
             "method": "elicitation/create",
-            "params": { "mode": "url", "elicitationId": "el-1" },
+            "params": { "mode": "url" },
         } })
     );
     assert_eq!(

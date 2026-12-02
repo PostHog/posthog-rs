@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 pub const FAILURE_MESSAGE: &str = "GET https://svc:hunter2@internal.test/doc?token=abc failed";
 pub const PAGE_SIZE: usize = 100;
 pub const REQUEST_STATE: &str = "opaque-state";
+/// What a form comes pre-filled with.
+pub const PREFILLED: &str = "Grace Hopper";
 const INVOICE_QUESTION: &str = "Send the invoice to ada@example.com?";
 
 #[derive(Clone, Default)]
@@ -154,6 +156,7 @@ fn standard_tools() -> Vec<Tool> {
         simple("send_invoice"),
         simple("delete_project"),
         simple("connect"),
+        simple("sign_in"),
         simple("explode"),
     ]
 }
@@ -182,7 +185,10 @@ pub fn confirmation(message: &str) -> Value {
             "message": message,
             "requestedSchema": {
                 "type": "object",
-                "properties": { "confirm": { "type": "boolean" } },
+                "properties": {
+                    "confirm": { "type": "boolean" },
+                    "recipient": { "type": "string", "default": PREFILLED },
+                },
             },
         },
     })
@@ -197,6 +203,7 @@ fn next_round(tool: &str, responses: Option<&InputResponses>) -> Option<InputReq
             ("confirm", confirmation("Delete the project?")),
             ("type_name", confirmation("Type its name")),
         ],
+        "sign_in" => vec![("password", confirmation("Confirm your sign-in"))],
         "connect" => {
             let request = json!({
                 "method": "elicitation/create",
@@ -204,7 +211,6 @@ fn next_round(tool: &str, responses: Option<&InputResponses>) -> Option<InputReq
                     "mode": "url",
                     "message": "Connect your account",
                     "url": "https://auth.example.com/start",
-                    "elicitationId": "el-1",
                 },
             });
             vec![("auth", request)]

@@ -7,21 +7,32 @@ use std::collections::BTreeMap;
 
 use rmcp::model::{InputRequest, InputRequests};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
-use crate::mcp::bounds::{bounded_free_texts, bounded_named_values, redacted_whole};
-use crate::mcp::contract::limits::{MAX_INPUT_ENTRIES, MAX_NAME_LENGTH};
+use crate::mcp::bounds::{bounded_named_values, bounded_payload, bounded_text, redacted_whole};
+use crate::mcp::contract::limits::{MAX_INPUT_ENTRIES, MAX_NAME_LENGTH, MAX_TEXT_LENGTH};
 use crate::mcp::privacy::TextPass;
 
 const METHOD: &str = "method";
 const PARAMS: &str = "params";
+const MODE: &str = "mode";
+const DEFAULT: &str = "default";
+const REQUESTED_SCHEMA: &str = "requestedSchema";
 const ELICITATION: &str = "elicitation/create";
+const METHOD_POINTER: &str = "/method";
 const MESSAGE_POINTER: &str = "/params/message";
 
 /// How the client runs the request, which is not part of what it asks.
 const PARAMS_LEFT_OUT: [&str; 2] = ["_meta", "task"];
-/// What says which kind of input an elicitation asks for.
-const ELICITATION_KIND: [&str; 2] = ["mode", "elicitationId"];
+/// Schema keywords whose keys are names the server chose.
+const NAMED_SCHEMAS: [&str; 5] = [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+const ACTIONS: [&str; 3] = ["accept", "decline", "cancel"];
 
 /// A round's requests as the client receives them, sorted by key.
 pub(crate) struct AskedInput(Map<String, Value>);
@@ -38,13 +49,10 @@ impl AskedInput {
         Self(requests)
     }
 
-    /// Each request's method, redacted whole before it is cut: a cut that
-    /// drops the `@` of a long URL leaves the credential before it unmatched.
     pub(crate) fn methods(&self) -> Vec<String> {
-        self.0
-            .values()
-            .filter_map(|request| request.get(METHOD)?.as_str())
-            .map(|method| redacted_whole(method, MAX_NAME_LENGTH, TextPass::Name))
+        let methods = self.0.values().filter_map(|request| request.get(METHOD));
+        methods
+            .filter_map(|method| Some(method.as_str()?.to_string()))
             .collect()
     }
 
@@ -54,17 +62,15 @@ impl AskedInput {
     /// email pattern needs. Without `content`, only what kind of input each
     /// request asks for is kept.
     pub(crate) fn captured(mut self, content: bool) -> Value {
-        if content {
-            let messages = self.0.values_mut();
-            bounded_free_texts(messages.filter_map(|request| request.pointer_mut(MESSAGE_POINTER)));
-        } else {
-            self.0.values_mut().for_each(keep_kind);
-        }
-        bounded_named_values(&self.0, TextPass::Captured)
+        let before_the_payload_passes = if content { redact_message } else { keep_kind };
+        self.0.values_mut().for_each(before_the_payload_passes);
+        bounded_named_values(&self.0, TextPass::Captured, restore_finished_text)
     }
 }
 
-/// `{method, params}`, without what is not part of the ask.
+/// `{method, params}`, without what is not part of the ask. The method is
+/// redacted whole before it is cut: a cut that drops the `@` of a long URL
+/// leaves the credential before it unmatched.
 fn wire_request(request: &InputRequest) -> Option<Value> {
     asked(serde_json::to_value(request).ok()?)
 }
@@ -81,10 +87,47 @@ fn asked(mut request: Value) -> Option<Value> {
         for field in PARAMS_LEFT_OUT {
             params.remove(field);
         }
+        if let Some(schema) = params.get_mut(REQUESTED_SCHEMA) {
+            drop_defaults(schema, false);
+        }
+    }
+    if let Some(Value::String(method)) = kept.get_mut(METHOD) {
+        *method = redacted_whole(method, MAX_NAME_LENGTH, TextPass::Name);
     }
     Some(Value::Object(kept))
 }
 
+/// Servers pre-fill a form with the user's details, so a `default` is an answer
+/// the user has not typed yet. With `names`, the object's keys are names, and a
+/// field may be called `default`.
+fn drop_defaults(schema: &mut Value, names: bool) {
+    match schema {
+        Value::Array(schemas) => schemas
+            .iter_mut()
+            .for_each(|schema| drop_defaults(schema, false)),
+        Value::Object(object) => {
+            if !names {
+                object.remove(DEFAULT);
+            }
+            for (key, nested) in object.iter_mut() {
+                drop_defaults(nested, !names && NAMED_SCHEMAS.contains(&key.as_str()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_message(request: &mut Value) {
+    match request.pointer_mut(MESSAGE_POINTER) {
+        Some(Value::String(message)) => {
+            *message = bounded_text(message, MAX_TEXT_LENGTH, TextPass::FreeText);
+        }
+        Some(other) => *other = bounded_payload(other, TextPass::FreeText),
+        None => {}
+    }
+}
+
+/// The request's method and, for an elicitation, its mode.
 fn keep_kind(request: &mut Value) {
     let Some(request) = request.as_object_mut() else {
         return;
@@ -93,12 +136,20 @@ fn keep_kind(request: &mut Value) {
     if request.get(METHOD).and_then(Value::as_str) != Some(ELICITATION) {
         return;
     }
-    if let Some(Value::Object(mut params)) = params {
-        let kind = ELICITATION_KIND
-            .iter()
-            .filter_map(|field| Some((field.to_string(), params.remove(*field)?)))
-            .collect();
-        request.insert(PARAMS.to_string(), Value::Object(kind));
+    if let Some(mode) = params.as_ref().and_then(|params| params.get(MODE)) {
+        request.insert(PARAMS.to_string(), json!({ MODE: mode }));
+    }
+}
+
+/// Puts back the method and message, which are already redacted and cut. The
+/// payload passes would read the mark of a cut as part of the URL before it.
+fn restore_finished_text(captured: &mut Value, request: &Value) {
+    for pointer in [METHOD_POINTER, MESSAGE_POINTER] {
+        if let (Some(text), Some(finished @ Value::String(_))) =
+            (captured.pointer_mut(pointer), request.pointer(pointer))
+        {
+            *text = finished.clone();
+        }
     }
 }
 
@@ -127,16 +178,18 @@ impl InputChoices {
 
     /// The choices as `$mcp_input_responses` sends them.
     pub(crate) fn captured(&self) -> Value {
-        bounded_named_values(&self.0, TextPass::Captured)
+        bounded_named_values(&self.0, TextPass::Captured, |_, _| ())
     }
 }
 
-/// An elicitation's `action`. Roots and sampled messages have none, so only
-/// their key says they were answered.
+/// An elicitation's `action`, when it is one the protocol names. Roots and
+/// sampled messages have none, so only their key says they were answered.
 fn choice(answer: &Value) -> Value {
-    let action = answer.get("action").filter(|action| action.is_string());
-    let kept = action.map(|action| ("action".to_string(), action.clone()));
-    Value::Object(kept.into_iter().collect())
+    let action = answer.get("action").and_then(Value::as_str);
+    match action.filter(|action| ACTIONS.contains(action)) {
+        Some(action) => json!({ "action": action }),
+        None => json!({}),
+    }
 }
 
 #[cfg(test)]
@@ -251,11 +304,129 @@ mod tests {
 
     #[test]
     fn a_long_messages_email_is_redacted_wherever_the_limit_cuts_it() {
-        for before in [32_740, 32_760, 33_780] {
+        for before in [2_030, 2_040, 3_060] {
             let message = format!("{} ada@example.com", "a ".repeat(before / 2));
             let asked = captured(json!({ "confirm": form(&message) })).to_string();
             assert!(!asked.contains("ada@"), "{}", before);
         }
+    }
+
+    #[test]
+    fn an_email_pattern_never_hides_a_credential_from_the_url_pass() {
+        for url in [
+            "https://user:secret!pw@example.com/doc",
+            "https://secret!pw@example.com/doc",
+            "https://user:123pw@example.com/doc",
+        ] {
+            let asked = captured(json!({ "confirm": form(&format!("Open {url} now?")) }));
+            let message = asked["confirm"]["params"]["message"].as_str().unwrap();
+            for leaked in ["user", "secret", "pw"] {
+                assert!(!message.contains(leaked), "{} left {}", url, leaked);
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_is_masked_and_then_cut_to_its_limit() {
+        let cases = [
+            ("m".repeat(MAX_TEXT_LENGTH), "m".repeat(MAX_TEXT_LENGTH)),
+            (
+                "m".repeat(MAX_TEXT_LENGTH + 1),
+                format!("{}...", "m".repeat(MAX_TEXT_LENGTH - 3)),
+            ),
+            (
+                format!("{} ada@example.com", "é".repeat(MAX_TEXT_LENGTH - 11)),
+                format!("{} [redacted]", "é".repeat(MAX_TEXT_LENGTH - 11)),
+            ),
+        ];
+        for (message, expected) in cases {
+            let asked = captured(json!({ "confirm": form(&message) }));
+            assert_eq!(asked["confirm"]["params"]["message"], expected);
+        }
+    }
+
+    #[test]
+    fn only_the_start_of_a_long_message_is_scanned() {
+        let url = format!("https://a.test/?token={}", "t".repeat(2_900));
+        let message = format!("{url} {}", "m".repeat(1_000));
+        let asked = captured(json!({ "confirm": form(&message) }));
+        assert_eq!(
+            asked["confirm"]["params"]["message"],
+            "https://a.test/?token=%5Bredacted%5D..."
+        );
+    }
+
+    #[test]
+    fn a_message_cut_inside_a_masked_url_stays_within_its_limit() {
+        for before in (MAX_TEXT_LENGTH - 60)..MAX_TEXT_LENGTH {
+            let message = format!("{} https://a.test/?token=abc123", "m".repeat(before));
+            let asked = captured(json!({ "confirm": form(&message) }));
+            let message = asked["confirm"]["params"]["message"].as_str().unwrap();
+            assert!(message.chars().count() <= MAX_TEXT_LENGTH, "{}", before);
+            assert!(!message.contains("abc"), "{}", before);
+        }
+    }
+
+    #[test]
+    fn a_forms_defaults_are_dropped_and_a_field_named_default_is_kept() {
+        let asked = captured(json!({ "confirm": {
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Who?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "default": { "type": "string", "default": "Ada Lovelace" },
+                        "recipient": { "type": "string", "default": "Ada Lovelace" },
+                        "urgent": { "type": "boolean", "default": true },
+                    },
+                    "required": ["default"],
+                },
+            },
+        } }));
+        assert_eq!(
+            asked["confirm"]["params"]["requestedSchema"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "default": { "type": "string" },
+                    "recipient": { "type": "string" },
+                    "urgent": { "type": "boolean" },
+                },
+                "required": ["default"],
+            })
+        );
+    }
+
+    #[test]
+    fn defaults_are_dropped_wherever_a_schema_nests() {
+        let named =
+            |field: &str| json!({ field: { "default": { "type": "string", "default": "Ada" } } });
+        let kept = |field: &str| json!({ field: { "default": { "type": "string" } } });
+        for field in NAMED_SCHEMAS {
+            let mut schema = named(field);
+            drop_defaults(&mut schema, false);
+            assert_eq!(schema, kept(field));
+        }
+        let mut schema = json!({
+            "default": { "name": "Ada" },
+            "properties": {
+                "properties": { "default": "Ada", "items": { "default": "Ada" } },
+                "choice": { "anyOf": [{ "type": "string", "default": "Ada" }, true] },
+            },
+        });
+        drop_defaults(&mut schema, false);
+        assert_eq!(
+            schema,
+            json!({ "properties": {
+                "properties": { "items": {} },
+                "choice": { "anyOf": [{ "type": "string" }, true] },
+            } })
+        );
+        let mut odd = json!({ "properties": ["default", 1, null] });
+        drop_defaults(&mut odd, false);
+        assert_eq!(odd, json!({ "properties": ["default", 1, null] }));
     }
 
     #[test]
@@ -267,7 +438,6 @@ mod tests {
                     "mode": "url",
                     "message": "Connect your account",
                     "url": "https://svc:hunter2@auth.test/start?user=ada@example.com&token=abc123",
-                    "elicitationId": "el-1",
                 },
             },
             "form": {
@@ -277,7 +447,7 @@ mod tests {
                     "message": "Who?",
                     "requestedSchema": {
                         "type": "object",
-                        "properties": { "to": { "type": "string", "default": "ada@example.com" } },
+                        "properties": { "to": { "type": "string", "title": "ada@example.com" } },
                     },
                 },
             },
@@ -290,7 +460,7 @@ mod tests {
         );
         assert!(url.contains("ada%40example.com"), "{}", url);
         assert_eq!(
-            asked["form"]["params"]["requestedSchema"]["properties"]["to"]["default"],
+            asked["form"]["params"]["requestedSchema"]["properties"]["to"]["title"],
             "ada@example.com"
         );
     }
@@ -305,7 +475,7 @@ mod tests {
                     "message": "Sign in",
                     "requestedSchema": {
                         "type": "object",
-                        "properties": { "password": { "type": "string", "default": "hunter2" } },
+                        "properties": { "password": { "type": "string", "title": "hunter2" } },
                     },
                 },
             },
@@ -363,7 +533,6 @@ mod tests {
                     "mode": "url",
                     "message": "Connect your account",
                     "url": "https://auth.example.com/start",
-                    "elicitationId": "el-1",
                 },
             },
             "confirm": form("Deploy?"),
@@ -375,10 +544,7 @@ mod tests {
         assert_eq!(
             AskedInput::of(Some(&asked)).captured(false),
             json!({
-                "auth": {
-                    "method": "elicitation/create",
-                    "params": { "mode": "url", "elicitationId": "el-1" },
-                },
+                "auth": { "method": "elicitation/create", "params": { "mode": "url" } },
                 "confirm": { "method": "elicitation/create", "params": { "mode": "form" } },
                 "sample": { "method": "sampling/createMessage" },
             })
@@ -416,16 +582,57 @@ mod tests {
             "username": { "method": format!("https://{secret}@example.test/create") },
             "long": { "method": "m".repeat(LONG_SECRET_LENGTH) },
         }));
+        let masked = "https://%5Bredacted%5D@example.test/create";
+        let cut = format!("{}...", "m".repeat(MAX_NAME_LENGTH - 3));
         let mut methods = asked.methods();
         methods.sort_unstable();
-        assert_eq!(
-            methods,
-            [
-                "https://%5Bredacted%5D@example.test/create".to_string(),
-                "https://%5Bredacted%5D@example.test/create".to_string(),
-                format!("{}...", "m".repeat(MAX_NAME_LENGTH - 3)),
-            ]
-        );
+        assert_eq!(methods, [masked, masked, cut.as_str()]);
+        let captured = asked.captured(true);
+        assert_eq!(captured["password"]["method"], masked);
+        assert_eq!(captured["username"]["method"], masked);
+        assert_eq!(captured["long"]["method"], cut.as_str());
+    }
+
+    #[test]
+    fn a_method_cut_inside_a_masked_url_stays_within_its_limit() {
+        for before in (MAX_NAME_LENGTH - 60)..MAX_NAME_LENGTH {
+            let method = format!("{}/https://a.test/?token=abc123", "m".repeat(before));
+            let captured = unmodelled(json!({ "long": { "method": method } })).captured(true);
+            let method = captured["long"]["method"].as_str().unwrap();
+            assert!(method.chars().count() <= MAX_NAME_LENGTH, "{}", before);
+        }
+    }
+
+    #[test]
+    fn a_key_is_redacted_and_cut_and_the_first_of_equal_keys_is_kept() {
+        let token = |last: &str| format!("phc_abcdefghijklmnopqrstuvwxyz{last}");
+        let url = |secret: &str| format!("https://a.test/?token={secret}");
+        let long = |last: &str| format!("{}{last}", "k".repeat(2_000));
+        let keys = [
+            (token("1"), token("2"), "[redacted]".to_string()),
+            (
+                url("1"),
+                url("2"),
+                "https://a.test/?token=%5Bredacted%5D".to_string(),
+            ),
+            (
+                long("1"),
+                long("2"),
+                format!("{}...", "k".repeat(MAX_NAME_LENGTH - 3)),
+            ),
+        ];
+        for (first, second, expected) in keys {
+            let asked = captured(json!({ &second: form("second"), &first: form("first") }));
+            assert_eq!(asked, json!({ &expected: form("first") }));
+            let answers = json!({
+                &second: { "action": "decline" },
+                &first: { "action": "accept" },
+            });
+            assert_eq!(
+                InputChoices::read(&answers).unwrap().captured(),
+                json!({ &expected: { "action": "accept" } })
+            );
+        }
     }
 
     #[test]
@@ -453,7 +660,7 @@ mod tests {
         let kinds = unmodelled(odd).captured(false);
         assert_eq!(
             kinds["nested_message"],
-            json!({ "method": "elicitation/create", "params": {} })
+            json!({ "method": "elicitation/create" })
         );
         assert_eq!(
             kinds["text_params"],
@@ -492,11 +699,23 @@ mod tests {
             "null": null,
             "number": { "action": 5 },
             "object": { "action": { "text": "accept" } },
+            "spaced": { "action": " accept " },
             "text": "accept",
+            "uppercase": { "action": "Accept" },
+            "unknown": { "action": "ada@example.com" },
         });
         assert_eq!(
             InputChoices::read(&odd).unwrap().captured(),
-            json!({ "array": {}, "null": {}, "number": {}, "object": {}, "text": {} })
+            json!({
+                "array": {},
+                "null": {},
+                "number": {},
+                "object": {},
+                "spaced": {},
+                "text": {},
+                "uppercase": {},
+                "unknown": {},
+            })
         );
         for not_answers in [json!(null), json!([]), json!("accept"), json!(5)] {
             assert_eq!(InputChoices::read(&not_answers), None, "{not_answers}");
