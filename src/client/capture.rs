@@ -18,7 +18,7 @@ use crate::capture_event::{
     EventResult, EventStatus,
 };
 use crate::endpoints::Endpoint;
-use crate::error::Error;
+use crate::error::{is_missing_tls, request_error_message, Error};
 use crate::event::Event;
 
 // ---------------------------------------------------------------------------
@@ -70,7 +70,7 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+pub(super) fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     let mut w = CountingWriter(0);
     // Serialization of an already-built `CaptureEvent` cannot fail short of an
     // allocation error; a failure here would also fail at send time, where it
@@ -395,46 +395,49 @@ pub(crate) fn count_results(resp: &CaptureResponse) -> HashMap<(String, Option<S
 }
 
 /// O(n) consuming pass: records terminal results, returns only retry events.
-/// Events absent from `results` are silently dropped.
+/// Events absent from `results` count as delivered.
 ///
 /// When a result carries `duplicates_dropped: n`, the first event with that
 /// uuid takes the result and the next `n` copies are terminal drops: neither
 /// resent nor recorded, and counted through the first copy's entry. A kept copy
 /// that is retried carries the count to its final result.
-pub(crate) fn process_batch_response(
-    pending: Vec<CaptureEvent>,
+pub(crate) fn process_batch_response<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
+    pending: Vec<T>,
     results: &HashMap<Uuid, EventResult>,
     final_results: &mut HashMap<Uuid, EventResult>,
     is_final_attempt: bool,
-) -> Vec<CaptureEvent> {
+) -> Vec<T> {
     let mut next = Vec::new();
     // `HashMap::new` does not allocate, so batches without duplicates pay nothing.
     let mut copies_seen: HashMap<Uuid, u32> = HashMap::new();
     for mut v1 in pending {
-        let Some(r) = results.get(&v1.uuid) else {
+        let uuid = v1.as_ref().uuid;
+        let Some(r) = results.get(&uuid) else {
             continue;
         };
         if let Some(dropped) = r.duplicates_dropped {
-            let seen = copies_seen.entry(v1.uuid).or_insert(0);
+            let seen = copies_seen.entry(uuid).or_insert(0);
             *seen = seen.saturating_add(1);
             if (1..=dropped).contains(&(*seen - 1)) {
                 continue;
             }
         }
         if r.result == EventStatus::Retry && !is_final_attempt {
-            v1.dropped_copies = v1
+            let wire = v1.as_mut();
+            wire.dropped_copies = wire
                 .dropped_copies
                 .saturating_add(r.duplicates_dropped.unwrap_or(0));
             next.push(v1);
         } else {
             let mut result = r.clone();
-            if v1.dropped_copies > 0 {
+            if v1.as_ref().dropped_copies > 0 {
                 result.duplicates_dropped = Some(
-                    v1.dropped_copies
+                    v1.as_ref()
+                        .dropped_copies
                         .saturating_add(result.duplicates_dropped.unwrap_or(0)),
                 );
             }
-            final_results.insert(v1.uuid, result);
+            final_results.insert(uuid, result);
         }
     }
     next
@@ -448,9 +451,27 @@ pub(crate) fn after_transport_error(
     opts: &ClientOptions,
     request_id: &Uuid,
     attempt: u32,
-    err_msg: String,
+    err: &reqwest::Error,
 ) -> Step {
-    if attempt >= opts.max_capture_attempts {
+    let is_final = attempt >= opts.max_capture_attempts || is_missing_tls(err);
+    transport_error_step(
+        opts,
+        request_id,
+        attempt,
+        request_error_message(err),
+        is_final,
+    )
+}
+
+/// [`after_transport_error`] for a caller that decides which attempt is final.
+pub(crate) fn transport_error_step(
+    opts: &ClientOptions,
+    request_id: &Uuid,
+    attempt: u32,
+    err_msg: String,
+    is_final: bool,
+) -> Step {
+    if is_final {
         return Step::Fail(Error::Connection(err_msg));
     }
     debug!(
@@ -473,6 +494,33 @@ pub(crate) fn after_response(
     pending: &mut Vec<CaptureEvent>,
     final_results: &mut HashMap<Uuid, EventResult>,
 ) -> Step {
+    let is_final = attempt >= opts.max_capture_attempts;
+    response_step(
+        opts,
+        request_id,
+        attempt,
+        status,
+        retry_after,
+        body,
+        pending,
+        final_results,
+        is_final,
+    )
+}
+
+/// [`after_response`] for a caller that decides which attempt is final.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn response_step<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
+    opts: &ClientOptions,
+    request_id: &Uuid,
+    attempt: u32,
+    status: u16,
+    retry_after: Option<Duration>,
+    body: &str,
+    pending: &mut Vec<T>,
+    final_results: &mut HashMap<Uuid, EventResult>,
+    is_final: bool,
+) -> Step {
     // The backend sends exactly 200 today; accept the whole 2xx class so a
     // future 201/202 isn't misclassified as a connection error.
     if (200..=299).contains(&status) {
@@ -491,7 +539,6 @@ pub(crate) fn after_response(
             );
         }
 
-        let is_final = attempt >= opts.max_capture_attempts;
         let next = process_batch_response(
             std::mem::take(pending),
             &batch_resp.results,
@@ -519,7 +566,7 @@ pub(crate) fn after_response(
             "Capture request failed, will retry"
         );
 
-        if attempt >= opts.max_capture_attempts {
+        if is_final {
             Step::Fail(terminal_response_error(status, body))
         } else {
             Step::Backoff(capture_backoff_duration(opts, attempt, retry_after))
@@ -1134,7 +1181,7 @@ mod tests {
                 &opts,
                 &rid,
                 attempt,
-                "timeout".into(),
+                &request_error(),
             ));
             assert!(
                 (base * 3 / 4..=base * 5 / 4).contains(&wait),
@@ -1145,7 +1192,7 @@ mod tests {
             );
         }
         let waits: Vec<u64> = (0..50)
-            .map(|_| ms(after_transport_error(&opts, &rid, 3, "timeout".into())))
+            .map(|_| ms(after_transport_error(&opts, &rid, 3, &request_error())))
             .collect();
         assert!(
             waits.iter().any(|w| *w != waits[0]),
@@ -1176,11 +1223,19 @@ mod tests {
 
     // -- after_transport_error -----------------------------------------------
 
+    /// A transport error that is not caused by a missing TLS backend.
+    fn request_error() -> reqwest::Error {
+        reqwest::blocking::Client::new()
+            .get("ftp://example.com")
+            .send()
+            .unwrap_err()
+    }
+
     #[test]
     fn after_transport_error_fails_at_max() {
         let opts = test_opts();
         let rid = Uuid::now_v7();
-        let step = after_transport_error(&opts, &rid, 3, "timeout".into());
+        let step = after_transport_error(&opts, &rid, 3, &request_error());
         assert!(matches!(step, Step::Fail(Error::Connection(_))));
     }
 
@@ -1188,8 +1243,26 @@ mod tests {
     fn after_transport_error_backs_off_below_max() {
         let opts = test_opts();
         let rid = Uuid::now_v7();
-        let step = after_transport_error(&opts, &rid, 1, "timeout".into());
+        let step = after_transport_error(&opts, &rid, 1, &request_error());
         assert!(matches!(step, Step::Backoff(_)));
+    }
+
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
+    #[test]
+    fn after_transport_error_fails_at_once_without_tls() {
+        let err = crate::error::missing_tls_error();
+        let opts = test_opts();
+        let rid = Uuid::now_v7();
+
+        let step = after_transport_error(&opts, &rid, 1, &err);
+
+        match step {
+            Step::Fail(Error::Connection(msg)) => assert!(msg.contains("`tls`"), "{}", msg),
+            other => panic!(
+                "expected an immediate failure naming the tls feature, got {:?}",
+                other
+            ),
+        }
     }
 
     // -- after_response ------------------------------------------------------

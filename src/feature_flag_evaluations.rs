@@ -16,16 +16,18 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::feature_flags::FlagValue;
+use crate::feature_flags::{FlagValue, UnresolvedFlagReason};
 
 /// One evaluated flag inside a [`FeatureFlagEvaluations`] snapshot.
 ///
 /// Carries everything needed to emit a fully-detailed `$feature_flag_called`
 /// event without a follow-up network call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EvaluatedFlagRecord {
     pub enabled: bool,
     pub variant: Option<String>,
+    // A cached JSON null is a present payload, distinct from no payload.
+    #[serde(with = "cached_payload")]
     pub payload: Option<Value>,
     pub id: Option<u64>,
     pub version: Option<u32>,
@@ -41,6 +43,31 @@ pub(crate) struct EvaluatedFlagRecord {
     /// the value tied to this flag's evaluation, never a later read of shared
     /// mutable client state.
     pub minimal_flag_called_events: bool,
+}
+
+// Private cache encoding: an empty array means absent, a singleton preserves
+// every JSON value (including null). Public getters still expose Option<Value>.
+mod cached_payload {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub(super) fn serialize<S: Serializer>(
+        payload: &Option<Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        payload.as_slice().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Value>, D::Error> {
+        let mut values = Vec::<Value>::deserialize(deserializer)?;
+        match values.len() {
+            0 => Ok(None),
+            1 => Ok(values.pop()),
+            _ => Err(serde::de::Error::custom("Invalid cached flag payload")),
+        }
+    }
 }
 
 /// Parameters dispatched to [`FeatureFlagEvaluationsHost::capture_flag_called_event_if_needed`]
@@ -103,6 +130,11 @@ pub struct EvaluateFlagsOptions {
     /// network call, [`only`](FeatureFlagEvaluations::only) trims which flags
     /// get attached to a captured event after evaluation.
     pub flag_keys: Option<Vec<String>>,
+    /// Device ID for flags that bucket on the device instead of the distinct
+    /// ID. When `None` or empty, local evaluation reads a non-empty string
+    /// `$device_id` person property instead. Only an explicit value is sent to
+    /// `/flags`, as the top-level `device_id`.
+    pub device_id: Option<String>,
 }
 
 /// A snapshot of evaluated feature flags for one `distinct_id`.
@@ -119,6 +151,7 @@ pub struct FeatureFlagEvaluations {
     host: Arc<dyn FeatureFlagEvaluationsHost>,
     distinct_id: String,
     flags: HashMap<String, EvaluatedFlagRecord>,
+    unresolved: HashMap<String, UnresolvedFlagReason>,
     groups: HashMap<String, String>,
     disable_geoip: Option<bool>,
     request_id: Option<String>,
@@ -146,6 +179,7 @@ impl FeatureFlagEvaluations {
             host,
             distinct_id,
             flags,
+            unresolved: HashMap::new(),
             groups,
             disable_geoip,
             request_id,
@@ -155,6 +189,17 @@ impl FeatureFlagEvaluations {
             accessed: Mutex::new(HashSet::new()),
             request_context: crate::RequestContext::current().unwrap_or_default(),
         }
+    }
+
+    /// Attach the flags local evaluation left without a value. Keys that hold a
+    /// value are ignored.
+    pub(crate) fn with_unresolved(
+        mut self,
+        mut unresolved: HashMap<String, UnresolvedFlagReason>,
+    ) -> Self {
+        unresolved.retain(|key, _| !self.flags.contains_key(key));
+        self.unresolved = unresolved;
+        self
     }
 
     /// Construct an empty snapshot used when evaluation is skipped.
@@ -223,6 +268,28 @@ impl FeatureFlagEvaluations {
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
         self.flags.keys().cloned().collect()
+    }
+
+    /// Flags that have a loaded local definition but no value, each with the
+    /// reason local evaluation couldn't resolve it.
+    ///
+    /// A flag is listed when it was in the requested keys (or every loaded
+    /// flag, without [`EvaluateFlagsOptions::flag_keys`]), local evaluation was
+    /// inconclusive, and no remote `/flags` value filled the gap, for example
+    /// with [`EvaluateFlagsOptions::only_evaluate_locally`]. A key without a
+    /// local definition is never listed.
+    ///
+    /// Listed flags are not in [`keys`](Self::keys) and don't change any
+    /// accessor's result. Reading one with [`is_enabled`](Self::is_enabled) or
+    /// [`get_flag`](Self::get_flag) reports `local_evaluation_inconclusive`
+    /// instead of `flag_missing`.
+    ///
+    /// Reading this map makes no request, doesn't count as an access and fires
+    /// no event. Snapshots returned by [`only`](Self::only) and
+    /// [`only_accessed`](Self::only_accessed) have no entries.
+    #[must_use]
+    pub fn unresolved_flags(&self) -> &HashMap<String, UnresolvedFlagReason> {
+        &self.unresolved
     }
 
     /// A clone of the snapshot containing only flags whose values were read via
@@ -301,6 +368,7 @@ impl FeatureFlagEvaluations {
             host: Arc::clone(&self.host),
             distinct_id: self.distinct_id.clone(),
             flags,
+            unresolved: HashMap::new(),
             groups: self.groups.clone(),
             disable_geoip: self.disable_geoip,
             request_id: self.request_id.clone(),
@@ -326,7 +394,18 @@ impl FeatureFlagEvaluations {
 
         let flag = self.flags.get(key);
         let response = flag.map(flag_value_for);
-        let properties = self.build_called_event_properties(key, flag, &response);
+        let properties = flag_called_properties(
+            key,
+            flag,
+            &response,
+            self.request_id.as_deref(),
+            self.evaluated_at,
+            self.errors_while_computing,
+            self.quota_limited,
+            self.unresolved
+                .contains_key(key)
+                .then_some("local_evaluation_inconclusive"),
+        );
 
         // Minimize iff the gate pinned on this flag's record is on AND the flag
         // is known to have no linked experiment. Any missing signal (gate off,
@@ -347,83 +426,90 @@ impl FeatureFlagEvaluations {
                 context: self.request_context.clone(),
             });
     }
+}
 
-    fn build_called_event_properties(
-        &self,
-        key: &str,
-        flag: Option<&EvaluatedFlagRecord>,
-        response: &Option<FlagValue>,
-    ) -> HashMap<String, Value> {
-        let mut props: HashMap<String, Value> = HashMap::new();
-        props.insert("$feature_flag".into(), json!(key));
-        let response_json = match response {
-            Some(v) => flag_value_to_json(v),
-            None => Value::Null,
-        };
-        props.insert("$feature_flag_response".into(), response_json.clone());
-        props.insert(format!("$feature/{key}"), response_json);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn flag_called_properties(
+    key: &str,
+    flag: Option<&EvaluatedFlagRecord>,
+    response: &Option<FlagValue>,
+    request_id: Option<&str>,
+    evaluated_at: Option<i64>,
+    errors_while_computing: bool,
+    quota_limited: bool,
+    per_flag_error: Option<&str>,
+) -> HashMap<String, Value> {
+    let mut props: HashMap<String, Value> = HashMap::new();
+    props.insert("$feature_flag".into(), json!(key));
+    let response_json = match response {
+        Some(v) => flag_value_to_json(v),
+        None => Value::Null,
+    };
+    props.insert("$feature_flag_response".into(), response_json.clone());
+    props.insert(format!("$feature/{key}"), response_json);
 
-        let locally_evaluated = flag.is_some_and(|f| f.locally_evaluated);
-        props.insert("locally_evaluated".into(), json!(locally_evaluated));
+    let locally_evaluated = flag.is_some_and(|f| f.locally_evaluated);
+    props.insert("locally_evaluated".into(), json!(locally_evaluated));
 
-        // Record the server's experiment signal when known, so minimization's
-        // impact can be segmented by it. Omitted entirely when unknown (never
-        // fabricated as `false`).
-        if let Some(has_experiment) = flag.and_then(|f| f.has_experiment) {
-            props.insert("$feature_flag_has_experiment".into(), json!(has_experiment));
-        }
-
-        if let Some(flag) = flag {
-            if let Some(payload) = &flag.payload {
-                props.insert("$feature_flag_payload".into(), payload.clone());
-            }
-            if let Some(id) = flag.id {
-                if id != 0 {
-                    props.insert("$feature_flag_id".into(), json!(id));
-                }
-            }
-            if let Some(version) = flag.version {
-                if version != 0 {
-                    props.insert("$feature_flag_version".into(), json!(version));
-                }
-            }
-            if let Some(reason) = &flag.reason {
-                if !reason.is_empty() {
-                    props.insert("$feature_flag_reason".into(), json!(reason));
-                }
-            }
-        }
-
-        if let Some(request_id) = &self.request_id {
-            props.insert("$feature_flag_request_id".into(), json!(request_id));
-        }
-
-        if !locally_evaluated {
-            if let Some(evaluated_at) = self.evaluated_at {
-                props.insert("$feature_flag_evaluated_at".into(), json!(evaluated_at));
-            }
-        }
-
-        // Comma-joined `$feature_flag_error` matching the single-flag path's
-        // granularity: response-level errors (errors-while-computing,
-        // quota-limited) combine with per-flag errors (flag-missing) so
-        // consumers can filter by type.
-        let mut errors: Vec<&str> = Vec::new();
-        if self.errors_while_computing {
-            errors.push("errors_while_computing_flags");
-        }
-        if self.quota_limited {
-            errors.push("quota_limited");
-        }
-        if flag.is_none() {
-            errors.push("flag_missing");
-        }
-        if !errors.is_empty() {
-            props.insert("$feature_flag_error".into(), json!(errors.join(",")));
-        }
-
-        props
+    // Record the server's experiment signal when known, so minimization's
+    // impact can be segmented by it. Omitted entirely when unknown (never
+    // fabricated as `false`).
+    if let Some(has_experiment) = flag.and_then(|f| f.has_experiment) {
+        props.insert("$feature_flag_has_experiment".into(), json!(has_experiment));
     }
+
+    if let Some(flag) = flag {
+        if let Some(payload) = &flag.payload {
+            props.insert("$feature_flag_payload".into(), payload.clone());
+        }
+        if let Some(id) = flag.id {
+            if id != 0 {
+                props.insert("$feature_flag_id".into(), json!(id));
+            }
+        }
+        if let Some(version) = flag.version {
+            if version != 0 {
+                props.insert("$feature_flag_version".into(), json!(version));
+            }
+        }
+        if let Some(reason) = &flag.reason {
+            if !reason.is_empty() {
+                props.insert("$feature_flag_reason".into(), json!(reason));
+            }
+        }
+    }
+
+    if let Some(request_id) = request_id {
+        props.insert("$feature_flag_request_id".into(), json!(request_id));
+    }
+
+    if !locally_evaluated {
+        if let Some(evaluated_at) = evaluated_at {
+            props.insert("$feature_flag_evaluated_at".into(), json!(evaluated_at));
+        }
+    }
+
+    // Comma-joined `$feature_flag_error` matching the single-flag path's
+    // granularity: response-level errors (errors-while-computing,
+    // quota-limited) combine with per-flag errors (local-evaluation-inconclusive,
+    // evaluation-failed, or flag-missing) so consumers can filter by type.
+    let mut errors: Vec<&str> = Vec::new();
+    if errors_while_computing {
+        errors.push("errors_while_computing_flags");
+    }
+    if quota_limited {
+        errors.push("quota_limited");
+    }
+    if let Some(error) = per_flag_error {
+        errors.push(error);
+    } else if flag.is_none() {
+        errors.push("flag_missing");
+    }
+    if !errors.is_empty() {
+        props.insert("$feature_flag_error".into(), json!(errors.join(",")));
+    }
+
+    props
 }
 
 impl std::fmt::Debug for FeatureFlagEvaluations {
@@ -431,6 +517,7 @@ impl std::fmt::Debug for FeatureFlagEvaluations {
         f.debug_struct("FeatureFlagEvaluations")
             .field("distinct_id", &self.distinct_id)
             .field("flags", &self.flags)
+            .field("unresolved", &self.unresolved)
             .field("groups", &self.groups)
             .field("disable_geoip", &self.disable_geoip)
             .field("request_id", &self.request_id)
@@ -441,7 +528,7 @@ impl std::fmt::Debug for FeatureFlagEvaluations {
     }
 }
 
-fn flag_value_for(flag: &EvaluatedFlagRecord) -> FlagValue {
+pub(crate) fn flag_value_for(flag: &EvaluatedFlagRecord) -> FlagValue {
     if !flag.enabled {
         FlagValue::Boolean(false)
     } else if let Some(variant) = &flag.variant {
@@ -915,5 +1002,63 @@ mod tests {
         assert_eq!(props.get("$feature/gamma"), Some(&json!(true)));
         let active = props.get("$active_feature_flags").unwrap();
         assert_eq!(active, &json!(["alpha", "gamma"]));
+    }
+
+    #[test]
+    fn unresolved_flags_report_inconclusive_without_changing_reads() {
+        let host = Arc::new(RecordingHost::default());
+        let snap = build(
+            Arc::clone(&host) as Arc<dyn FeatureFlagEvaluationsHost>,
+            "u1",
+        )
+        .with_unresolved(HashMap::from([
+            (
+                "checkout".to_string(),
+                UnresolvedFlagReason::ExperienceContinuity,
+            ),
+            ("alpha".to_string(), UnresolvedFlagReason::MissingContext),
+        ]));
+
+        assert_eq!(
+            snap.unresolved_flags(),
+            &HashMap::from([(
+                "checkout".to_string(),
+                UnresolvedFlagReason::ExperienceContinuity
+            )])
+        );
+        assert!(host.captured.lock().unwrap().is_empty());
+        assert!(snap.only_accessed().keys().is_empty());
+        assert!(!snap.keys().contains(&"checkout".to_string()));
+        assert!(!snap.event_properties().contains_key("$feature/checkout"));
+
+        assert!(!snap.is_enabled("checkout"));
+        assert!(snap.get_flag("typo").is_none());
+        let captured = host.captured.lock().unwrap();
+        assert_eq!(
+            captured[0].properties.get("$feature_flag_error"),
+            Some(&json!("local_evaluation_inconclusive"))
+        );
+        assert_eq!(
+            captured[1].properties.get("$feature_flag_error"),
+            Some(&json!("flag_missing"))
+        );
+    }
+
+    #[test]
+    fn filtered_snapshots_carry_no_unresolved_flags() {
+        let host = Arc::new(RecordingHost::default());
+        let snap = build(host as Arc<dyn FeatureFlagEvaluationsHost>, "u1").with_unresolved(
+            HashMap::from([(
+                "checkout".to_string(),
+                UnresolvedFlagReason::ExperienceContinuity,
+            )]),
+        );
+        let _ = snap.is_enabled("checkout");
+
+        assert!(snap
+            .only(&["alpha", "checkout"])
+            .unresolved_flags()
+            .is_empty());
+        assert!(snap.only_accessed().unresolved_flags().is_empty());
     }
 }

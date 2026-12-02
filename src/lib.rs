@@ -152,6 +152,8 @@ pub mod mcp;
 // Public interface - any change to this is breaking!
 // Client
 pub use client::client;
+#[cfg(feature = "stateful")]
+pub use client::stateful;
 pub use client::BeforeSendHook;
 pub use client::CaptureCompression;
 pub use client::CaptureSummary;
@@ -159,7 +161,10 @@ pub use client::Client;
 pub use client::ClientOptions;
 pub use client::ClientOptionsBuilder;
 pub use client::ClientOptionsBuilderError;
-pub use client::{CaptureFailure, FlagsFailure, LocalEvaluationFailure, PostHogError};
+pub use client::{
+    CaptureFailure, FlagsFailure, LocalEvaluationFailure, PostHogError, StorageError,
+    StorageFailure, StorageOperation,
+};
 
 // Endpoints
 pub use endpoints::{
@@ -195,7 +200,7 @@ pub use feature_flags::{
     match_feature_flag, match_feature_flag_with_context, match_property_with_context,
     CohortDefinition, EvaluationContext, FeatureFlag, FeatureFlagCondition, FeatureFlagFilters,
     FeatureFlagsResponse, FlagDetail, FlagMetadata, FlagReason, FlagValue, InconclusiveMatchError,
-    MultivariateFilter, MultivariateVariant, Property,
+    MultivariateFilter, MultivariateVariant, Property, UnresolvedFlagReason,
 };
 
 // Local Evaluation

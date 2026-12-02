@@ -39,6 +39,39 @@ use crate::endpoints::Endpoint;
 use crate::error::Error;
 use crate::Event;
 
+#[cfg(feature = "stateful")]
+#[path = "transport_delivery.rs"]
+mod delivery;
+#[cfg(feature = "stateful")]
+#[path = "transport_flags.rs"]
+pub(super) mod flags;
+#[cfg(feature = "stateful")]
+#[path = "transport_inbox.rs"]
+mod inbox;
+#[cfg(feature = "stateful")]
+#[path = "transport_queue.rs"]
+mod queue;
+#[cfg(feature = "stateful")]
+#[path = "transport_remote_config.rs"]
+pub(super) mod remote_config;
+#[cfg(feature = "session-replay")]
+#[path = "transport_replay.rs"]
+pub(super) mod replay;
+#[cfg(feature = "stateful")]
+#[path = "transport_requests.rs"]
+mod requests;
+#[cfg(all(test, feature = "stateful"))]
+#[path = "transport_startup_tests.rs"]
+mod startup_tests;
+#[cfg(feature = "stateful")]
+#[path = "transport_table.rs"]
+mod table;
+#[cfg(feature = "stateful")]
+use delivery::Delivery;
+#[cfg(feature = "stateful")]
+#[allow(unused_imports)] // Used by the stateful client layered above.
+pub(crate) use delivery::{Admission, StartupFailure};
+
 /// Messages sent from producers (`capture`/`flush`/`shutdown`) to the worker.
 pub(crate) enum Control {
     // Boxed so the channel node isn't sized to a whole Event on every flush/
@@ -63,6 +96,48 @@ pub(crate) enum Control {
     /// due, so interval and backoff timing can be driven without real sleeps.
     #[cfg(test)]
     Tick(Completion),
+    /// Stateful delivery: events are waiting in the inbox.
+    #[cfg(feature = "stateful")]
+    QueueWake,
+    /// Stateful delivery: a flush covering every event admitted at or below
+    /// `through`, the queue position when it was requested.
+    #[cfg(feature = "stateful")]
+    QueueFlush {
+        completion: Completion,
+        through: u64,
+    },
+    /// Stateful delivery: the executor finished a request.
+    #[cfg(feature = "stateful")]
+    Sent(Box<queue::Sent>),
+    /// Stateful feature flags: run the slot's pending request. Only the
+    /// request worker receives it.
+    #[cfg(feature = "stateful")]
+    Flags(Arc<flags::Slot>),
+    /// Test-only: signal once the request worker reaches this point.
+    #[cfg(all(test, feature = "stateful"))]
+    RequestBarrier(mpsc::Sender<()>),
+    /// Stateful remote configuration: load it. Only the request worker
+    /// receives it.
+    #[cfg(feature = "stateful")]
+    RemoteConfig(remote_config::Task),
+    /// Session replay: an encoded screenshot. Only the replay lane receives
+    /// these three.
+    #[cfg(feature = "session-replay")]
+    ReplayFrame(Box<super::stateful::replay::EncodedFrame>),
+    #[cfg(feature = "session-replay")]
+    ReplayFailure(&'static str),
+    #[cfg(feature = "session-replay")]
+    ReplayShutdownAbandoned,
+}
+
+/// Whether the thread held in `handle` has finished, or was already joined.
+#[cfg(feature = "stateful")]
+pub(crate) fn finished(handle: &Mutex<Option<JoinHandle<()>>>) -> bool {
+    handle
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map_or(true, JoinHandle::is_finished)
 }
 
 /// Completion signal handed to the worker so the caller can wait for a flush or
@@ -72,11 +147,47 @@ pub(crate) enum Completion {
     Blocking(mpsc::Sender<()>),
     #[cfg(feature = "async-client")]
     Async(tokio::sync::oneshot::Sender<()>),
+    /// One of several workers that must all finish, such as event delivery
+    /// and session replay for one flush.
+    #[cfg(feature = "session-replay")]
+    Shared(Arc<SharedCompletion>),
+}
+
+/// Signals its completion once every part has signalled. A part dropped
+/// without signalling drops the completion with the last part, which the
+/// caller sees as delivery being unavailable rather than a hang.
+#[cfg(feature = "session-replay")]
+pub(crate) struct SharedCompletion {
+    remaining: AtomicUsize,
+    completion: Mutex<Option<Completion>>,
+}
+
+#[cfg(feature = "session-replay")]
+impl SharedCompletion {
+    pub(crate) fn split(completion: Completion, parts: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicUsize::new(parts),
+            completion: Mutex::new(Some(completion)),
+        })
+    }
 }
 
 impl Completion {
     fn signal(self) {
         match self {
+            #[cfg(feature = "session-replay")]
+            Completion::Shared(shared) => {
+                if shared.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let completion = shared
+                        .completion
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take();
+                    if let Some(completion) = completion {
+                        completion.signal();
+                    }
+                }
+            }
             Completion::Blocking(tx) => {
                 let _ = tx.send(());
             }
@@ -98,7 +209,7 @@ pub(crate) trait Clock: Send + Sync + 'static {
     fn now_utc(&self) -> DateTime<Utc>;
 }
 
-struct SystemClock;
+pub(crate) struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
@@ -115,8 +226,9 @@ pub(crate) struct TransportHandle {
     tx: mpsc::Sender<Control>,
     /// Pending `Capture` events not yet pulled by the worker. Gates the bounded queue.
     len: Arc<AtomicUsize>,
-    /// Set once `shutdown`/`Drop` begins; blocks further enqueue and control sends.
-    closed: AtomicBool,
+    /// Set once `shutdown`/`Drop` begins; blocks further enqueue and control
+    /// sends. Shared with the stateful request worker.
+    closed: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
     /// Latches the single "queue full" warning so a full queue doesn't spam logs.
     full_warned: AtomicBool,
@@ -128,6 +240,10 @@ pub(crate) struct TransportHandle {
     /// The worker thread's id, so teardown and the panic hook can avoid waiting
     /// for or joining this client's own worker.
     worker_id: Option<std::thread::ThreadId>,
+    /// Present for a stateful client's delivery queue, whose worker is the
+    /// coordinator.
+    #[cfg(feature = "stateful")]
+    delivery: Option<Delivery>,
 }
 
 /// Name of the analytics worker thread (aids debugging). The panic hook detects
@@ -219,7 +335,7 @@ impl LaneConfig {
 /// Upper bound on a blocking-flush / shutdown timeout, so an absurd value can't
 /// overflow the `now + timeout` deadlines (worker drain) or the `recv_timeout`
 /// bound on `flush_blocking_timeout`.
-const MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(86_400);
+pub(crate) const MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(86_400);
 
 impl TransportHandle {
     /// Spawn the analytics worker with the real system clock.
@@ -257,13 +373,15 @@ impl TransportHandle {
         Self {
             tx,
             len,
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(worker),
             full_warned: AtomicBool::new(false),
             max_queue_size,
             endpoint,
             clock,
             worker_id,
+            #[cfg(feature = "stateful")]
+            delivery: None,
         }
     }
 
@@ -285,6 +403,34 @@ impl TransportHandle {
         if self.try_reserve() {
             self.send_reserved(event);
         }
+    }
+
+    /// Reserves a queue slot for an event sent later, so a held event counts
+    /// against the queue bound like a queued one. False when the queue is full
+    /// (warning once) or the client is closed.
+    #[cfg(feature = "async-client")]
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    pub(crate) fn reserve_for_later(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && self.try_reserve()
+    }
+
+    /// Sends an event whose slot `reserve_for_later` took, or gives the slot
+    /// back if the client closed meanwhile.
+    #[cfg(feature = "async-client")]
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    pub(crate) fn send_later(&self, event: Event) {
+        if self.closed.load(Ordering::Acquire) {
+            dec_len(&self.len, 1);
+        } else {
+            self.send_reserved(event);
+        }
+    }
+
+    /// Gives back a slot `reserve_for_later` took for an event never sent.
+    #[cfg(feature = "async-client")]
+    #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
+    pub(crate) fn unreserve(&self) {
+        dec_len(&self.len, 1);
     }
 
     /// Like `enqueue`, but never logs — no full-queue `warn!`. The panic hook
@@ -366,6 +512,16 @@ impl TransportHandle {
     /// `drain_pending_completions`), and any it doesn't reach are dropped with the
     /// channel — which wakes the caller's wait with a recv error.
     pub(crate) fn send_control(&self, control: Control) -> bool {
+        #[cfg(feature = "stateful")]
+        let control = match (control, &self.delivery) {
+            (Control::Flush(completion) | Control::FlushCaptures(completion), Some(delivery)) => {
+                Control::QueueFlush {
+                    completion: delivery.split_flush(completion, Control::Flush),
+                    through: delivery.inbox.last_seq(),
+                }
+            }
+            (control, _) => control,
+        };
         self.tx.send(control).is_ok()
     }
 
@@ -384,7 +540,12 @@ impl TransportHandle {
     /// Mark closed. Returns `true` for the caller that won the transition (so
     /// shutdown is idempotent and only one caller drives teardown).
     pub(crate) fn begin_close(&self) -> bool {
-        !self.closed.swap(true, Ordering::AcqRel)
+        let first = !self.closed.swap(true, Ordering::AcqRel);
+        #[cfg(feature = "stateful")]
+        if let Some(delivery) = &self.delivery {
+            delivery.close_requests();
+        }
+        first
     }
 
     /// Synchronously close and join the worker for external callers. When called
@@ -403,6 +564,10 @@ impl TransportHandle {
     /// as this returns.
     pub(crate) fn request_shutdown(&self, completion: Completion) -> bool {
         if self.begin_close() {
+            #[cfg(feature = "stateful")]
+            if let Some(delivery) = &self.delivery {
+                delivery.select_deadline(self.clock.now() + delivery.drain_timeout);
+            }
             self.send_control(Control::Shutdown(completion))
         } else {
             false
@@ -448,13 +613,24 @@ impl TransportHandle {
         if let Some(handle) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = handle.join();
         }
+        #[cfg(feature = "stateful")]
+        if let Some(delivery) = &self.delivery {
+            delivery.join_executor();
+            delivery.join_requests();
+        }
     }
 
     /// Test helper: drive one worker cycle against the current (virtual) clock.
     #[cfg(test)]
-    fn tick(&self) {
+    pub(crate) fn tick(&self) {
         let (tx, rx) = mpsc::channel();
-        if self.send_control(Control::Tick(Completion::Blocking(tx))) {
+        let completion = Completion::Blocking(tx);
+        #[cfg(feature = "stateful")]
+        let completion = match &self.delivery {
+            Some(delivery) => delivery.split_flush(completion, Control::Tick),
+            None => completion,
+        };
+        if self.send_control(Control::Tick(completion)) {
             let _ = rx.recv();
         }
     }
@@ -489,7 +665,16 @@ impl TransportHandle {
     /// must not synchronously wait there; the panic hook also skips capturing to
     /// avoid a self-flush deadlock or recursive `before_send` panic.
     pub(crate) fn on_worker_thread(&self) -> bool {
-        self.worker_id == Some(std::thread::current().id())
+        let current = Some(std::thread::current().id());
+        #[cfg(feature = "stateful")]
+        if self
+            .delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.executor_id == current || delivery.on_request_worker())
+        {
+            return true;
+        }
+        self.worker_id == current
     }
 
     /// Test helper: flush + stop + join, mirroring the client's shutdown.
@@ -863,6 +1048,22 @@ fn run_worker(
                 drain_pending_completions(&rx, &pipeline.len);
                 return;
             }
+            #[cfg(feature = "stateful")]
+            Wake::Msg(Control::QueueFlush { completion, .. }) => completion.signal(),
+            #[cfg(feature = "stateful")]
+            Wake::Msg(Control::QueueWake | Control::Sent(_)) => {}
+            #[cfg(feature = "stateful")]
+            Wake::Msg(Control::Flags(_)) => unreachable!("request-worker-only flags"),
+            #[cfg(all(test, feature = "stateful"))]
+            Wake::Msg(Control::RequestBarrier(_)) => unreachable!("request-worker-only barrier"),
+            #[cfg(feature = "stateful")]
+            Wake::Msg(Control::RemoteConfig(_)) => unreachable!("request-worker-only config"),
+            #[cfg(feature = "session-replay")]
+            Wake::Msg(
+                Control::ReplayFrame(_)
+                | Control::ReplayFailure(_)
+                | Control::ReplayShutdownAbandoned,
+            ) => unreachable!("replay-lane-only control"),
             #[cfg(test)]
             Wake::Msg(Control::Tick(completion)) => {
                 // Defer the signal until after the shared servicing block below,
@@ -917,6 +1118,20 @@ fn drain_pending_completions(rx: &mpsc::Receiver<Control>, len: &AtomicUsize) {
             Control::Tick(c) => c.signal(),
             Control::Capture { .. } => dec_len(len, 1),
             Control::HistoricalBatch { events } => dec_len(len, events.len()),
+            #[cfg(feature = "stateful")]
+            Control::QueueFlush { completion, .. } => completion.signal(),
+            #[cfg(feature = "stateful")]
+            Control::QueueWake | Control::Sent(_) => {}
+            #[cfg(feature = "stateful")]
+            Control::Flags(slot) => slot.close(),
+            #[cfg(all(test, feature = "stateful"))]
+            Control::RequestBarrier(_) => {}
+            #[cfg(feature = "stateful")]
+            Control::RemoteConfig(_) => {}
+            #[cfg(feature = "session-replay")]
+            Control::ReplayFrame(_)
+            | Control::ReplayFailure(_)
+            | Control::ReplayShutdownAbandoned => {}
         }
     }
 }
@@ -1223,12 +1438,9 @@ impl Pipeline {
         let mut http_status: Option<u16> = None;
         let mut response_body: Option<String> = None;
         let step = match request.send() {
-            Err(e) => capture::after_transport_error(
-                &self.options,
-                &batch.request_id,
-                batch.attempt,
-                e.to_string(),
-            ),
+            Err(e) => {
+                capture::after_transport_error(&self.options, &batch.request_id, batch.attempt, &e)
+            }
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 http_status = Some(status);
@@ -1425,12 +1637,12 @@ mod tests {
     /// Test clock with manually advanced virtual time, so interval and backoff
     /// timing are exercised without real sleeps.
     #[derive(Clone)]
-    struct ManualClock {
+    pub(super) struct ManualClock {
         inner: Arc<Mutex<(Instant, DateTime<Utc>)>>,
     }
 
     impl ManualClock {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self::at(Utc::now())
         }
         fn at(wall: DateTime<Utc>) -> Self {
@@ -1438,7 +1650,7 @@ mod tests {
                 inner: Arc::new(Mutex::new((Instant::now(), wall))),
             }
         }
-        fn advance(&self, by: Duration) {
+        pub(super) fn advance(&self, by: Duration) {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.0 += by;
             g.1 += chrono::Duration::from_std(by).expect("test duration fits chrono");
@@ -1463,7 +1675,7 @@ mod tests {
         })
     }
 
-    fn options(base_url: String) -> ClientOptionsBuilder {
+    pub(super) fn options(base_url: String) -> ClientOptionsBuilder {
         let mut builder = ClientOptionsBuilder::default();
         builder
             .api_key("phc_test".to_string())
@@ -2561,8 +2773,8 @@ mod tests {
             event
         }
 
-        /// Serialized wire size of `event` as the worker will measure it. Sizes
-        /// are deterministic: the timestamp and uuid are fixed-width.
+        /// Serialized wire size of `event`. Set its timestamp before measuring
+        /// exact byte boundaries: wire timestamps have variable fractional precision.
         fn wire_total(event: &Event, builder: &mut ClientOptionsBuilder) -> usize {
             let opts = builder.build().unwrap();
             let event =
@@ -2774,13 +2986,15 @@ mod tests {
             let server = MockServer::start();
             let mock = path_mock(&server, CAPTURE_AI_PATH);
             let mut builder = options(server.base_url());
-            let size = wire_total(&sized_event("e1", 100), &mut builder);
+            let mut event = sized_event("e1", 100);
+            event.set_timestamp(Utc::now()).unwrap();
+            let size = wire_total(&event, &mut builder);
             let lane = LaneConfig {
                 batch_bytes_target: Some(size),
                 ..plain_ai()
             };
             let handle = spawn(&mut builder, lane);
-            handle.enqueue(sized_event("e1", 100));
+            handle.enqueue(event);
             handle.tick();
             mock.assert_calls(1);
             assert_eq!(handle.pending(), 0);

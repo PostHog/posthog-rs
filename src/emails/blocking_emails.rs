@@ -37,9 +37,11 @@ impl<'a> Emails<'a> {
     /// code rendered.
     ///
     /// `Ok` means PostHog queued the email, not that it was delivered. Network
-    /// errors, rate limits, a send with the same idempotency key still in
-    /// flight and an unavailable service are retried with the same idempotency
-    /// key.
+    /// errors, rate limits other than `quota_limited`, a send with the same
+    /// idempotency key still in flight and an unavailable service are retried with the same idempotency
+    /// key, up to the email's `max_retries` or the client's
+    /// `email_request_max_retries`. The result's `id` is the message ID that
+    /// [`get`](Self::get) takes.
     ///
     /// A [`CodeEmail`](crate::CodeEmail) with attachments first asks PostHog
     /// which files it lacks, uploads those straight to PostHog's file store,
@@ -50,7 +52,7 @@ impl<'a> Emails<'a> {
     /// Returns an [`EmailError`] when an argument check fails, the client is
     /// disabled, shut down or has no `secret_key`, the file store refused an
     /// upload (`attachment_upload_failed`), or PostHog did not queue the
-    /// email.
+    /// email. Branch on [`EmailError::code`], never on the message.
     ///
     /// # Examples
     ///
@@ -116,14 +118,18 @@ impl<'a> Emails<'a> {
 
     /// Reads the status of an email that [`send`](Self::send) queued, for 30
     /// days after the send. A key with only `transactional_email:read` can read
-    /// statuses but not send.
+    /// statuses but not send. The [`EmailStatus`](crate::EmailStatus) holds an
+    /// [`EmailDeliveryStatus`](crate::EmailDeliveryStatus), and its `as_str()`
+    /// gives the status as PostHog sends it.
     ///
     /// # Errors
     ///
     /// Returns an [`EmailError`] when `message_id` is not a message ID, the
     /// client can't reach PostHog, or PostHog answered with an error. The code
     /// is `not_found` when no email of this project has the ID, when the email
-    /// is older than 30 days, or for a few seconds after the send.
+    /// is older than 30 days, or for a few seconds after the send. The client
+    /// doesn't retry `not_found`: right after a send, wait a few seconds and
+    /// call again before you treat the email as missing.
     pub fn get(&self, message_id: &str) -> Result<EmailStatus, EmailError> {
         let path = shared::status_path(message_id)?;
         let _in_flight = self

@@ -213,6 +213,17 @@ impl Client {
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture(&self, event: Event) {
         if let Some(transport) = &self.transport {
+            if let Some(event) = crate::request_context::hold_in_current(event, transport) {
+                transport.enqueue(event);
+            }
+        }
+    }
+
+    /// Captures an event the SDK already finalized, such as an MCP event after
+    /// its `before_send` hook, which a scope holding events must not change.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn capture_finalized(&self, event: Event) {
+        if let Some(transport) = &self.transport {
             transport.enqueue(event);
         }
     }
@@ -245,7 +256,9 @@ impl Client {
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture_ai(&self, event: Event) {
         if let Some(transport) = self.ai_transport() {
-            transport.enqueue(event);
+            if let Some(event) = crate::request_context::hold_in_current(event, transport) {
+                transport.enqueue(event);
+            }
         }
     }
 
@@ -415,8 +428,16 @@ impl Client {
     /// Transactional email: send email from templates made in PostHog or from
     /// content your code rendered, and read the status of each email sent.
     ///
-    /// Needs `secret_key` set to a Project Secret API Key with the
-    /// `transactional_email:write` scope. See [`Emails`] for setup.
+    /// Send a [`CodeEmail`](crate::CodeEmail) or a
+    /// [`TemplateEmail`](crate::TemplateEmail) with [`Emails::send`], and read
+    /// its status with [`Emails::get`]. Needs `secret_key` set to a Project
+    /// Secret API Key with the `transactional_email:write` scope, and
+    /// `app_host` when `host` isn't PostHog Cloud. See [`Emails`] for setup,
+    /// attachments and retries.
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+    /// Use 1.1.2 or later of either: earlier releases call the
+    /// `/api/projects/@current/messaging/` routes, which PostHog is removing.
     pub fn emails(&self) -> Emails<'_> {
         Emails::new(
             &self.options,
@@ -684,6 +705,11 @@ impl Client {
     )]
     pub fn capture_batch(&self, events: Vec<Event>, historical_migration: bool) {
         if let Some(transport) = &self.transport {
+            let events = if historical_migration {
+                events
+            } else {
+                crate::request_context::hold_all_in_current(events, transport)
+            };
             transport.enqueue_batch(events, historical_migration);
         }
     }
@@ -707,6 +733,7 @@ impl Client {
     )]
     pub fn capture_ai_batch(&self, events: Vec<Event>) {
         if let Some(transport) = self.ai_transport() {
+            let events = crate::request_context::hold_all_in_current(events, transport);
             transport.enqueue_batch(events, false);
         }
     }
@@ -878,12 +905,9 @@ impl Client {
                     .send()
                     .await
                 {
-                    Err(e) => capture::after_transport_error(
-                        &self.options,
-                        &prep.request_id,
-                        attempt,
-                        e.to_string(),
-                    ),
+                    Err(e) => {
+                        capture::after_transport_error(&self.options, &prep.request_id, attempt, &e)
+                    }
                     Ok(response) => {
                         let status = response.status().as_u16();
                         let retry_after = capture::parse_retry_after(response.headers());
@@ -994,7 +1018,9 @@ impl Client {
             .flags_request_timeout(request)
             .send()
             .await
-            .map_err(|e| Error::Connection(e.without_url().to_string()))?;
+            .map_err(|e| {
+                Error::Connection(crate::error::request_error_message(&e.without_url()))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1103,14 +1129,22 @@ impl Client {
     /// # Parameters
     ///
     /// - `distinct_id`: User distinct ID. Empty values return an empty snapshot.
-    /// - `options`: Optional groups, properties, GeoIP override, local-only
-    ///   mode, and flag-key filtering.
+    /// - `options`: Optional groups, properties, device ID, GeoIP override,
+    ///   local-only mode, and flag-key filtering.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Connection`] or [`Error::Serialization`] when remote
-    /// evaluation is required and the `/flags` request fails before any local
-    /// results are available.
+    /// evaluation is required and the `/flags` request fails when local
+    /// evaluation produced no value and left no flag unresolved.
+    ///
+    /// When local evaluation produced values or left flags unresolved, a failed
+    /// `/flags` request returns the snapshot instead, so the values and
+    /// [`FeatureFlagEvaluations::unresolved_flags`] can be read. The snapshot's
+    /// `$feature_flag_called` events report the failure. To observe the failed
+    /// request itself, register a hook with
+    /// [`ClientOptionsBuilder::on_error`](crate::ClientOptionsBuilder::on_error),
+    /// which receives it as [`PostHogError::FeatureFlags`](crate::PostHogError::FeatureFlags).
     ///
     /// [`Event::with_flags`]: crate::Event::with_flags
     pub async fn evaluate_flags<S: Into<String>>(
@@ -1199,7 +1233,7 @@ impl Client {
                     super::retry::FeatureFlagsResponseStep::Done => return Ok(response),
                 },
                 Err(e) => {
-                    let err_msg = e.to_string();
+                    let err_msg = crate::error::request_error_message(&e);
                     match super::retry::feature_flags_after_transport_error(
                         &self.options,
                         attempt,
@@ -1249,6 +1283,9 @@ impl Client {
         });
         if let Some(flag_keys) = &options.flag_keys {
             payload["flag_keys_to_evaluate"] = json!(flag_keys);
+        }
+        if let Some(device_id) = options.device_id.as_deref().filter(|id| !id.is_empty()) {
+            payload["device_id"] = json!(device_id);
         }
 
         let response = self

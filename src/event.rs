@@ -32,7 +32,8 @@ pub(crate) const IDENTIFY_STYLE_EVENTS: [&str; 6] = [
 /// cheap, static, low-cardinality identity useful for platform/runtime
 /// breakdowns (`$lib`, `$lib_version`, `$os`, `$os_version`), processing-control
 /// sentinels (`$geoip_disable`, `$process_person_profile`, `$is_server`),
-/// correctness-required `$groups`, and linkage identifiers.
+/// correctness-required `$groups`, linkage identifiers, and already-registered
+/// session attribution.
 pub(crate) const MINIMAL_FLAG_CALLED_EVENT_PROPERTIES: &[&str] = &[
     // Identity
     "$feature_flag",
@@ -62,6 +63,34 @@ pub(crate) const MINIMAL_FLAG_CALLED_EVENT_PROPERTIES: &[&str] = &[
     "$lib",
     "$lib_version",
     "$is_server",
+    // Session attribution
+    "$referring_domain",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_content",
+    "utm_term",
+    "gad_source",
+    "mc_cid",
+    "gclid",
+    "gclsrc",
+    "dclid",
+    "gbraid",
+    "wbraid",
+    "fbclid",
+    "msclkid",
+    "twclid",
+    "li_fat_id",
+    "igshid",
+    "ttclid",
+    "rdt_cid",
+    "epik",
+    "qclid",
+    "sccid",
+    "oppref",
+    "bfcid",
+    "irclid",
+    "_kx",
     // Static platform/runtime identity
     "$os",
     "$os_version",
@@ -163,6 +192,31 @@ pub struct Event {
 }
 
 impl Event {
+    #[cfg(feature = "stateful")]
+    pub(crate) fn from_parts(
+        event: String,
+        distinct_id: String,
+        properties: HashMap<String, serde_json::Value>,
+        options: HashMap<String, serde_json::Value>,
+        groups: HashMap<String, String>,
+        timestamp: Option<NaiveDateTime>,
+        uuid: Option<Uuid>,
+    ) -> Self {
+        Self {
+            event,
+            distinct_id,
+            properties,
+            options,
+            groups,
+            timestamp,
+            uuid,
+            minimal_flag_called: false,
+            request_context_applied: false,
+            personless_default: false,
+            personless: false,
+        }
+    }
+
     /// Create a new identified [`Event`]. Unless you have a distinct ID you can
     /// associate with a user, you probably want to use [`Event::new_anon`]
     /// instead.
