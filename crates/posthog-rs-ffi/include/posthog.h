@@ -10,8 +10,19 @@
  * before freeing it. `const char *` arguments are borrowed for
  * the duration of the call and must be NUL-terminated UTF-8.
  *
- * Threads: a `PostHogClient` and `PostHogFlags` can be shared between threads.
- * Do not use one `PostHogOptions` or `PostHogEvent` from several threads at once.
+ * Special stateful ownership transfers:
+ * - `posthog_stateful_client_new` consumes the inner configuration (so `config`
+ *   cannot be mutated or reused for a second client), while the caller must
+ *   still free the outer handle with `posthog_stateful_config_free(config)`.
+ * - `posthog_stateful_replay_submit_frame` ALWAYS consumes and frees `frame`
+ *   (even on error); never call `posthog_stateful_replay_frame_free` afterwards.
+ *   Use `posthog_stateful_replay_frame_free` only to abandon an unsubmitted frame.
+ *
+ * Threads: `PostHogClient`, `PostHogFlags`, and `PostHogStatefulClient` can be
+ * shared between threads. Do not use one `PostHogOptions`, `PostHogEvent`,
+ * `PostHogStatefulConfig`, or `PostHogReplayFrame` from several threads at once,
+ * and do not free a `PostHogStatefulClient` while other threads are calling
+ * into it or from inside one of its callbacks.
  *
  * Errors: calls return `POSTHOG_STATUS_OK` or an error status, and
  * constructors return NULL on error. `posthog_last_error` describes the last
@@ -106,6 +117,193 @@ typedef int32_t PostHogFlagState;
 #endif // __cplusplus
 
 /**
+ * State persistence progress for a flush or shutdown operation.
+ */
+enum PostHogPersistenceOutcome
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_PERSISTENCE_PERSISTED = 0,
+  POSTHOG_PERSISTENCE_MEMORY_ONLY = 1,
+  POSTHOG_PERSISTENCE_UNAVAILABLE = 2,
+  POSTHOG_PERSISTENCE_WRITE_FAILED = 3,
+  POSTHOG_PERSISTENCE_TIMED_OUT = 4,
+  POSTHOG_PERSISTENCE_DEFERRED = 5,
+  POSTHOG_PERSISTENCE_DISABLED = 6,
+  POSTHOG_PERSISTENCE_NOT_REQUESTED = 7,
+  POSTHOG_PERSISTENCE_UNKNOWN = 8,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogPersistenceOutcome PostHogPersistenceOutcome;
+#else
+typedef int32_t PostHogPersistenceOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Delivery worker progress for a flush or shutdown operation.
+ */
+enum PostHogDeliveryOutcome
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_DELIVERY_ATTEMPTED = 0,
+  POSTHOG_DELIVERY_STOPPED = 1,
+  POSTHOG_DELIVERY_TIMED_OUT = 2,
+  POSTHOG_DELIVERY_UNAVAILABLE = 3,
+  POSTHOG_DELIVERY_CLOSED = 4,
+  POSTHOG_DELIVERY_DEFERRED = 5,
+  POSTHOG_DELIVERY_DISABLED = 6,
+  POSTHOG_DELIVERY_UNKNOWN = 7,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogDeliveryOutcome PostHogDeliveryOutcome;
+#else
+typedef int32_t PostHogDeliveryOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Local admission outcome of `posthog_stateful_capture` / `posthog_stateful_screen`.
+ */
+enum PostHogCaptureOutcome
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_CAPTURE_ACCEPTED = 0,
+  POSTHOG_CAPTURE_DISABLED = 1,
+  POSTHOG_CAPTURE_OPTED_OUT = 2,
+  POSTHOG_CAPTURE_CLOSED = 3,
+  POSTHOG_CAPTURE_INVALID = 4,
+  POSTHOG_CAPTURE_DROPPED = 5,
+  POSTHOG_CAPTURE_REENTRANT = 6,
+  POSTHOG_CAPTURE_UNKNOWN = 7,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogCaptureOutcome PostHogCaptureOutcome;
+#else
+typedef int32_t PostHogCaptureOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Reason a replay frame could not be acquired.
+ */
+enum PostHogFrameUnavailable
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_FRAME_OK = 0,
+  POSTHOG_FRAME_NOT_RECORDING = 1,
+  POSTHOG_FRAME_NOT_PERMITTED = 2,
+  POSTHOG_FRAME_OPTED_OUT = 3,
+  POSTHOG_FRAME_NO_SESSION = 4,
+  POSTHOG_FRAME_THROTTLED = 5,
+  POSTHOG_FRAME_AT_CAPACITY = 6,
+  POSTHOG_FRAME_INVALID_LAYOUT = 7,
+  POSTHOG_FRAME_OUT_OF_MEMORY = 8,
+  POSTHOG_FRAME_REENTRANT = 9,
+  POSTHOG_FRAME_CLOSED = 10,
+  POSTHOG_FRAME_UNKNOWN = 11,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogFrameUnavailable PostHogFrameUnavailable;
+#else
+typedef int32_t PostHogFrameUnavailable;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Local outcome of submitting a prepared replay frame.
+ */
+enum PostHogSubmitOutcome
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_SUBMIT_ACCEPTED = 0,
+  POSTHOG_SUBMIT_WRONG_RECORDER = 1,
+  POSTHOG_SUBMIT_REENTRANT = 2,
+  POSTHOG_SUBMIT_STALE = 3,
+  POSTHOG_SUBMIT_CLOSED = 4,
+  POSTHOG_SUBMIT_UNKNOWN = 5,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogSubmitOutcome PostHogSubmitOutcome;
+#else
+typedef int32_t PostHogSubmitOutcome;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Default person profile creation policy.
+ */
+enum PostHogPersonProfiles
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_PERSON_PROFILES_NEVER = 0,
+  POSTHOG_PERSON_PROFILES_IDENTIFIED_ONLY = 1,
+  POSTHOG_PERSON_PROFILES_ALWAYS = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogPersonProfiles PostHogPersonProfiles;
+#else
+typedef int32_t PostHogPersonProfiles;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Session lifecycle ownership mode.
+ */
+enum PostHogSessionMode
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_SESSION_MODE_AUTOMATIC = 0,
+  POSTHOG_SESSION_MODE_MANUAL = 1,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogSessionMode PostHogSessionMode;
+#else
+typedef int32_t PostHogSessionMode;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
+ * Whether a single feature-flag lookup emits `$feature_flag_called`.
+ */
+enum PostHogFlagReporting
+#if defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+  : int32_t
+#endif // defined(__cplusplus) || __STDC_VERSION__ >= 202311L
+ {
+  POSTHOG_FLAG_REPORTING_DEFAULT = 0,
+  POSTHOG_FLAG_REPORTING_SEND = 1,
+  POSTHOG_FLAG_REPORTING_SILENT = 2,
+};
+#ifndef __cplusplus
+#if __STDC_VERSION__ >= 202311L
+typedef enum PostHogFlagReporting PostHogFlagReporting;
+#else
+typedef int32_t PostHogFlagReporting;
+#endif // __STDC_VERSION__ >= 202311L
+#endif // __cplusplus
+
+/**
  * A PostHog client, created with `posthog_client_new`.
  */
 typedef struct PostHogClient PostHogClient;
@@ -125,6 +323,52 @@ typedef struct PostHogFlags PostHogFlags;
  */
 typedef struct PostHogOptions PostHogOptions;
 
+/**
+ * An acquired replay frame reservation, created with `posthog_stateful_replay_begin_frame`.
+ */
+typedef struct PostHogReplayFrame PostHogReplayFrame;
+
+/**
+ * A stateful PostHog client, created with `posthog_stateful_client_new`.
+ */
+typedef struct PostHogStatefulClient PostHogStatefulClient;
+
+/**
+ * Configuration for a stateful client, created with `posthog_stateful_config_new`.
+ */
+typedef struct PostHogStatefulConfig PostHogStatefulConfig;
+
+/**
+ * Synchronous event hook called before admission (on the capturing thread for
+ * analytics, and on the encoder worker for replay screenshots).
+ *
+ * Return `false` to drop the event. Return `true` and leave `*out_event_json`
+ * `NULL` to keep the event unchanged, or set `*out_event_json` using
+ * `posthog_string_copy` to replace the event. Rust always frees a non-`NULL`
+ * `*out_event_json`.
+ */
+typedef bool (*PostHogBeforeSendFn)(void *user_data, const char *event_json, char **out_event_json);
+
+/**
+ * Called when feature flags are restored, bootstrapped, or loaded remotely.
+ * May run on a background worker thread.
+ */
+typedef void (*PostHogFeatureFlagsFn)(void *user_data, const char *update_json);
+
+/**
+ * Called when the SDK reports an initialization, storage, flag, remote-config,
+ * replay, or delivery error. May run concurrently on any SDK worker thread.
+ */
+typedef void (*PostHogErrorFn)(void *user_data, const char *message);
+
+/**
+ * Combined persistence and delivery report from flush or shutdown.
+ */
+typedef struct PostHogDrainReport {
+  PostHogPersistenceOutcome state;
+  PostHogDeliveryOutcome delivery;
+} PostHogDrainReport;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -143,6 +387,13 @@ const char *posthog_last_error(void);
  * string's length to free it.
  */
 void posthog_string_free(char *value);
+
+/**
+ * Copies a NUL-terminated UTF-8 string into an SDK-owned allocation.
+ * Useful for returning replacement JSON from a `PostHogBeforeSendFn` callback.
+ * Returns `NULL` on error.
+ */
+char *posthog_string_copy(const char *value);
 
 /**
  * Creates client options for a project API key (`phc_...`). Returns `NULL`
@@ -454,6 +705,441 @@ PostHogStatus posthog_flags_keys(const struct PostHogFlags *flags, char **keys_j
  * `posthog_event_set_flags`. Returns `NULL` on error.
  */
 struct PostHogFlags *posthog_flags_only_accessed(const struct PostHogFlags *flags);
+
+/**
+ * Creates stateful client configuration for a project token (`phc_...`).
+ * Returns `NULL` on error. Free with `posthog_stateful_config_free`.
+ */
+struct PostHogStatefulConfig *posthog_stateful_config_new(const char *project_token);
+
+/**
+ * Frees stateful client configuration. `NULL` is ignored.
+ */
+void posthog_stateful_config_free(struct PostHogStatefulConfig *config);
+
+/**
+ * Sets the PostHog host (for example `https://eu.i.posthog.com`).
+ */
+PostHogStatus posthog_stateful_config_set_host(struct PostHogStatefulConfig *config,
+                                               const char *host);
+
+/**
+ * Sets the persistence directory, or `NULL` for memory-only storage.
+ */
+PostHogStatus posthog_stateful_config_set_storage_dir(struct PostHogStatefulConfig *config,
+                                                      const char *path);
+
+/**
+ * Sets the instance name used to namespace storage alongside the project token.
+ */
+PostHogStatus posthog_stateful_config_set_instance_name(struct PostHogStatefulConfig *config,
+                                                        const char *name);
+
+/**
+ * Explicitly disables the client when `true`.
+ */
+PostHogStatus posthog_stateful_config_set_disabled(struct PostHogStatefulConfig *config,
+                                                   bool value);
+
+/**
+ * Sets the default opt-out state when no explicit consent choice is persisted.
+ */
+PostHogStatus posthog_stateful_config_set_opt_out(struct PostHogStatefulConfig *config, bool value);
+
+/**
+ * Sets the person profile creation policy (a `PostHogPersonProfiles` value).
+ */
+PostHogStatus posthog_stateful_config_set_person_profiles(struct PostHogStatefulConfig *config,
+                                                          int32_t mode);
+
+/**
+ * Sets the session lifecycle mode (a `PostHogSessionMode` value: `AUTOMATIC` or `MANUAL`).
+ */
+PostHogStatus posthog_stateful_config_set_session_mode(struct PostHogStatefulConfig *config,
+                                                       int32_t mode);
+
+/**
+ * Persists sessions across restarts when `true` and directory persistence is enabled.
+ */
+PostHogStatus posthog_stateful_config_set_persist_sessions(struct PostHogStatefulConfig *config,
+                                                           bool value);
+
+/**
+ * Preloads feature flags at startup when `true`.
+ */
+PostHogStatus posthog_stateful_config_set_preload_feature_flags(struct PostHogStatefulConfig *config,
+                                                                bool value);
+
+/**
+ * Sends `$feature_flag_called` by default on single-flag lookups when `true`.
+ */
+PostHogStatus posthog_stateful_config_set_send_feature_flag_event(struct PostHogStatefulConfig *config,
+                                                                  bool value);
+
+/**
+ * Sets platform context properties from a JSON object (or `NULL` to clear).
+ */
+PostHogStatus posthog_stateful_config_set_platform_context_json(struct PostHogStatefulConfig *config,
+                                                                const char *json);
+
+/**
+ * Sets the queued event threshold that triggers a flush.
+ */
+PostHogStatus posthog_stateful_config_set_flush_at(struct PostHogStatefulConfig *config,
+                                                   size_t value);
+
+/**
+ * Sets the automatic flush interval in milliseconds.
+ */
+PostHogStatus posthog_stateful_config_set_flush_interval_ms(struct PostHogStatefulConfig *config,
+                                                            uint64_t value);
+
+/**
+ * Sets the maximum number of queued events.
+ */
+PostHogStatus posthog_stateful_config_set_max_queue_size(struct PostHogStatefulConfig *config,
+                                                         size_t value);
+
+/**
+ * Sets the maximum number of events sent per batch.
+ */
+PostHogStatus posthog_stateful_config_set_max_batch_size(struct PostHogStatefulConfig *config,
+                                                         size_t value);
+
+/**
+ * Sets the per-request HTTP timeout in seconds.
+ */
+PostHogStatus posthog_stateful_config_set_request_timeout_seconds(struct PostHogStatefulConfig *config,
+                                                                  uint64_t value);
+
+/**
+ * Sets the default shutdown budget in milliseconds.
+ */
+PostHogStatus posthog_stateful_config_set_shutdown_timeout_ms(struct PostHogStatefulConfig *config,
+                                                              uint64_t value);
+
+/**
+ * Sets JPEG encoding quality (1..=100) for session replay screenshots.
+ */
+PostHogStatus posthog_stateful_config_set_replay_jpeg_quality(struct PostHogStatefulConfig *config,
+                                                              uint8_t value);
+
+/**
+ * Sets the maximum number of replay frames in flight.
+ */
+PostHogStatus posthog_stateful_config_set_replay_max_frames_in_flight(struct PostHogStatefulConfig *config,
+                                                                      size_t value);
+
+/**
+ * Sets the minimum time between replay frames in milliseconds (0 disables throttling).
+ */
+PostHogStatus posthog_stateful_config_set_replay_throttle_delay_ms(struct PostHogStatefulConfig *config,
+                                                                   uint64_t value);
+
+/**
+ * Sets the SDK name and version reported in `$lib`, `$lib_version`, and transport headers.
+ */
+PostHogStatus posthog_stateful_config_set_sdk_identity(struct PostHogStatefulConfig *config,
+                                                       const char *sdk_name,
+                                                       const char *sdk_version);
+
+/**
+ * Registers a synchronous `before_send` hook. `callback` may be `NULL` to clear.
+ */
+PostHogStatus posthog_stateful_config_set_before_send(struct PostHogStatefulConfig *config,
+                                                      PostHogBeforeSendFn callback,
+                                                      void *user_data);
+
+/**
+ * Registers a feature-flags update listener. `callback` may be `NULL` to clear.
+ */
+PostHogStatus posthog_stateful_config_set_on_feature_flags(struct PostHogStatefulConfig *config,
+                                                           PostHogFeatureFlagsFn callback,
+                                                           void *user_data);
+
+/**
+ * Registers an SDK error callback. `callback` may be `NULL` to clear.
+ */
+PostHogStatus posthog_stateful_config_set_on_error(struct PostHogStatefulConfig *config,
+                                                   PostHogErrorFn callback,
+                                                   void *user_data);
+
+/**
+ * Creates and initializes a stateful client from `config`, consuming the
+ * inner configuration so `config` cannot be reused or modified afterwards.
+ * The caller must still free the outer handle with `posthog_stateful_config_free(config)`.
+ * Restores persisted state on the calling thread without waiting on the network.
+ * Returns `NULL` on FFI error.
+ */
+struct PostHogStatefulClient *posthog_stateful_client_new(struct PostHogStatefulConfig *config);
+
+/**
+ * Shuts the client down (if not already shut down), detaches all host
+ * callbacks (waiting for any running callback invocation to finish), and
+ * frees the client. `NULL` is ignored.
+ */
+void posthog_stateful_client_free(struct PostHogStatefulClient *client);
+
+/**
+ * Persists pending state and attempts delivery of queued events.
+ * `report_out` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_flush(const struct PostHogStatefulClient *client,
+                                     struct PostHogDrainReport *report_out);
+
+/**
+ * Closes admission, waits up to the configured shutdown timeout for state
+ * persistence and delivery, and detaches host callbacks (when not called from
+ * within a host callback). `report_out` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_shutdown(const struct PostHogStatefulClient *client,
+                                        struct PostHogDrainReport *report_out);
+
+/**
+ * Returns `true` if the client is disabled (or if `client` is `NULL`).
+ */
+bool posthog_stateful_is_disabled(const struct PostHogStatefulClient *client);
+
+/**
+ * Returns `true` if the client is opted out (or if `client` is `NULL`).
+ */
+bool posthog_stateful_is_opt_out(const struct PostHogStatefulClient *client);
+
+/**
+ * Writes the current distinct ID to `id_out`. Free with `posthog_string_free`.
+ */
+PostHogStatus posthog_stateful_get_distinct_id(const struct PostHogStatefulClient *client,
+                                               char **id_out);
+
+/**
+ * Writes the current anonymous ID to `id_out`. Free with `posthog_string_free`.
+ */
+PostHogStatus posthog_stateful_get_anonymous_id(const struct PostHogStatefulClient *client,
+                                                char **id_out);
+
+/**
+ * Writes the active session ID to `id_out`, or `NULL` if there is no active session.
+ * Free non-`NULL` output with `posthog_string_free`.
+ */
+PostHogStatus posthog_stateful_get_session_id(const struct PostHogStatefulClient *client,
+                                              char **id_out);
+
+/**
+ * Returns `true` if there is an active, non-expired session without creating,
+ * expiring, rotating, or touching it (returns `false` if `client` is `NULL`).
+ */
+bool posthog_stateful_is_session_active(const struct PostHogStatefulClient *client);
+
+/**
+ * Captures an event. `properties_json`, `options_json`, and `outcome_out` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_capture(const struct PostHogStatefulClient *client,
+                                       const char *event,
+                                       const char *properties_json,
+                                       const char *options_json,
+                                       PostHogCaptureOutcome *outcome_out);
+
+/**
+ * Captures a `$screen` event. `properties_json` and `outcome_out` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_screen(const struct PostHogStatefulClient *client,
+                                      const char *name,
+                                      const char *properties_json,
+                                      PostHogCaptureOutcome *outcome_out);
+
+/**
+ * Identifies the user. `set_json` and `set_once_json` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_identify(const struct PostHogStatefulClient *client,
+                                        const char *distinct_id,
+                                        const char *set_json,
+                                        const char *set_once_json);
+
+/**
+ * Resets identity, registered properties, groups, and sessions.
+ */
+PostHogStatus posthog_stateful_reset(const struct PostHogStatefulClient *client);
+
+/**
+ * Creates an alias for the current distinct ID.
+ */
+PostHogStatus posthog_stateful_alias(const struct PostHogStatefulClient *client, const char *alias);
+
+/**
+ * Registers persistent super-properties from a JSON object.
+ */
+PostHogStatus posthog_stateful_register(const struct PostHogStatefulClient *client,
+                                        const char *properties_json);
+
+/**
+ * Unregisters a super-property by key.
+ */
+PostHogStatus posthog_stateful_unregister(const struct PostHogStatefulClient *client,
+                                          const char *key);
+
+/**
+ * Updates person properties. `set_json` and `set_once_json` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_set_person_properties(const struct PostHogStatefulClient *client,
+                                                     const char *set_json,
+                                                     const char *set_once_json);
+
+/**
+ * Associates future events with a group. `properties_json` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_group(const struct PostHogStatefulClient *client,
+                                     const char *group_type,
+                                     const char *group_key,
+                                     const char *properties_json);
+
+/**
+ * Sets properties on a group without changing active group memberships.
+ * `properties_json` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_group_identify(const struct PostHogStatefulClient *client,
+                                              const char *group_type,
+                                              const char *group_key,
+                                              const char *properties_json);
+
+/**
+ * Removes an active group membership.
+ */
+PostHogStatus posthog_stateful_remove_group(const struct PostHogStatefulClient *client,
+                                            const char *group_type);
+
+/**
+ * Opts in to event collection.
+ */
+PostHogStatus posthog_stateful_opt_in(const struct PostHogStatefulClient *client);
+
+/**
+ * Opts out of new event collection.
+ */
+PostHogStatus posthog_stateful_opt_out(const struct PostHogStatefulClient *client);
+
+/**
+ * Starts a session if none is active.
+ */
+PostHogStatus posthog_stateful_start_session(const struct PostHogStatefulClient *client);
+
+/**
+ * Ends the current session.
+ */
+PostHogStatus posthog_stateful_end_session(const struct PostHogStatefulClient *client);
+
+/**
+ * Ends the current session and starts a fresh one.
+ */
+PostHogStatus posthog_stateful_reset_session(const struct PostHogStatefulClient *client);
+
+/**
+ * Records user activity to extend the current automatic session.
+ */
+PostHogStatus posthog_stateful_session_activity(const struct PostHogStatefulClient *client);
+
+/**
+ * Notifies the SDK whether the application is in the background.
+ */
+PostHogStatus posthog_stateful_set_app_in_background(const struct PostHogStatefulClient *client,
+                                                     bool background);
+
+/**
+ * Looks up a single feature flag using a `PostHogFlagReporting` value and writes its JSON record
+ * to `json_out`, or `NULL` if the flag is not found. Free non-`NULL` output with
+ * `posthog_string_free`.
+ */
+PostHogStatus posthog_stateful_get_feature_flag_json(const struct PostHogStatefulClient *client,
+                                                     const char *key,
+                                                     int32_t reporting,
+                                                     char **json_out);
+
+/**
+ * Writes all cached feature flags as a JSON object to `json_out`, or `NULL`
+ * if flags have not been loaded. Free non-`NULL` output with `posthog_string_free`.
+ */
+PostHogStatus posthog_stateful_get_feature_flags_json(const struct PostHogStatefulClient *client,
+                                                      char **json_out);
+
+/**
+ * Requests an asynchronous feature flag refresh.
+ */
+PostHogStatus posthog_stateful_reload_feature_flags(const struct PostHogStatefulClient *client);
+
+/**
+ * Sets person properties used for feature flag targeting.
+ */
+PostHogStatus posthog_stateful_set_person_properties_for_flags(const struct PostHogStatefulClient *client,
+                                                               const char *properties_json,
+                                                               bool reload);
+
+/**
+ * Clears person properties used for feature flag targeting.
+ */
+PostHogStatus posthog_stateful_reset_person_properties_for_flags(const struct PostHogStatefulClient *client,
+                                                                 bool reload);
+
+/**
+ * Sets group properties used for feature flag targeting.
+ */
+PostHogStatus posthog_stateful_set_group_properties_for_flags(const struct PostHogStatefulClient *client,
+                                                              const char *group_type,
+                                                              const char *properties_json,
+                                                              bool reload);
+
+/**
+ * Clears group properties used for feature flag targeting.
+ * Pass `NULL` for `group_type` to clear all group types.
+ */
+PostHogStatus posthog_stateful_reset_group_properties_for_flags(const struct PostHogStatefulClient *client,
+                                                                const char *group_type,
+                                                                bool reload);
+
+/**
+ * Starts manual session replay recording.
+ */
+PostHogStatus posthog_stateful_replay_start(const struct PostHogStatefulClient *client);
+
+/**
+ * Stops manual session replay recording.
+ */
+PostHogStatus posthog_stateful_replay_stop(const struct PostHogStatefulClient *client);
+
+/**
+ * Returns `true` if session replay recording is active (false if `client` is `NULL`).
+ */
+bool posthog_stateful_replay_is_active(const struct PostHogStatefulClient *client);
+
+/**
+ * Acquires a replay frame reservation for a top-down BGRA8888 image.
+ * On acquisition, writes a non-`NULL` handle to `frame_out` and sets
+ * `*unavailable_out` to `POSTHOG_FRAME_OK`. On refusal, sets `*frame_out` to
+ * `NULL` and writes the reason to `unavailable_out` (returns `POSTHOG_STATUS_OK`).
+ * Submit with `posthog_stateful_replay_submit_frame` or abandon with
+ * `posthog_stateful_replay_frame_free`.
+ */
+PostHogStatus posthog_stateful_replay_begin_frame(const struct PostHogStatefulClient *client,
+                                                  uint32_t width,
+                                                  uint32_t height,
+                                                  size_t row_stride_bytes,
+                                                  struct PostHogReplayFrame **frame_out,
+                                                  PostHogFrameUnavailable *unavailable_out);
+
+/**
+ * Submits BGRA8888 pixels for an acquired `frame` and ALWAYS consumes and frees
+ * `frame`, even when this call returns an error status. Never call
+ * `posthog_stateful_replay_frame_free` on `frame` after calling this function.
+ * `pixels_len` must equal `row_stride_bytes * height`. `outcome_out` may be `NULL`.
+ */
+PostHogStatus posthog_stateful_replay_submit_frame(const struct PostHogStatefulClient *client,
+                                                   struct PostHogReplayFrame *frame,
+                                                   const uint8_t *pixels,
+                                                   size_t pixels_len,
+                                                   PostHogSubmitOutcome *outcome_out);
+
+/**
+ * Abandons and frees an unsubmitted replay frame. `NULL` is ignored.
+ */
+void posthog_stateful_replay_frame_free(struct PostHogReplayFrame *frame);
 
 #ifdef __cplusplus
 }  // extern "C"

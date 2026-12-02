@@ -98,12 +98,19 @@ jobs:
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release -p posthog-rs-ffi --target "$TARGET"
+        run: |
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
+          fi
+          cargo build --locked --release -p posthog-rs-ffi --target "$TARGET"
 
       - name: List the system libraries the static library needs
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
+          fi
           cargo rustc --locked --release -p posthog-rs-ffi --lib --target "$TARGET" --crate-type staticlib -- --print native-static-libs 2>&1 \
             | sed -n 's/.*native-static-libs: //p' | tail -1 | tr -d '\r' > "../../target/$TARGET/release/native-static-libs.txt"
           cat "../../target/$TARGET/release/native-static-libs.txt"
