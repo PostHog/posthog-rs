@@ -93,8 +93,9 @@ pub struct EvaluateFlagsOptions {
     /// and every other supported operator doesn't. The condition value isn't
     /// parsed, so an invalid regex, number, version or date gives the same
     /// result as a valid one. Operators this SDK doesn't support and a missing
-    /// or null condition value stay inconclusive. Listed keys only resolve
-    /// `type: "person"` filters in person conditions and in their cohorts;
+    /// or null condition value stay inconclusive, except for `is_set` and
+    /// `is_not_set`. Listed keys resolve `type: "person"` filters and person
+    /// cohort leaves, including in conditions aggregated on a group;
     /// `person_metadata` and other filter types never resolve from the list.
     /// Keys starting with `__posthog_person_metadata__` are ignored locally.
     /// The list is also sent
@@ -107,8 +108,9 @@ pub struct EvaluateFlagsOptions {
     pub person_property_keys_known_absent: Option<Vec<String>>,
     /// Group property keys known to be absent for this evaluation, keyed by
     /// group type. Keys listed for one group type only resolve `type: "group"`
-    /// filters in conditions aggregated on that group type, never cohort
-    /// filters or any other filter type. Otherwise these follow
+    /// filters whose `group_type_index` names that group type, whatever the
+    /// condition aggregates on, never cohort filters or any other filter type.
+    /// Otherwise these follow
     /// [`person_property_keys_known_absent`](Self::person_property_keys_known_absent),
     /// including the limit of 1000 keys per group type. Sent as
     /// `group_property_keys_known_absent` when the `/flags` request is made.
