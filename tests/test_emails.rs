@@ -787,6 +787,30 @@ async fn code_send_leaves_out_the_options_it_was_not_given() {
 }
 
 #[tokio::test]
+async fn header_names_that_differ_only_in_case_are_sent_as_two_headers() {
+    let server = ScriptedServer::start_async(vec![accepted()]).await;
+    let client = client_for(&server).await;
+
+    client
+        .emails()
+        .send(
+            CodeEmail::new("user@example.com", "welcome", "Welcome")
+                .text("Hi")
+                .header("X-Note", "a")
+                .header("X-Note", "b")
+                .header("x-note", "c")
+                .tag("plan", "free")
+                .tag("plan", "pro"),
+        )
+        .await
+        .unwrap();
+
+    let body = server.requests()[0].json();
+    assert_eq!(body["headers"], json!({"X-Note": "b", "x-note": "c"}));
+    assert_eq!(body["tags"], json!({"plan": "pro"}));
+}
+
+#[tokio::test]
 async fn code_send_sends_the_tracking_it_was_given() {
     let cases: Vec<(EmailTracking, serde_json::Value)> = vec![
         (true.into(), json!(true)),

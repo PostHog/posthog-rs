@@ -213,7 +213,10 @@ impl CodeEmail {
     }
 
     /// Adds a header to the email itself, not to the request to PostHog. Call
-    /// it again to add more. A name you set twice keeps the last value.
+    /// it again to add more. A name you set twice, with the same
+    /// capitalization, keeps the last value. Names that differ only in case,
+    /// such as `X-Note` and `x-note`, are two headers, and PostHog refuses the
+    /// send with `invalid_header`.
     ///
     /// PostHog takes at most 8 headers: `In-Reply-To`, `References`,
     /// `List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` and any `X-`
@@ -225,10 +228,9 @@ impl CodeEmail {
     /// `invalid_header`.
     ///
     /// A [`TemplateEmail`] takes no headers. PostHog's test sender refuses a
-    /// send with headers with `sandbox_fields_unsupported`, and a project that
-    /// can't take headers yet refuses it with `field_not_accepted`.
+    /// send with headers with `sandbox_fields_unsupported`.
     ///
-    /// Needs `posthog` or `posthog-rs` 1.12.0 or later.
+    /// Needs `posthog` or `posthog-rs` 1.15.0 or later.
     ///
     /// ```
     /// use posthog::CodeEmail;
@@ -254,10 +256,9 @@ impl CodeEmail {
     /// client, and refuses the send with `invalid_tag`.
     ///
     /// A [`TemplateEmail`] takes no tags. PostHog's test sender refuses a send
-    /// with tags with `sandbox_fields_unsupported`, and a project that can't
-    /// take tags yet refuses it with `field_not_accepted`.
+    /// with tags with `sandbox_fields_unsupported`.
     ///
-    /// Needs `posthog` or `posthog-rs` 1.12.0 or later.
+    /// Needs `posthog` or `posthog-rs` 1.15.0 or later.
     ///
     /// ```
     /// use posthog::CodeEmail;
