@@ -2642,30 +2642,12 @@ sets both this and [`tracking`](#codeemailtracking).
 pub fn category(self, category: impl Into<String>) -> Self
 ```
 
-The key of one of the project's message categories, such as
-`"newsletter"`. A marketing category skips recipients who opted out of
-it or of all marketing email, fills `{{ unsubscribe_url }}` with the
-recipient's preferences link, and adds List-Unsubscribe headers. A
-marketing email can't have `cc` or `bcc`.
-
-PostHog refuses the send with:
-
-- `category_not_found` when the project has no category with this key,
-- `marketing_copies_unsupported` when a marketing email has `cc` or
-  `bcc`,
-- `sandbox_fields_unsupported` when the project has no verified sending
-  domain, so a marketing email would go out from the PostHog test
-  sender,
-- `workflow_can_wait` when a marketing email from a verified sending
-  domain has attachments.
-
-```rust
-use posthog::CodeEmail;
-
-let email = CodeEmail::new("jane@example.com", "monthly-digest", "Your month in review")
-    .html(r#"<p>What's new.</p><p><a href="{{ unsubscribe_url }}">Unsubscribe</a></p>"#)
-    .category("newsletter");
-```
+Deprecated: email sent from code is transactional only. A send that
+sets a category fails before any request with an
+[`EmailErrorKind::ValidationError`](#emailerrorkind)
+whose code is `invalid_form` and whose field is `category`, and sends
+nothing. The SDK never sends the category to PostHog. Send marketing
+email through a PostHog workflow, where opt-outs apply.
 
 #### `CodeEmail::distinct_id`
 
