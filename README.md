@@ -19,6 +19,8 @@ With the optional `tower` feature, `tower::PostHogLayer` reads
 `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id` for Tower and Axum services.
 Header values are trimmed, stripped of control characters, and limited to 1000
 characters. Missing or invalid values are omitted. No session ID is generated.
+To stop reading the headers, use `PostHogLayer::new().capture_tracing_headers(false)`.
+The layer still adds request metadata and any `RequestContext` your middleware placed.
 
 ```rust
 use axum::{routing::get, Router};

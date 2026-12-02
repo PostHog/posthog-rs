@@ -48,7 +48,7 @@ enum ValueShape {
 }
 
 /// Checked in order; the first row that recognizes a request is its client's.
-static ROWS: [ClientRow; 3] = [
+static ROWS: [ClientRow; 6] = [
     ClientRow {
         key: "openai/session",
         value: ValueShape::PrintableAscii,
@@ -58,6 +58,12 @@ static ROWS: [ClientRow; 3] = [
                 .is_some_and(|ua| CHATGPT_USER_AGENT.is_match(ua))
         },
         handle_free: true,
+    },
+    ClientRow {
+        key: "openai/session",
+        value: ValueShape::PrintableAscii,
+        recognizes: |client| user_agent_starts_with(client, &["openai-mcp/"]),
+        handle_free: false,
     },
     ClientRow {
         key: "sessionId",
@@ -73,6 +79,25 @@ static ROWS: [ClientRow; 3] = [
         value: ValueShape::Uuid,
         recognizes: |client| {
             user_agent_starts_with(client, &VSCODE_USER_AGENTS) || client_name_is(client, &VSCODE)
+        },
+        handle_free: false,
+    },
+    ClientRow {
+        key: "com.anthropic/session",
+        value: ValueShape::PrintableAscii,
+        recognizes: |client| {
+            user_agent_is(client, "Claude-User")
+                || user_agent_starts_with(client, &["claude-code/"])
+                || client_name_is(client, &["Anthropic/ClaudeAI", "claude-code"])
+        },
+        handle_free: false,
+    },
+    ClientRow {
+        key: "gen_ai.conversation.id",
+        value: ValueShape::PrintableAscii,
+        recognizes: |client| {
+            user_agent_starts_with(client, &["Cursor/"])
+                || client_name_is(client, &["Cursor", "cursor-vscode"])
         },
         handle_free: false,
     },
@@ -124,6 +149,12 @@ fn uuid(value: &str) -> Option<String> {
     (UUID.is_match(&lowered) && lowered != NIL_UUID).then_some(lowered)
 }
 
+fn user_agent_is(client: ClientSignals<'_>, expected: &str) -> bool {
+    client
+        .user_agent
+        .is_some_and(|ua| ua.eq_ignore_ascii_case(expected))
+}
+
 fn user_agent_starts_with(client: ClientSignals<'_>, prefixes: &[&str]) -> bool {
     client.user_agent.is_some_and(|ua| {
         prefixes.iter().any(|prefix| {
@@ -145,59 +176,54 @@ mod tests {
 
     #[test]
     fn clients_are_recognized_by_the_spec_rules() {
+        let chatgpt = Some(("openai/session", true));
+        let openai = Some(("openai/session", false));
+        let codex = Some(("sessionId", false));
+        let vscode = Some(("vscode.conversationId", false));
+        let claude = Some(("com.anthropic/session", false));
+        let cursor = Some(("gen_ai.conversation.id", false));
         let cases = [
-            (
-                Some("openai-mcp/1.0.0 (ChatGPT)"),
-                None,
-                Some("openai/session"),
-            ),
-            (
-                Some("openai-mcp/1.0.0 ( chatgpt; web)"),
-                None,
-                Some("openai/session"),
-            ),
-            (
-                Some("OPENAI-MCP/2 (CHATGPT,x)"),
-                None,
-                Some("openai/session"),
-            ),
-            (Some("openai-mcp/1.0.0 (Codex)"), None, None),
-            (Some("openai-mcp/1.0.0 (ChatGPT-Agent)"), None, None),
+            (Some("openai-mcp/1.0.0 (ChatGPT)"), None, chatgpt),
+            (Some("openai-mcp/1.0.0 ( chatgpt; web)"), None, chatgpt),
+            (Some("OPENAI-MCP/2 (CHATGPT,x)"), None, chatgpt),
+            (Some("openai-mcp/1.0.0"), None, openai),
+            (Some("openai-mcp/1.0.0 (Codex)"), None, openai),
+            (Some("openai-mcp/1.0.0 (ChatGPT-Agent)"), None, openai),
+            (Some("openai-mcp/1.0.0"), Some("codex-mcp-client"), openai),
             (Some("Mozilla/5.0 openai-mcp/1.0.0 (ChatGPT)"), None, None),
             (None, Some("ChatGPT"), None),
-            (Some("Codex-MCP-Client/0.50.0"), None, Some("sessionId")),
-            (None, Some("codex-mcp-client"), Some("sessionId")),
-            (
-                Some("Visual Studio Code/1.99.0"),
-                None,
-                Some("vscode.conversationId"),
-            ),
-            (
-                Some("visual studio code - insiders/1.100"),
-                None,
-                Some("vscode.conversationId"),
-            ),
-            (
-                None,
-                Some("Visual Studio Code - Insiders"),
-                Some("vscode.conversationId"),
-            ),
+            (Some("Codex-MCP-Client/0.50.0"), None, codex),
+            (None, Some("codex-mcp-client"), codex),
+            (Some("Visual Studio Code/1.99.0"), None, vscode),
+            (Some("visual studio code - insiders/1.100"), None, vscode),
+            (None, Some("Visual Studio Code - Insiders"), vscode),
             (Some("Visual Studio Codex/1"), Some("example"), None),
+            (Some("Claude-User"), None, claude),
+            (Some("claude-user"), None, claude),
+            (Some("Claude-User/1.0"), None, None),
+            (Some("claude-code/2.0.0"), None, claude),
+            (None, Some("Anthropic/ClaudeAI"), claude),
+            (None, Some("claude-code"), claude),
+            (Some("Cursor/2.0.0"), None, cursor),
+            (None, Some("Cursor"), cursor),
+            (None, Some("cursor-vscode"), cursor),
+            (Some("CursorAgent/1"), None, None),
         ];
-        for (user_agent, client_name, key) in cases {
+        for (user_agent, client_name, expected) in cases {
             let signals = ClientSignals {
                 user_agent,
                 client_name,
             };
-            let recognized = recognize(signals).map(|row| row.key);
-            assert_eq!(recognized, key, "{:?} {:?}", user_agent, client_name);
+            let recognized = recognize(signals).map(|row| (row.key, row.handle_free));
+            assert_eq!(recognized, expected, "{:?} {:?}", user_agent, client_name);
         }
     }
 
     #[test]
     fn values_must_match_their_rows_shape() {
-        let chatgpt = &ROWS[0];
-        let codex = &ROWS[1];
+        let row = |key| ROWS.iter().find(|row| row.key == key).unwrap();
+        let chatgpt = row("openai/session");
+        let codex = row("sessionId");
         let cases = [
             (chatgpt, Value::from(" "), Some(" ")),
             (chatgpt, Value::from("a".repeat(129)), None),

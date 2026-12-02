@@ -189,6 +189,56 @@ fn known_absent_definitions_fixture() -> Value {
     })
 }
 
+fn unresolved_definitions_fixture() -> Value {
+    json!({
+        "flags": [
+            {
+                "key": "beta-ui",
+                "active": true,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+            },
+            {
+                "key": "checkout",
+                "active": true,
+                "ensure_experience_continuity": true,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+            },
+            {
+                "key": "first-seen",
+                "active": true,
+                "filters": {"groups": [{
+                    "properties": [{"key": "created_at", "type": "person_metadata", "operator": "is_date_after", "value": "2025-01-01"}],
+                    "rollout_percentage": 100
+                }]}
+            },
+            {
+                "key": "pro-plan",
+                "active": true,
+                "filters": {"groups": [{
+                    "properties": [{"key": "plan", "type": "person", "operator": "exact", "value": "pro"}],
+                    "rollout_percentage": 100
+                }]}
+            },
+            {
+                "key": "needs-checkout",
+                "active": true,
+                "filters": {"groups": [{
+                    "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+                    "rollout_percentage": 100
+                }]}
+            },
+            {
+                "key": "inactive-continuity",
+                "active": false,
+                "ensure_experience_continuity": true,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+            }
+        ],
+        "group_type_mapping": {},
+        "cohorts": {}
+    })
+}
+
 fn known_absent_options(flag_keys: &[&str]) -> posthog::EvaluateFlagsOptions {
     let mut options = posthog::EvaluateFlagsOptions::default();
     options.flag_keys = Some(flag_keys.iter().map(|key| key.to_string()).collect());
@@ -245,13 +295,36 @@ fn empty_group_key_definitions_fixture() -> Value {
                 "active": true,
                 "filters": {
                     "groups": [{
-                        "properties": [{"key": "$feature/org-flag", "value": true, "operator": "exact", "type": "flag"}],
+                        "properties": [{"key": "org-flag", "value": true, "operator": "flag_evaluates_to", "type": "flag"}],
                         "rollout_percentage": 100
                     }]
                 }
             }
         ],
         "group_type_mapping": {"0": "organization"},
+        "cohorts": {}
+    })
+}
+
+fn expected_unresolved() -> std::collections::HashMap<String, posthog::UnresolvedFlagReason> {
+    use posthog::UnresolvedFlagReason::*;
+    std::collections::HashMap::from([
+        ("checkout".to_string(), ExperienceContinuity),
+        ("first-seen".to_string(), UnsupportedDefinition),
+        ("pro-plan".to_string(), MissingContext),
+        ("needs-checkout".to_string(), UnresolvedDependency),
+    ])
+}
+
+fn device_bucketed_definitions_fixture() -> serde_json::Value {
+    json!({
+        "flags": [{
+            "key": "device-flag",
+            "active": true,
+            "bucketing_identifier": "device_id",
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 50}]}
+        }],
+        "group_type_mapping": {},
         "cohorts": {}
     })
 }
@@ -313,7 +386,7 @@ fn assert_empty_group_key_results(snapshot: &posthog::FeatureFlagEvaluations) {
     );
 }
 
-fn local_evaluation_client_options(base_url: String) -> posthog::ClientOptions {
+fn local_evaluation_options(base_url: String) -> posthog::ClientOptions {
     posthog::ClientOptionsBuilder::default()
         .api_key("test_api_key".to_string())
         .host(base_url)
@@ -766,6 +839,73 @@ mod blocking {
     }
 
     #[test]
+    fn a_quota_limited_response_reports_quota_limited() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["feature_flags"],
+                "requestId": "req-quota"
+            }));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "alpha", "$feature_flag_error": "quota_limited,flag_missing"}),
+            )],
+        );
+        let client = create_test_client(server.base_url());
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .expect("a quota-limited response is a valid response");
+
+        assert!(snapshot.keys().is_empty());
+        assert!(!snapshot.is_enabled("alpha"));
+        client.flush();
+        capture_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn other_quota_limited_resources_do_not_limit_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {"alpha": {"key": "alpha", "enabled": true, "variant": null}},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["recordings"],
+                "requestId": "req-recordings"
+            }));
+        });
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
+        let unexpected_error = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("$feature_flag_error");
+            then.status(200).json_body(json!({"results": {}}));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
+        let client = create_test_client(server.base_url());
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .expect("a response limited on another resource is a valid response");
+
+        assert!(snapshot.is_enabled("alpha"));
+        client.flush();
+        unexpected_error.assert_calls(0);
+        capture_mock.assert_calls(1);
+    }
+
+    #[test]
     fn evaluate_flags_returns_snapshot_with_one_request() {
         let server = MockServer::start();
         let flags_mock = server.mock(|when, then| {
@@ -1143,6 +1283,213 @@ mod blocking {
     }
 
     #[test]
+    fn a_failed_fallback_still_errors_when_no_requested_flag_is_unresolved() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["typo-flag".into()]);
+        let err = client
+            .evaluate_flags("user-123", options)
+            .expect_err("a key with no local definition is never unresolved");
+
+        assert!(err.to_string().contains("500"));
+        flags_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn a_failed_fallback_returns_the_unresolved_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({
+                    "$feature_flag": "checkout",
+                    "$feature_flag_error": "errors_while_computing_flags,local_evaluation_inconclusive"
+                }),
+            )],
+        );
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["checkout".into()]);
+        let snapshot = client
+            .evaluate_flags("user-123", options)
+            .expect("unresolved flags make the snapshot worth returning");
+
+        assert!(snapshot.keys().is_empty());
+        assert_eq!(
+            snapshot.unresolved_flags(),
+            &std::collections::HashMap::from([(
+                "checkout".to_string(),
+                posthog::UnresolvedFlagReason::ExperienceContinuity
+            )])
+        );
+        assert!(!snapshot.is_enabled("checkout"));
+        client.flush();
+        flags_mock.assert_calls(1);
+        capture_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn device_id_forwarded_to_request_body_only_when_supplied() {
+        let server = MockServer::start();
+        let with_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .json_body_includes(json!({"device_id": "device-1"}).to_string());
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let without_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .is_true(|request| !request.body_string().contains("device_id"));
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = create_test_client(server.base_url());
+
+        let mut opts = EvaluateFlagsOptions::default();
+        opts.device_id = Some("device-1".into());
+        client.evaluate_flags("user-1", opts).unwrap();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .unwrap();
+        let mut empty = EvaluateFlagsOptions::default();
+        empty.device_id = Some(String::new());
+        client.evaluate_flags("user-1", empty).unwrap();
+
+        with_device.assert_calls(1);
+        without_device.assert_calls(2);
+    }
+
+    #[test]
+    fn device_id_option_resolves_a_device_bucketed_flag_locally() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200)
+                .json_body(device_bucketed_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.device_id = Some("device-2".into());
+        // Scoped to the flag, so a local result needs no `/flags` request.
+        options.flag_keys = Some(vec!["device-flag".into()]);
+        let snapshot = client.evaluate_flags("user-2", options).unwrap();
+        assert_eq!(
+            snapshot.get_flag("device-flag"),
+            Some(FlagValue::Boolean(true))
+        );
+        assert!(snapshot.unresolved_flags().is_empty());
+        flags_mock.assert_calls(0);
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.only_evaluate_locally = true;
+        let snapshot = client.evaluate_flags("user-2", options).unwrap();
+        assert_eq!(snapshot.get_flag("device-flag"), None);
+        assert_eq!(
+            snapshot.unresolved_flags().get("device-flag"),
+            Some(&posthog::UnresolvedFlagReason::MissingContext)
+        );
+        flags_mock.assert_calls(0);
+    }
+
+    #[test]
+    fn local_only_evaluation_reports_unresolved_flags_with_reasons() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "checkout", "$feature_flag_error": "local_evaluation_inconclusive"}),
+            )],
+        );
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.only_evaluate_locally = true;
+        let snapshot = client.evaluate_flags("user-123", options).unwrap();
+
+        assert_eq!(snapshot.unresolved_flags(), &expected_unresolved());
+        let mut keys = snapshot.keys();
+        keys.sort();
+        assert_eq!(keys, vec!["beta-ui", "inactive-continuity"]);
+        assert!(snapshot
+            .only(&["beta-ui", "checkout"])
+            .unresolved_flags()
+            .is_empty());
+        assert!(snapshot.only_accessed().keys().is_empty());
+
+        assert!(!snapshot.is_enabled("checkout"));
+        client.flush();
+        flags_mock.assert_calls(0);
+        capture_mock.assert_calls(1);
+    }
+
+    #[test]
+    fn unresolved_flags_are_scoped_to_requested_keys_and_filled_by_remote() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {"checkout": {"key": "checkout", "enabled": true, "variant": null}}
+            }));
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url()));
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec![
+            "checkout".into(),
+            "pro-plan".into(),
+            "typo-flag".into(),
+        ]);
+        let snapshot = client.evaluate_flags("user-123", options).unwrap();
+
+        assert!(snapshot.is_enabled("checkout"));
+        assert_eq!(
+            snapshot.unresolved_flags(),
+            &std::collections::HashMap::from([(
+                "pro-plan".to_string(),
+                posthog::UnresolvedFlagReason::MissingContext
+            )])
+        );
+    }
+
+    #[test]
     fn explicit_empty_flag_keys_skip_local_and_remote_evaluation() {
         let server = MockServer::start();
         let definitions_mock = server.mock(|when, then| {
@@ -1506,7 +1853,7 @@ mod blocking {
             when.method(POST).path("/flags/");
             then.status(200).json_body(flags_response_fixture());
         });
-        let client = posthog::client(local_evaluation_client_options(server.base_url()));
+        let client = posthog::client(local_evaluation_options(server.base_url()));
 
         let snapshot = client
             .evaluate_flags("user-1", known_absent_options(&["profile-incomplete"]))
@@ -1528,7 +1875,7 @@ mod blocking {
             then.status(200).json_body(flags_response_fixture());
         });
         let capture_mock = capture_path_mock(&server);
-        let client = posthog::client(local_evaluation_client_options(server.base_url()));
+        let client = posthog::client(local_evaluation_options(server.base_url()));
 
         for only_evaluate_locally in [false, true] {
             let snapshot = client
@@ -1554,7 +1901,7 @@ mod blocking {
             &server,
             Some((json!(["plan"]), json!({"organization": ["tier"]}))),
         );
-        let client = posthog::client(local_evaluation_client_options(server.base_url()));
+        let client = posthog::client(local_evaluation_options(server.base_url()));
 
         client
             .evaluate_flags(
@@ -1623,7 +1970,7 @@ mod blocking {
             &server,
             Some((json!(["plan"]), json!({"organization": ["tier"]}))),
         );
-        let client = posthog::client(local_evaluation_client_options(server.base_url()));
+        let client = posthog::client(local_evaluation_options(server.base_url()));
 
         let snapshot = client
             .evaluate_flags("user-1", valueless_options(true))
@@ -1651,7 +1998,7 @@ mod blocking {
             &server,
             Some((json!(["plan"]), json!({"organization": ["tier"]}))),
         );
-        let client = posthog::client(local_evaluation_client_options(server.base_url()));
+        let client = posthog::client(local_evaluation_options(server.base_url()));
 
         for only_evaluate_locally in [true, false] {
             let snapshot = client
@@ -1685,7 +2032,7 @@ mod blocking {
             when.method(POST).path("/flags/");
             then.status(200).json_body(json!({"flags": {}}));
         });
-        let client = posthog::client(local_evaluation_client_options(server.base_url()));
+        let client = posthog::client(local_evaluation_options(server.base_url()));
 
         let snapshot = client
             .evaluate_flags("user-1", person_metadata_options(true))
@@ -1709,7 +2056,7 @@ mod blocking {
             when.method(POST).path("/flags/");
             then.status(200).json_body(json!({"flags": {}}));
         });
-        let client = posthog::client(local_evaluation_client_options(server.base_url()));
+        let client = posthog::client(local_evaluation_options(server.base_url()));
 
         for (key, supplied, listed, expected) in ENROLLMENT_CASES {
             let calls_before = flags_mock.calls();
@@ -1737,6 +2084,75 @@ mod async_tests {
     async fn create_test_client(base_url: String) -> posthog::Client {
         let options: posthog::ClientOptions = ("test_api_key", base_url.as_str()).into();
         posthog::client(options).await
+    }
+
+    #[tokio::test]
+    async fn a_quota_limited_response_reports_quota_limited() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["feature_flags"],
+                "requestId": "req-quota"
+            }));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "alpha", "$feature_flag_error": "quota_limited,flag_missing"}),
+            )],
+        );
+        let client = create_test_client(server.base_url()).await;
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .expect("a quota-limited response is a valid response");
+
+        assert!(snapshot.keys().is_empty());
+        assert!(!snapshot.is_enabled("alpha"));
+        client.flush().await;
+        capture_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn other_quota_limited_resources_do_not_limit_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(json!({
+                "flags": {"alpha": {"key": "alpha", "enabled": true, "variant": null}},
+                "errorsWhileComputingFlags": false,
+                "quotaLimited": ["recordings"],
+                "requestId": "req-recordings"
+            }));
+        });
+        // Registered first: httpmock counts a request against the first mock
+        // that matches.
+        let unexpected_error = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("$feature_flag_error");
+            then.status(200).json_body(json!({"results": {}}));
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![("$feature_flag_called", json!({"$feature_flag": "alpha"}))],
+        );
+        let client = create_test_client(server.base_url()).await;
+
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .expect("a response limited on another resource is a valid response");
+
+        assert!(snapshot.is_enabled("alpha"));
+        client.flush().await;
+        unexpected_error.assert_calls(0);
+        capture_mock.assert_calls(1);
     }
 
     #[tokio::test]
@@ -2010,6 +2426,176 @@ mod async_tests {
     }
 
     #[tokio::test]
+    async fn a_failed_fallback_still_errors_when_no_requested_flag_is_unresolved() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["typo-flag".into()]);
+        let err = client
+            .evaluate_flags("user-123", options)
+            .await
+            .expect_err("a key with no local definition is never unresolved");
+
+        assert!(err.to_string().contains("500"));
+        flags_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fallback_returns_the_unresolved_flags() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(500).body("boom");
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({
+                    "$feature_flag": "checkout",
+                    "$feature_flag_error": "errors_while_computing_flags,local_evaluation_inconclusive"
+                }),
+            )],
+        );
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.flag_keys = Some(vec!["checkout".into()]);
+        let snapshot = client
+            .evaluate_flags("user-123", options)
+            .await
+            .expect("unresolved flags make the snapshot worth returning");
+
+        assert!(snapshot.keys().is_empty());
+        assert_eq!(
+            snapshot.unresolved_flags(),
+            &std::collections::HashMap::from([(
+                "checkout".to_string(),
+                posthog::UnresolvedFlagReason::ExperienceContinuity
+            )])
+        );
+        assert!(!snapshot.is_enabled("checkout"));
+        client.flush().await;
+        flags_mock.assert_calls(1);
+        capture_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
+    async fn device_id_forwarded_to_request_body_only_when_supplied() {
+        let server = MockServer::start();
+        let with_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .json_body_includes(json!({"device_id": "device-1"}).to_string());
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let without_device = server.mock(|when, then| {
+            when.method(POST)
+                .path("/flags/")
+                .is_true(|request| !request.body_string().contains("device_id"));
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = create_test_client(server.base_url()).await;
+
+        let mut opts = EvaluateFlagsOptions::default();
+        opts.device_id = Some("device-1".into());
+        client.evaluate_flags("user-1", opts).await.unwrap();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .unwrap();
+        let mut empty = EvaluateFlagsOptions::default();
+        empty.device_id = Some(String::new());
+        client.evaluate_flags("user-1", empty).await.unwrap();
+
+        with_device.assert_calls(1);
+        without_device.assert_calls(2);
+    }
+
+    #[tokio::test]
+    async fn device_id_option_resolves_a_device_bucketed_flag_locally() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200)
+                .json_body(device_bucketed_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.device_id = Some("device-2".into());
+        // Scoped to the flag, so a local result needs no `/flags` request.
+        options.flag_keys = Some(vec!["device-flag".into()]);
+        let snapshot = client.evaluate_flags("user-2", options).await.unwrap();
+        assert_eq!(
+            snapshot.get_flag("device-flag"),
+            Some(FlagValue::Boolean(true))
+        );
+        assert!(snapshot.unresolved_flags().is_empty());
+        flags_mock.assert_calls(0);
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.only_evaluate_locally = true;
+        let snapshot = client.evaluate_flags("user-2", options).await.unwrap();
+        assert_eq!(snapshot.get_flag("device-flag"), None);
+        assert_eq!(
+            snapshot.unresolved_flags().get("device-flag"),
+            Some(&posthog::UnresolvedFlagReason::MissingContext)
+        );
+        flags_mock.assert_calls(0);
+    }
+
+    #[tokio::test]
+    async fn local_only_evaluation_reports_unresolved_flags_with_reasons() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/flags/definitions/");
+            then.status(200).json_body(unresolved_definitions_fixture());
+        });
+        let flags_mock = server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let capture_mock = capture_events_mock(
+            &server,
+            vec![(
+                "$feature_flag_called",
+                json!({"$feature_flag": "checkout", "$feature_flag_error": "local_evaluation_inconclusive"}),
+            )],
+        );
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
+
+        let mut options = EvaluateFlagsOptions::default();
+        options.only_evaluate_locally = true;
+        let snapshot = client.evaluate_flags("user-123", options).await.unwrap();
+
+        assert_eq!(snapshot.unresolved_flags(), &expected_unresolved());
+        assert!(!snapshot.keys().contains(&"checkout".to_string()));
+
+        assert!(!snapshot.is_enabled("checkout"));
+        client.flush().await;
+        flags_mock.assert_calls(0);
+        capture_mock.assert_calls(1);
+    }
+
+    #[tokio::test]
     async fn explicit_empty_flag_keys_skip_local_and_remote_evaluation() {
         let server = MockServer::start();
         let definitions_mock = server.mock(|when, then| {
@@ -2217,7 +2803,7 @@ mod async_tests {
             when.method(POST).path("/flags/");
             then.status(200).json_body(flags_response_fixture());
         });
-        let client = posthog::client(local_evaluation_client_options(server.base_url())).await;
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
 
         let snapshot = client
             .evaluate_flags("user-1", known_absent_options(&["profile-incomplete"]))
@@ -2240,7 +2826,7 @@ mod async_tests {
             then.status(200).json_body(flags_response_fixture());
         });
         let capture_mock = capture_path_mock(&server);
-        let client = posthog::client(local_evaluation_client_options(server.base_url())).await;
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
 
         for only_evaluate_locally in [false, true] {
             let snapshot = client
@@ -2267,7 +2853,7 @@ mod async_tests {
             &server,
             Some((json!(["plan"]), json!({"organization": ["tier"]}))),
         );
-        let client = posthog::client(local_evaluation_client_options(server.base_url())).await;
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
 
         client
             .evaluate_flags(
@@ -2341,7 +2927,7 @@ mod async_tests {
             &server,
             Some((json!(["plan"]), json!({"organization": ["tier"]}))),
         );
-        let client = posthog::client(local_evaluation_client_options(server.base_url())).await;
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
 
         let snapshot = client
             .evaluate_flags("user-1", valueless_options(true))
@@ -2371,7 +2957,7 @@ mod async_tests {
             &server,
             Some((json!(["plan"]), json!({"organization": ["tier"]}))),
         );
-        let client = posthog::client(local_evaluation_client_options(server.base_url())).await;
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
 
         for only_evaluate_locally in [true, false] {
             let snapshot = client
@@ -2406,7 +2992,7 @@ mod async_tests {
             when.method(POST).path("/flags/");
             then.status(200).json_body(json!({"flags": {}}));
         });
-        let client = posthog::client(local_evaluation_client_options(server.base_url())).await;
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
 
         let snapshot = client
             .evaluate_flags("user-1", person_metadata_options(true))
@@ -2432,7 +3018,7 @@ mod async_tests {
             when.method(POST).path("/flags/");
             then.status(200).json_body(json!({"flags": {}}));
         });
-        let client = posthog::client(local_evaluation_client_options(server.base_url())).await;
+        let client = posthog::client(local_evaluation_options(server.base_url())).await;
 
         for (key, supplied, listed, expected) in ENROLLMENT_CASES {
             let calls_before = flags_mock.calls();

@@ -1,5 +1,55 @@
 # posthog-rs
 
+## 1.11.0 — 2026-12-01
+
+### Minor changes
+
+- [cb3e414](https://github.com/posthog/posthog-rs/commit/cb3e414faaa970f1a30eec8736241c2e83543910) `PostHogLayer::capture_tracing_headers(false)` stops the Tower layer from reading the `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id` headers. It defaults to `true`, so nothing changes unless you set it. With it off, the layer still adds `$request_method`, `$request_path` and any `RequestContext` your middleware placed in the request extensions. — Thanks @eli-r-ph!
+
+## 1.10.1 — 2026-12-01
+
+### Patch changes
+
+- [73523cd](https://github.com/posthog/posthog-rs/commit/73523cdc802c2fbf9cbf34bef7555ef61038e9fb) A client built without the `tls` or `tls-no-provider` feature no longer drops events to an https host silently. Each request to that host now fails at once, without retrying, with an error naming the feature to enable: `capture_immediate` and the flags and remote config methods return it, background capture logs it or reports it through `on_error`, local evaluation polling logs it and reports it through `on_error`, and email requests fail with the `missing_tls` code. With the `stateful` feature and a disk store, the queue still keeps those events and retries them, so a later build with TLS can send them, and it reports the error once. — Thanks @marandaneto!
+
+## 1.10.0 — 2026-12-01
+
+### Minor changes
+
+- [1869370](https://github.com/posthog/posthog-rs/commit/1869370518c7fedf44ebefa1c9313a5ac15165e4) `evaluate_flags` now returns the snapshot when the `/flags` fallback fails and local evaluation left flags unresolved, so `unresolved_flags()` can be read. The evaluate-flags spec requires this. Before, it returned the request error and the reasons were lost.
+  
+  This changes behavior for callers that use local evaluation. When every requested flag that has a local definition is unresolved and `/flags` fails, `evaluate_flags` used to return `Err(Error::Connection)` or `Err(Error::Serialization)`. It now returns `Ok` with a snapshot that holds no values and lists those flags in `unresolved_flags()`. To still observe the failed request, register an `on_error` hook on `ClientOptionsBuilder`, which receives it as `PostHogError::FeatureFlags`. `evaluate_flags` still returns the error when local evaluation left no flag unresolved, for example when no requested flag has a local definition. Reading an unresolved flag from that snapshot reports `errors_while_computing_flags` and `local_evaluation_inconclusive` in `$feature_flag_called`. — Thanks @marandaneto!
+- [26bac7b](https://github.com/posthog/posthog-rs/commit/26bac7b4c14e948e3a182d8b044e08e50194425e) Local feature flag evaluation supports flags that bucket on a device ID. Pass it with the new `EvaluateFlagsOptions::device_id`; without one, a non-empty `$device_id` person property is used. A device-bucketed flag's person conditions hash the device ID for rollout and variant selection, and so do flag dependencies, while group conditions keep hashing the group key. Without a device ID, every person condition whose filters match is inconclusive, whatever its rollout or variants, so the flag falls back to `/flags` unless a group condition decides it. An explicit `device_id` is also sent to `/flags`. — Thanks @marandaneto!
+
+### Patch changes
+
+- [1bb3e8b](https://github.com/posthog/posthog-rs/commit/1bb3e8b32c03d3adb2438d5620960c5b1c2c04d2) A `/flags` response with `quotaLimited` now parses. The flags service sends it as the list of resources whose quota is spent, such as `["feature_flags"]`, but posthog-rs expected `true` or `false`, so `evaluate_flags` returned `Error::Serialization` for any quota-limited response. The flags are now reported as quota limited only when the list contains `feature_flags`, and `$feature_flag_called` events report `quota_limited`. A list naming only other resources, such as `["recordings"]`, no longer stops flags from being read. — Thanks @marandaneto!
+- [26bac7b](https://github.com/posthog/posthog-rs/commit/26bac7b4c14e948e3a182d8b044e08e50194425e) Local feature flag evaluation honors experiment holdouts, so it agrees with `/flags`. A held-out person, device or group resolves to `holdout-<id>` before the release conditions, and its payload is the one stored under that key. A feature enrollment decision still comes first. A holdout above 0% on a group flag without a group key, or on a device-bucketed person-level flag without a device ID, is inconclusive and falls back to `/flags`. — Thanks @marandaneto!
+
+## 1.9.1 — 2026-11-30
+
+### Patch changes
+
+- [53cf0ee](https://github.com/posthog/posthog-rs/commit/53cf0eea0fbf2050bed7cdcef4877fd3fa99c794) MCP analytics (the `mcp` feature) is now supported by PostHog. The `posthog::mcp` docs no longer call it experimental. — Thanks @lucasheriques!
+
+## 1.9.0 — 2026-11-30
+
+### Minor changes
+
+- [ea46ad1](https://github.com/posthog/posthog-rs/commit/ea46ad1e7920ee151a3d048bce0d62d2b0a9faec) `FeatureFlagEvaluations::unresolved_flags()` lists the flags that have a local definition but no value after `evaluate_flags`, each with an `UnresolvedFlagReason`: `ExperienceContinuity`, `UnsupportedDefinition`, `UnresolvedDependency` or `MissingContext`. This tells a flag that local evaluation couldn't decide apart from one that doesn't exist. A flag the `/flags` fallback resolves isn't listed, and neither is a flag outside `flag_keys`. Reading the map makes no request and sends no event. When several causes apply, the reason is the first of experience continuity, unsupported definition, unresolved dependency and missing context, as the evaluate-flags spec requires. Reading an unresolved flag with `is_enabled` or `get_flag` now reports `local_evaluation_inconclusive` instead of `flag_missing` in `$feature_flag_called`. — Thanks @marandaneto!
+
+## 1.8.1 — 2026-11-30
+
+### Patch changes
+
+- [e26443e](https://github.com/posthog/posthog-rs/commit/e26443e3c4e8a2b6b50c3e8bc3213a8419867071) Local flag evaluation now evaluates flag dependencies in the format `/flags/definitions` sends (`type: "flag"`, operator `flag_evaluates_to`). Before, every flag that depended on another flag fell back to the server. The referenced flag is evaluated with the same person and group context, and its value is compared as the flags service compares it. A `flag` filter inside a cohort, and a `$feature/<key>` filter, now match the way the flags service matches them. — Thanks @marandaneto!
+
+## 1.8.0 — 2026-11-30
+
+### Minor changes
+
+- [c64c8e1](https://github.com/posthog/posthog-rs/commit/c64c8e16d17813b68ca3c4b1c70b6ce1460b3c49) MCP analytics groups sessions by the conversation ids that Claude (`com.anthropic/session`), Cursor (`gen_ai.conversation.id`) and other `openai-mcp/` clients (`openai/session`) send in a tool call's `_meta`. These clients still get the `conversation_id` handle when they send no id. Their calls that carry an id move to a new `$session_id` on upgrade and no longer set `$mcp_conversation_id`. A request with an `openai-mcp/` User-Agent now reads only `openai/session`, so it no longer reads Codex's `sessionId` or VS Code's `vscode.conversationId` when its client name is `codex-mcp-client` or `Visual Studio Code`. — Thanks @lucasheriques!
+
 ## 1.7.1 — 2026-11-26
 
 ### Patch changes

@@ -13,6 +13,7 @@ use crate::feature_flag_evaluations::{
 };
 use crate::feature_flags::{
     FeatureFlagsResponse, FlagDetail, FlagMetadata, FlagValue, KnownAbsentProperties,
+    UnresolvedFlagReason,
 };
 use crate::local_evaluation::LocalEvaluator;
 use crate::Error;
@@ -448,6 +449,7 @@ pub(super) struct EvaluationState {
     distinct_id: String,
     options: EvaluateFlagsOptions,
     records: HashMap<String, EvaluatedFlagRecord>,
+    unresolved: HashMap<String, UnresolvedFlagReason>,
     request_id: Option<String>,
     errors_while_computing: bool,
     quota_limited: bool,
@@ -466,6 +468,7 @@ impl EvaluationState {
             distinct_id,
             options,
             records: HashMap::new(),
+            unresolved: HashMap::new(),
             request_id: None,
             errors_while_computing: false,
             quota_limited: false,
@@ -495,6 +498,7 @@ impl EvaluationState {
             &groups,
             &group_properties,
             &known_absent,
+            self.options.device_id.as_deref(),
         );
 
         // Pin the gate from the definitions snapshot that produced each local
@@ -509,16 +513,21 @@ impl EvaluationState {
             {
                 continue;
             }
-            if let Ok(value) = result.result {
-                self.records.insert(
-                    key,
-                    local_record(
-                        value,
-                        result.payload,
-                        result.has_experiment,
-                        minimal_flag_called_events,
-                    ),
-                );
+            match result.result {
+                Ok(value) => {
+                    self.records.insert(
+                        key,
+                        local_record(
+                            value,
+                            result.payload,
+                            result.has_experiment,
+                            minimal_flag_called_events,
+                        ),
+                    );
+                }
+                Err(error) => {
+                    self.unresolved.insert(key, error.reason);
+                }
             }
         }
     }
@@ -549,15 +558,18 @@ impl EvaluationState {
         result: Result<DetailedFlagsResponse, Error>,
     ) -> Result<(), Error> {
         match self.record_remote_result(result) {
-            Some(error) if self.records.is_empty() => Err(error),
+            // Unresolved flags carry reasons the caller can read, so the
+            // snapshot is still returned.
+            Some(error) if self.records.is_empty() && self.unresolved.is_empty() => Err(error),
             _ => Ok(()),
         }
     }
 
-    /// Applies the `/flags` result and returns its error, if any. Unlike
-    /// [`Self::apply_remote_result`], a failure with no local results still
-    /// leaves a usable state, marked with `errors_while_computing`, so its
+    /// Applies the `/flags` result and returns its error, if any. A failure
+    /// always leaves a usable state, marked with `errors_while_computing`, so its
     /// `$feature_flag_called` events report the failure.
+    /// [`Self::apply_remote_result`] instead turns a failure into an error when
+    /// local evaluation left neither a value nor an unresolved flag.
     pub(super) fn record_remote_result(
         &mut self,
         result: Result<DetailedFlagsResponse, Error>,
@@ -567,6 +579,12 @@ impl EvaluationState {
                 self.request_id = response.request_id;
                 self.errors_while_computing = response.errors_while_computing_flags;
                 self.quota_limited = response.quota_limited;
+                if response.quota_limited {
+                    warn!(
+                        "/flags reports the project's feature flag quota is spent; \
+                         remote flags are not evaluated until it resets"
+                    );
+                }
                 let minimal_flag_called_events = response.minimal_flag_called_events;
                 for (key, detail) in response.flags {
                     // A successful local evaluation is authoritative. Remote
@@ -582,6 +600,7 @@ impl EvaluationState {
                 debug!(
                     error = error.to_string(),
                     local_count = self.records.len(),
+                    unresolved_count = self.unresolved.len(),
                     "/flags fetch failed; returning snapshot from local results only"
                 );
                 self.errors_while_computing = true;
@@ -605,6 +624,7 @@ impl EvaluationState {
             self.errors_while_computing,
             self.quota_limited,
         )
+        .with_unresolved(self.unresolved)
     }
 }
 
@@ -866,6 +886,35 @@ mod tests {
         assert!(empty
             .apply_remote_result(Err(Error::Connection("remote failed".to_string())))
             .is_err());
+
+        let unknown_key_options = EvaluateFlagsOptions {
+            flag_keys: Some(vec!["missing".to_string()]),
+            ..Default::default()
+        };
+        let mut unknown_key =
+            EvaluationState::new("user-1".to_string(), unknown_key_options, Some(&evaluator));
+        assert!(
+            unknown_key.records.is_empty() && unknown_key.unresolved.is_empty(),
+            "flags outside the requested keys stay out of the snapshot"
+        );
+        assert!(unknown_key
+            .apply_remote_result(Err(Error::Connection("remote failed".to_string())))
+            .is_err());
+    }
+
+    #[test]
+    fn a_failed_fallback_keeps_a_state_with_only_unresolved_flags() {
+        let mut state =
+            EvaluationState::new("user-1".to_string(), EvaluateFlagsOptions::default(), None);
+        state.unresolved.insert(
+            "checkout".to_string(),
+            UnresolvedFlagReason::ExperienceContinuity,
+        );
+        state
+            .apply_remote_result(Err(Error::Connection("remote failed".to_string())))
+            .expect("unresolved flags make the snapshot worth returning");
+        assert!(state.records.is_empty());
+        assert!(state.errors_while_computing);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! A condition aggregated by a group with no usable key is skipped on its own, as the
-//! flags service does: the flag's other conditions still decide it. This SDK doesn't
-//! evaluate holdouts, so a flag whose holdout excludes anyone is inconclusive.
+//! flags service does: the flag's other conditions still decide it. A holdout that
+//! excludes anyone on a group flag without a usable key is inconclusive.
 
 use posthog::{FlagCache, FlagValue, LocalEvaluationResponse, LocalEvaluator};
 use serde_json::{json, Value};
@@ -100,7 +100,7 @@ fn depends_on(parent: &str) -> Value {
         "active": true,
         "filters": {
             "groups": [{
-                "properties": [{"key": format!("$feature/{parent}"), "value": true, "operator": "exact", "type": "flag"}],
+                "properties": [{"key": parent, "value": true, "operator": "flag_evaluates_to", "type": "flag"}],
                 "rollout_percentage": 100
             }]
         }
@@ -277,64 +277,6 @@ fn holdout_on_a_group_flag_without_a_group_key_is_inconclusive() {
 }
 
 #[test]
-fn holdout_on_a_group_flag_with_a_group_key_is_inconclusive() {
-    let holdout = json!({"id": 7, "exclusion_percentage": 50});
-    let groups = HashMap::from([("company".to_string(), "acme".to_string())]);
-    assert_eq!(
-        evaluate(
-            definitions(vec![company_flag(Some(holdout.clone()))]),
-            "company-flag",
-            &plan("pro"),
-            &groups
-        ),
-        None
-    );
-    assert_eq!(
-        evaluate(
-            definitions(vec![
-                company_flag(Some(holdout)),
-                depends_on("company-flag")
-            ]),
-            "dependent",
-            &plan("pro"),
-            &groups
-        ),
-        None,
-        "dependent"
-    );
-}
-
-#[test]
-fn holdout_on_a_person_flag_is_inconclusive() {
-    let holdout = json!({"id": 7, "exclusion_percentage": 50});
-    for person_plan in ["pro", "free"] {
-        assert_eq!(
-            evaluate(
-                definitions(vec![person_flag(Some(holdout.clone()))]),
-                "person-flag",
-                &plan(person_plan),
-                &HashMap::new()
-            ),
-            None,
-            "plan {person_plan}"
-        );
-        assert_eq!(
-            evaluate(
-                definitions(vec![
-                    person_flag(Some(holdout.clone())),
-                    depends_on("person-flag")
-                ]),
-                "dependent",
-                &plan(person_plan),
-                &HashMap::new()
-            ),
-            None,
-            "dependent, plan {person_plan}"
-        );
-    }
-}
-
-#[test]
 fn holdout_that_excludes_no_one_is_ignored() {
     let company = HashMap::from([("company".to_string(), "acme".to_string())]);
     for holdout in holdouts_that_exclude_no_one() {
@@ -409,7 +351,7 @@ fn definitions_keep_explicit_person_conditions_and_holdouts_through_serializatio
     );
     assert_eq!(
         sent["flags"][1]["filters"]["holdout"],
-        flags[1]["filters"]["holdout"]
+        json!({"id": 7, "exclusion_percentage": 50.0})
     );
     assert_eq!(
         sent["flags"][1]["filters"]["groups"][0].get("aggregation_group_type_index"),
@@ -570,51 +512,5 @@ mod client {
             Some(FlagValue::String("holdout-7".to_string()))
         );
         remote.assert_calls(1);
-    }
-
-    #[tokio::test]
-    async fn holdout_with_a_group_key_or_on_a_person_flag_falls_back_to_the_server() {
-        let holdout = json!({"id": 7, "exclusion_percentage": 50});
-        let company = HashMap::from([("company".to_string(), "acme".to_string())]);
-        for (flag, key, groups) in [
-            (company_flag(Some(holdout.clone())), "company-flag", company),
-            (
-                person_flag(Some(holdout.clone())),
-                "person-flag",
-                HashMap::new(),
-            ),
-        ] {
-            let server = MockServer::start_async().await;
-            let remote = server.mock(|when, then| {
-                when.method(POST).path("/flags/");
-                then.status(200).json_body(json!({
-                    "flags": {key: {
-                        "key": key, "enabled": true, "variant": "holdout-7",
-                        "metadata": {"id": 1, "version": 1}
-                    }},
-                    "errorsWhileComputingFlags": false,
-                    "requestId": "request-1"
-                }));
-            });
-            let client = client(&server, vec![flag]).await;
-
-            let local = client
-                .evaluate_flags("user-1", options(&[key], "pro", groups.clone(), true))
-                .await
-                .unwrap();
-            assert_eq!(local.get_flag(key), None, "{key}");
-            remote.assert_calls(0);
-
-            let flags = client
-                .evaluate_flags("user-1", options(&[key], "pro", groups, false))
-                .await
-                .unwrap();
-            assert_eq!(
-                flags.get_flag(key),
-                Some(FlagValue::String("holdout-7".to_string())),
-                "{key}"
-            );
-            remote.assert_calls(1);
-        }
     }
 }

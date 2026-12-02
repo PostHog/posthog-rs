@@ -2,8 +2,8 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
@@ -177,11 +177,11 @@ fn regex_requires_remote_evaluation(pattern: &str) -> bool {
     false
 }
 
-fn get_cached_regex(pattern: &str) -> Result<Option<Regex>, InconclusiveMatchError> {
+fn get_cached_regex(pattern: &str) -> Result<Option<Regex>, MatchError> {
     let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache_guard = cache
         .lock()
-        .map_err(|_| InconclusiveMatchError::new("Regex cache mutex poisoned"))?;
+        .map_err(|_| MatchError::new("Regex cache mutex poisoned"))?;
     let cached = if let Some(cached) = cache_guard.get(pattern) {
         cached.clone()
     } else {
@@ -200,9 +200,7 @@ fn get_cached_regex(pattern: &str) -> Result<Option<Regex>, InconclusiveMatchErr
     match cached {
         CachedRegex::Compiled(regex) => Ok(Some(regex)),
         CachedRegex::Invalid => Ok(None),
-        CachedRegex::Inconclusive => Err(InconclusiveMatchError::new(
-            "Regex requires server-side evaluation",
-        )),
+        CachedRegex::Inconclusive => Err(MatchError::new("Regex requires server-side evaluation")),
     }
 }
 
@@ -217,6 +215,64 @@ pub enum FlagValue {
     Boolean(bool),
     /// Flag returns a specific variant key (e.g., "control", "test", "variant-a")
     String(String),
+}
+
+/// Why local evaluation left a flag without a value.
+///
+/// Reported by
+/// [`FeatureFlagEvaluations::unresolved_flags`](crate::FeatureFlagEvaluations::unresolved_flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnresolvedFlagReason {
+    /// The flag has experience continuity enabled, which local evaluation
+    /// never resolves.
+    ExperienceContinuity,
+    /// The definition uses something the local evaluator does not support, such
+    /// as a static cohort, an unknown operator or filter type, a malformed
+    /// value, or a dependency with no loaded definition.
+    UnsupportedDefinition,
+    /// A flag the definition depends on was unresolved.
+    UnresolvedDependency,
+    /// The call did not pass a property, group property or device ID the flag
+    /// needs, or a group key its holdout needs, or passed it in a form the
+    /// evaluator cannot use.
+    MissingContext,
+}
+
+impl UnresolvedFlagReason {
+    /// The reason's wire name, such as `"unsupported_definition"`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ExperienceContinuity => "experience_continuity",
+            Self::UnsupportedDefinition => "unsupported_definition",
+            Self::UnresolvedDependency => "unresolved_dependency",
+            Self::MissingContext => "missing_context",
+        }
+    }
+
+    fn precedence(self) -> u8 {
+        match self {
+            Self::ExperienceContinuity => 0,
+            Self::UnsupportedDefinition => 1,
+            Self::UnresolvedDependency => 2,
+            Self::MissingContext => 3,
+        }
+    }
+
+    /// When several causes apply to one flag, the spec reports the first in
+    /// this order, whatever order the evaluator inspected them in.
+    fn pick(current: Option<Self>, new: Self) -> Self {
+        match current {
+            Some(current) if current.precedence() <= new.precedence() => current,
+            _ => new,
+        }
+    }
+}
+
+impl fmt::Display for UnresolvedFlagReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Error returned when a feature flag cannot be evaluated locally.
@@ -249,6 +305,58 @@ impl fmt::Display for InconclusiveMatchError {
 
 impl std::error::Error for InconclusiveMatchError {}
 
+/// [`InconclusiveMatchError`] with the reason the snapshot reports.
+#[derive(Debug, Clone)]
+pub(crate) struct MatchError {
+    pub(crate) message: String,
+    pub(crate) reason: UnresolvedFlagReason,
+    /// Flags still being evaluated that a dependency cycle leads back to. A
+    /// flag between one of them and the cycle is on the cycle, so its own
+    /// definition is unsupported. A flag above it only depends on the cycle.
+    cycle_starts: BTreeSet<String>,
+    /// A dependency chain was too deep or too large to evaluate locally.
+    dependency_limit: bool,
+}
+
+impl MatchError {
+    pub(crate) fn new(message: &str) -> Self {
+        Self::with_reason(message, UnresolvedFlagReason::UnsupportedDefinition)
+    }
+
+    pub(crate) fn with_reason(message: &str, reason: UnresolvedFlagReason) -> Self {
+        Self {
+            message: message.to_string(),
+            reason,
+            cycle_starts: BTreeSet::new(),
+            dependency_limit: false,
+        }
+    }
+
+    fn missing_context(message: &str) -> Self {
+        Self::with_reason(message, UnresolvedFlagReason::MissingContext)
+    }
+
+    /// Keep the dependency failures of `other`, which this error is chosen over.
+    fn absorb_dependency_failures(&mut self, other: &MatchError) {
+        self.cycle_starts.extend(other.cycle_starts.iter().cloned());
+        self.dependency_limit |= other.dependency_limit;
+    }
+}
+
+impl fmt::Display for MatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<MatchError> for InconclusiveMatchError {
+    fn from(error: MatchError) -> Self {
+        Self {
+            message: error.message,
+        }
+    }
+}
+
 impl Default for FlagValue {
     fn default() -> Self {
         FlagValue::Boolean(false)
@@ -279,15 +387,18 @@ pub struct FeatureFlag {
 /// Definition fields local evaluation needs that are not on the public
 /// [`FeatureFlag`] and [`FeatureFlagFilters`]. Those structs can be built with a
 /// literal, so a new public field would break callers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct DefinitionMetadata {
     /// Marks an early-access feature flag. The person property
     /// `$feature_enrollment/<flag key>` decides it before its release conditions.
     pub(crate) feature_enrollment: bool,
     /// The flag's value is persisted per person, so only the server knows it.
     pub(crate) ensure_experience_continuity: bool,
-    /// The flag's `filters.holdout`, as sent.
-    pub(crate) holdout: Option<serde_json::Value>,
+    /// Person-aggregated conditions hash the device ID instead of the distinct
+    /// ID. Set only by a `bucketing_identifier` of exactly `"device_id"`.
+    pub(crate) device_bucketing: bool,
+    /// The experiment holdout, checked before the release conditions.
+    pub(crate) holdout: Option<Holdout>,
     /// Indexes of the conditions whose `aggregation_group_type_index` is an
     /// explicit JSON `null`. Such a condition targets persons even on a group
     /// flag, while a condition without the field uses the flag's aggregation.
@@ -298,16 +409,6 @@ pub(crate) struct DefinitionMetadata {
 }
 
 impl DefinitionMetadata {
-    /// Whether the holdout excludes anyone. A missing or malformed holdout
-    /// excludes no one.
-    fn holdout_excludes(&self) -> bool {
-        self.holdout
-            .as_ref()
-            .and_then(|holdout| holdout.get("exclusion_percentage"))
-            .and_then(serde_json::Value::as_f64)
-            .is_some_and(|percentage| percentage > 0.0)
-    }
-
     /// The aggregation condition `index` uses: an explicit person condition
     /// targets persons, any other falls back to the flag's aggregation.
     fn condition_aggregation(
@@ -321,6 +422,38 @@ impl DefinitionMetadata {
         }
         condition.aggregation_group_type_index.or(flag_aggregation)
     }
+}
+
+/// An experiment holdout: the identifiers it excludes resolve to `holdout-<id>`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Holdout {
+    id: i64,
+    exclusion_percentage: f64,
+}
+
+impl Holdout {
+    /// `None`, so the flag is evaluated as if it had no holdout, unless the value
+    /// has an integer `id` and a numeric `exclusion_percentage`.
+    fn from_value(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            id: value.get("id")?.as_i64()?,
+            exclusion_percentage: value.get("exclusion_percentage")?.as_f64()?,
+        })
+    }
+
+    fn to_value(self) -> serde_json::Value {
+        serde_json::json!({"id": self.id, "exclusion_percentage": self.exclusion_percentage})
+    }
+
+    fn clamped_percentage(self) -> f64 {
+        self.exclusion_percentage.clamp(0.0, 100.0)
+    }
+}
+
+const DEVICE_ID_BUCKETING_IDENTIFIER: &str = "device_id";
+
+fn is_device_bucketing_identifier(value: Option<&serde_json::Value>) -> bool {
+    value.and_then(serde_json::Value::as_str) == Some(DEVICE_ID_BUCKETING_IDENTIFIER)
 }
 
 /// [`DefinitionMetadata`] by flag key. Flags without any are left out.
@@ -337,6 +470,10 @@ pub(crate) struct WireFlag {
     has_experiment: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ensure_experience_continuity: Option<bool>,
+    // Any JSON value, so an unexpected one means distinct ID bucketing rather
+    // than an unreadable flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucketing_identifier: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -353,6 +490,11 @@ struct WireFilters {
     early_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     feature_enrollment: Option<bool>,
+    /// Older definitions carry the bucketing identifier here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucketing_identifier: Option<serde_json::Value>,
+    // Any JSON value, so a malformed holdout is ignored rather than making the
+    // flag unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     holdout: Option<serde_json::Value>,
 }
@@ -446,14 +588,23 @@ impl WireFlag {
                 aggregation_group_type_index,
                 early_exit,
                 feature_enrollment: metadata.feature_enrollment.then_some(true),
-                holdout: metadata.holdout,
+                bucketing_identifier: None,
+                holdout: metadata.holdout.map(Holdout::to_value),
             },
             has_experiment,
             ensure_experience_continuity: metadata.ensure_experience_continuity.then_some(true),
+            bucketing_identifier: metadata
+                .device_bucketing
+                .then(|| serde_json::Value::from(DEVICE_ID_BUCKETING_IDENTIFIER)),
         }
     }
 
     pub(crate) fn into_parts(self) -> (FeatureFlag, DefinitionMetadata) {
+        let bucketing_identifier = self
+            .bucketing_identifier
+            .as_ref()
+            .filter(|value| !value.is_null() && value.as_str() != Some(""))
+            .or(self.filters.bucketing_identifier.as_ref());
         let person_conditions = self
             .filters
             .groups
@@ -478,7 +629,8 @@ impl WireFlag {
         let metadata = DefinitionMetadata {
             feature_enrollment: self.filters.feature_enrollment.unwrap_or(false),
             ensure_experience_continuity: self.ensure_experience_continuity.unwrap_or(false),
-            holdout: self.filters.holdout,
+            device_bucketing: is_device_bucketing_identifier(bucketing_identifier),
+            holdout: self.filters.holdout.as_ref().and_then(Holdout::from_value),
             person_conditions,
             filter_group_type_indexes,
         };
@@ -564,7 +716,8 @@ pub struct FeatureFlagCondition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "RawProperty")]
 pub struct Property {
-    /// The property key to match (e.g., "email", "country", "$feature/other-flag")
+    /// The property key to match (e.g., "email", "country"). For a flag
+    /// dependency (`type = "flag"`), the key of the referenced flag.
     pub key: String,
     /// The value to compare against. The presence operators (`"is_set"` and
     /// `"is_not_set"`) never read it, and the API may omit it for them; it
@@ -577,8 +730,9 @@ pub struct Property {
     /// `"is_not_set"`, `"is_date_before"`, `"is_date_after"`, and the
     /// `"semver_*"` operators used by PostHog version targeting.
     pub operator: String,
-    /// Property type. Use `Some("cohort")` for cohort membership checks; flag
-    /// dependency checks use a property key that starts with `$feature/`.
+    /// Property type. Use `Some("cohort")` for cohort membership checks and
+    /// `Some("flag")` with the `"flag_evaluates_to"` operator for flag
+    /// dependency checks.
     #[serde(rename = "type")]
     pub property_type: Option<String>,
 }
@@ -608,6 +762,8 @@ impl std::convert::TryFrom<RawProperty> for Property {
             None if matches!(raw.operator.as_str(), "is_set" | "is_not_set") => {
                 serde_json::Value::Null
             }
+            // A flag dependency without a value never matches, as on the server.
+            None if raw.property_type.as_deref() == Some("flag") => serde_json::Value::Null,
             // Any other operator compares against the value, so a filter
             // without one must not be read as a comparison against null.
             None => return Err("missing field `value`"),
@@ -779,22 +935,27 @@ impl KnownAbsentProperties {
                 .collect(),
         }
     }
-}
 
-impl KnownAbsentProperties {
     fn person_keys(&self) -> KnownAbsentKeys<'_> {
         KnownAbsentKeys {
             filter_type: "person",
             keys: &self.person,
         }
     }
+
+    fn group_keys(&self, group_type: &str) -> Option<KnownAbsentKeys<'_>> {
+        self.groups.get(group_type).map(|keys| KnownAbsentKeys {
+            filter_type: "group",
+            keys,
+        })
+    }
 }
 
 /// The known-absent keys that apply to one condition, with the filter type
 /// they resolve. Person keys resolve only `type: "person"` filters, and a
 /// group type's keys resolve only `type: "group"` filters that read that
-/// group type. Any other filter type, such as
-/// `person_metadata`, never resolves from a listing.
+/// group type. Any other filter type, such as `person_metadata`, never
+/// resolves from a listing.
 #[derive(Clone, Copy)]
 struct KnownAbsentKeys<'a> {
     filter_type: &'static str,
@@ -803,80 +964,8 @@ struct KnownAbsentKeys<'a> {
 
 impl KnownAbsentKeys<'_> {
     fn contains(&self, property: &Property) -> bool {
-        // Flag dependency filters are resolved by evaluating the flag, never
-        // by property absence.
         property.property_type.as_deref() == Some(self.filter_type)
-            && !property.key.starts_with("$feature/")
             && self.keys.contains(&property.key)
-    }
-}
-
-/// [`EvaluationContext`] plus the caller's known-absent keys, kept separate so
-/// `EvaluationContext` stays constructible with a struct literal.
-#[derive(Clone, Copy)]
-struct PropertyMatchContext<'a> {
-    evaluation: &'a EvaluationContext<'a>,
-    /// The caller's person properties. A group condition matches group
-    /// properties, so flag dependencies read these instead.
-    person_properties: &'a HashMap<String, serde_json::Value>,
-    known_absent: &'a KnownAbsentProperties,
-    /// Known-absent keys for the properties being matched: the person list, or
-    /// the list for the condition's group type.
-    known_absent_keys: Option<KnownAbsentKeys<'a>>,
-    /// Metadata of the loaded definitions, so flag dependencies honor it too.
-    metadata: &'a DefinitionMetadataMap,
-    /// The flags being evaluated, from the innermost dependency outward.
-    dependency_path: Option<&'a DependencyPath<'a>>,
-    /// Flag dependency work for this top-level evaluation.
-    dependency_results: &'a RefCell<DependencyResults>,
-    /// How many flag dependencies and cohort levels enclose the property being
-    /// matched. The top-level flag's properties are at depth 0.
-    nesting_depth: usize,
-}
-
-/// Flag dependency work shared by one top-level flag evaluation.
-#[derive(Default)]
-struct DependencyResults {
-    /// Results keyed by flag key. Within one top-level evaluation a flag's
-    /// result depends only on the shared inputs, so a flag referenced many
-    /// times is evaluated once. Results that depend on where the flag was
-    /// reached aren't stored.
-    values: HashMap<String, CachedDependency>,
-    /// Dependencies evaluated so far. Results that depend on where the flag was
-    /// reached aren't reused, so this bounds the work they can repeat.
-    evaluations: usize,
-    /// The deepest dependency or cohort level reached by the flag being
-    /// evaluated.
-    deepest_dependency: usize,
-    /// Whether the flag being evaluated hit the depth limit, the evaluation
-    /// budget or a cycle, so its result depends on where it was reached.
-    is_path_dependent: bool,
-}
-
-/// A flag dependency result, the inconclusive message if it had none, and how
-/// much deeper than the flag its dependencies reach.
-struct CachedDependency {
-    result: Result<FlagValue, String>,
-    height: usize,
-}
-
-/// One flag on the chain of flag dependencies being evaluated, so a flag that
-/// depends on itself, directly or through others, is rejected as a cycle.
-struct DependencyPath<'a> {
-    flag_key: &'a str,
-    parent: Option<&'a DependencyPath<'a>>,
-}
-
-impl DependencyPath<'_> {
-    fn contains(&self, flag_key: &str) -> bool {
-        let mut node = Some(self);
-        while let Some(current) = node {
-            if current.flag_key == flag_key {
-                return true;
-            }
-            node = current.parent;
-        }
-        false
     }
 }
 
@@ -916,7 +1005,7 @@ pub enum FeatureFlagsResponse {
         /// Whether the response was returned without evaluation because the
         /// project is over its feature-flag quota.
         #[serde(rename = "quotaLimited")]
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_quota_limited")]
         quota_limited: bool,
         /// Unique identifier for this evaluation request, propagated to
         /// `$feature_flag_called` events as `$feature_flag_request_id`
@@ -944,6 +1033,22 @@ pub enum FeatureFlagsResponse {
         #[serde(default)]
         errors: Option<Vec<String>>,
     },
+}
+
+/// `/flags` sends `quotaLimited` as the list of resources whose quota is spent,
+/// such as `["feature_flags"]`. Only `feature_flags` limits flag evaluation.
+/// Other values are ignored, and `null` means nothing is limited.
+fn deserialize_quota_limited<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Array(resources) => resources
+            .iter()
+            .any(|resource| resource.as_str() == Some("feature_flags")),
+        serde_json::Value::Bool(limited) => limited,
+        _ => false,
+    })
 }
 
 // Filter at the shared wire boundary so normalization and snapshots cannot
@@ -1080,9 +1185,13 @@ const LONG_SCALE: f64 = 0xFFFFFFFFFFFFFFFu64 as f64; // Must be exactly 15 F's t
 /// key, distinct_id, and salt combination. This ensures users get consistent
 /// flag values across requests.
 pub fn hash_key(key: &str, distinct_id: &str, salt: &str) -> f64 {
-    let hash_key = format!("{key}.{distinct_id}{salt}");
+    sha1_hash(&format!("{key}.{distinct_id}{salt}"))
+}
+
+/// The first 15 hex digits of the SHA-1 digest, scaled to [0, 1].
+fn sha1_hash(value: &str) -> f64 {
     let mut hasher = Sha1::new();
-    hasher.update(hash_key.as_bytes());
+    hasher.update(value.as_bytes());
     let result = hasher.finalize();
     // The top 60 bits of the digest, i.e. the integer value of its first 15 hex
     // digits. Matches the Python SDK's `int(sha1(...).hexdigest()[:15], 16)`.
@@ -1120,17 +1229,22 @@ enum ConditionTarget<'a> {
         properties: &'a HashMap<String, serde_json::Value>,
         known_absent_keys: Option<KnownAbsentKeys<'a>>,
     },
-    /// Skip this condition (group type unknown, or the required group key is
-    /// missing or empty).
+    /// Skip this condition (group type unknown or required group not passed in).
     Skip,
     /// Required group properties not provided — try other conditions, surface
     /// inconclusive if nothing else matches.
     Inconclusive,
+    /// A person condition of a device-bucketed flag whose hash needs the
+    /// missing device ID. Its filters are still read, so a mismatch decides it.
+    MissingDeviceId {
+        properties: &'a HashMap<String, serde_json::Value>,
+        known_absent_keys: Option<KnownAbsentKeys<'a>>,
+    },
 }
 
 /// The group type and key for group type `index`, when the type is known and
-/// its key is usable. An empty group key counts as no key, matching the PostHog
-/// Rust backend's `is_usable_group_key`.
+/// its key is usable. An empty key is no key, as the flags service's
+/// `is_usable_group_key` decides.
 fn usable_group_key<'a>(
     index: i32,
     groups: &'a HashMap<String, String>,
@@ -1141,50 +1255,57 @@ fn usable_group_key<'a>(
     Some((group_type, group_key))
 }
 
+fn no_properties() -> &'static HashMap<String, serde_json::Value> {
+    static NO_PROPERTIES: OnceLock<HashMap<String, serde_json::Value>> = OnceLock::new();
+    NO_PROPERTIES.get_or_init(HashMap::new)
+}
+
 /// Resolve effective bucketing id and properties for a single condition based on
-/// its effective aggregation group type index. Pure-person flags
-/// fall through with `distinct_id` and `person_properties`. Group conditions
-/// (either flag-level or per-condition aggregation) require the corresponding
-/// group key, and group properties unless the group type has known-absent keys.
+/// its effective aggregation group type index. Person conditions use the
+/// person bucketing ID and `person_properties`. Group conditions require the
+/// corresponding group key, and group properties unless the group type has
+/// known-absent keys.
 #[allow(clippy::too_many_arguments)]
 fn resolve_condition_target<'a>(
     effective_aggregation: Option<i32>,
-    distinct_id: &str,
+    person_bucketing_id: Option<&str>,
     person_properties: &'a HashMap<String, serde_json::Value>,
     groups: &HashMap<String, String>,
     group_properties: &'a HashMap<String, HashMap<String, serde_json::Value>>,
     group_type_mapping: &HashMap<String, String>,
     known_absent: &'a KnownAbsentProperties,
 ) -> ConditionTarget<'a> {
-    static NO_PROPERTIES: OnceLock<HashMap<String, serde_json::Value>> = OnceLock::new();
-
     match effective_aggregation {
-        None => ConditionTarget::Use {
-            bucketing: distinct_id.to_string(),
-            properties: person_properties,
-            known_absent_keys: Some(known_absent.person_keys()),
-        },
+        None => {
+            let known_absent_keys = Some(known_absent.person_keys());
+            match person_bucketing_id {
+                Some(bucketing) => ConditionTarget::Use {
+                    bucketing: bucketing.to_string(),
+                    properties: person_properties,
+                    known_absent_keys,
+                },
+                // Never hashed with the distinct ID instead, which could disagree
+                // with the flags service.
+                None => ConditionTarget::MissingDeviceId {
+                    properties: person_properties,
+                    known_absent_keys,
+                },
+            }
+        }
         Some(idx) => {
             let Some((group_type, group_key)) = usable_group_key(idx, groups, group_type_mapping)
             else {
                 return ConditionTarget::Skip;
             };
-            let known_absent_keys =
-                known_absent
-                    .groups
-                    .get(group_type)
-                    .map(|keys| KnownAbsentKeys {
-                        filter_type: "group",
-                        keys,
-                    });
-            let props = match group_properties.get(group_type) {
-                Some(props) => props,
-                None if known_absent_keys.is_some() => NO_PROPERTIES.get_or_init(HashMap::new),
+            let known_absent_keys = known_absent.group_keys(group_type);
+            let properties = match group_properties.get(group_type) {
+                Some(properties) => properties,
+                None if known_absent_keys.is_some() => no_properties(),
                 None => return ConditionTarget::Inconclusive,
             };
             ConditionTarget::Use {
                 bucketing: group_key.clone(),
-                properties: props,
+                properties,
                 known_absent_keys,
             }
         }
@@ -1254,9 +1375,6 @@ impl<'a> FilterSources<'a> {
     /// The source of a group filter whose `group_type_index` names a group
     /// type other than the condition's aggregation.
     fn group_type_source(&self, index: i32) -> FilterSource<'a> {
-        static NO_PROPERTIES: OnceLock<HashMap<String, serde_json::Value>> = OnceLock::new();
-        let no_properties = NO_PROPERTIES.get_or_init(HashMap::new);
-
         let Some(group_type) = self.group_type_mapping.get(&index.to_string()) else {
             // The flags service can't tell which supplied group has this
             // index, so with any group context the filter doesn't match.
@@ -1265,7 +1383,7 @@ impl<'a> FilterSources<'a> {
                 return FilterSource::NoMatch;
             }
             return FilterSource::Properties {
-                properties: no_properties,
+                properties: no_properties(),
                 known_absent_keys: None,
                 missing_is_absent: true,
             };
@@ -1274,13 +1392,8 @@ impl<'a> FilterSources<'a> {
             properties: self
                 .group_properties
                 .get(group_type)
-                .unwrap_or(no_properties),
-            known_absent_keys: self.known_absent.groups.get(group_type).map(|keys| {
-                KnownAbsentKeys {
-                    filter_type: "group",
-                    keys,
-                }
-            }),
+                .unwrap_or(no_properties()),
+            known_absent_keys: self.known_absent.group_keys(group_type),
             // Without a usable key there is no group to load properties for,
             // so the supplied ones are complete.
             missing_is_absent: usable_group_key(index, self.groups, self.group_type_mapping)
@@ -1304,6 +1417,55 @@ impl<'a> FilterSources<'a> {
                         }
                 })
     }
+
+    /// Matches filter `filter_index` of condition `condition_index` against
+    /// the properties it reads.
+    #[allow(clippy::too_many_arguments)]
+    fn match_filter<F: PropertyMatcher>(
+        &self,
+        condition_index: usize,
+        filter_index: usize,
+        property: &Property,
+        properties: &HashMap<String, serde_json::Value>,
+        known_absent_keys: Option<KnownAbsentKeys>,
+        property_matcher: &F,
+    ) -> Result<bool, MatchError> {
+        match self.source(condition_index, filter_index, property) {
+            FilterSource::Condition => property_matcher(property, properties, known_absent_keys),
+            FilterSource::Properties {
+                properties,
+                known_absent_keys,
+                missing_is_absent,
+            } => {
+                if missing_is_absent && !properties.contains_key(&property.key) {
+                    match_known_absent_property(property)
+                } else {
+                    property_matcher(property, properties, known_absent_keys)
+                }
+            }
+            FilterSource::NoMatch => Ok(false),
+        }
+    }
+}
+
+/// Matches one property filter against the condition's properties and the
+/// known-absent keys that apply to them.
+trait PropertyMatcher:
+    Fn(
+    &Property,
+    &HashMap<String, serde_json::Value>,
+    Option<KnownAbsentKeys>,
+) -> Result<bool, MatchError>
+{
+}
+
+impl<F> PropertyMatcher for F where
+    F: Fn(
+        &Property,
+        &HashMap<String, serde_json::Value>,
+        Option<KnownAbsentKeys>,
+    ) -> Result<bool, MatchError>
+{
 }
 
 /// Evaluate a feature flag definition against person and optional group
@@ -1326,13 +1488,11 @@ impl<'a> FilterSources<'a> {
 /// multivariate flags.
 ///
 /// A hand-built [`FeatureFlag`] can't express a condition with an explicit
-/// person aggregation (JSON `null` under a group flag), a holdout or a group
-/// filter's own `group_type_index`, so a condition without its own aggregation
-/// uses the flag's, holdouts are ignored and group filters read the
-/// condition's group type. Definitions loaded by
-/// [`LocalEvaluator`](crate::LocalEvaluator) follow the flags service for
-/// explicit person conditions and group filter indexes, and are inconclusive
-/// when their holdout excludes anyone.
+/// person aggregation (JSON `null` under a group flag) or a group filter's own
+/// `group_type_index`, so a condition without its own aggregation uses the
+/// flag's and group filters read the condition's group type. Definitions
+/// loaded by [`LocalEvaluator`](crate::LocalEvaluator) follow the flags service
+/// for both.
 ///
 /// # Errors
 ///
@@ -1350,7 +1510,7 @@ pub fn match_feature_flag(
 ) -> Result<FlagValue, InconclusiveMatchError> {
     evaluate_feature_flag(
         flag,
-        distinct_id,
+        Some(distinct_id),
         person_properties,
         groups,
         group_properties,
@@ -1361,12 +1521,62 @@ pub fn match_feature_flag(
             match_property_with_version(property, properties, 1, known_absent_keys)
         },
     )
+    .map_err(Into::into)
 }
 
+/// The condition's valid variant override, which decides its variant without
+/// the hash.
+fn variant_override<'a>(
+    flag: &FeatureFlag,
+    condition: &'a FeatureFlagCondition,
+) -> Option<&'a str> {
+    let variant_override = condition.variant.as_deref()?;
+    flag.filters
+        .multivariate
+        .as_ref()?
+        .variants
+        .iter()
+        .any(|variant| variant.key == variant_override)
+        .then_some(variant_override)
+}
+
+/// The device ID to bucket on: the explicit one, else a `$device_id` person
+/// property, as the flags service reads it. Empty strings are missing.
+pub(crate) fn resolve_device_id<'a>(
+    device_id: Option<&'a str>,
+    person_properties: &'a HashMap<String, serde_json::Value>,
+) -> Option<&'a str> {
+    device_id.filter(|id| !id.is_empty()).or_else(|| {
+        person_properties
+            .get("$device_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+    })
+}
+
+/// The identifier the flag's person-aggregated conditions hash. `None` when the
+/// flag buckets on a device ID and there is none.
+pub(crate) fn person_bucketing_id<'a>(
+    flag: &FeatureFlag,
+    metadata: &DefinitionMetadataMap,
+    distinct_id: &'a str,
+    device_id: Option<&'a str>,
+) -> Option<&'a str> {
+    if metadata
+        .get(&flag.key)
+        .is_some_and(|metadata| metadata.device_bucketing)
+    {
+        device_id
+    } else {
+        Some(distinct_id)
+    }
+}
+
+/// `person_bucketing_id` is from [`person_bucketing_id`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn match_feature_flag_with_version(
     flag: &FeatureFlag,
-    distinct_id: &str,
+    person_bucketing_id: Option<&str>,
     person_properties: &HashMap<String, serde_json::Value>,
     groups: &HashMap<String, String>,
     group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
@@ -1374,10 +1584,10 @@ pub(crate) fn match_feature_flag_with_version(
     property_matching_version: i64,
     known_absent: &KnownAbsentProperties,
     metadata: &DefinitionMetadataMap,
-) -> Result<FlagValue, InconclusiveMatchError> {
+) -> Result<FlagValue, MatchError> {
     evaluate_feature_flag(
         flag,
-        distinct_id,
+        person_bucketing_id,
         person_properties,
         groups,
         group_properties,
@@ -1411,56 +1621,54 @@ enum ConditionMatch {
     OutOfRolloutBound,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn is_condition_match<'a, F>(
-    flag: &FeatureFlag,
-    bucketing_id: &str,
-    condition_index: usize,
-    condition: &FeatureFlagCondition,
+/// One condition with the properties and known-absent keys its filters read.
+struct ConditionInputs<'a> {
+    index: usize,
+    condition: &'a FeatureFlagCondition,
     properties: &'a HashMap<String, serde_json::Value>,
     known_absent_keys: Option<KnownAbsentKeys<'a>>,
-    filter_sources: &FilterSources<'a>,
+    sources: &'a FilterSources<'a>,
+}
+
+/// Whether every filter of the condition matches. Filters in a condition have
+/// no defined order, so an inconclusive filter doesn't stop the loop: a later
+/// filter can still rule the condition out.
+fn condition_filters_match<F: PropertyMatcher>(
+    inputs: &ConditionInputs,
     property_matcher: &F,
-) -> Result<ConditionMatch, InconclusiveMatchError>
-where
-    F: PropertyMatcher,
-{
-    // Check properties first. The caller supplies either the basic matcher or
-    // the context-aware matcher; rollout handling remains identical.
-    // Filters in a condition have no defined order, so an inconclusive filter
-    // doesn't stop the loop: a later filter can still rule the condition out.
-    let mut inconclusive = None;
-    for (filter_index, prop) in condition.properties.iter().enumerate() {
-        let result = match filter_sources.source(condition_index, filter_index, prop) {
-            FilterSource::Condition => property_matcher(prop, properties, known_absent_keys),
-            FilterSource::Properties {
-                properties,
-                known_absent_keys,
-                missing_is_absent,
-            } => {
-                // A flag dependency is resolved by evaluating the flag, never
-                // by property absence.
-                if missing_is_absent
-                    && !prop.key.starts_with("$feature/")
-                    && !properties.contains_key(&prop.key)
-                {
-                    match_known_absent_property(prop)
-                } else {
-                    property_matcher(prop, properties, known_absent_keys)
-                }
-            }
-            FilterSource::NoMatch => Ok(false),
-        };
-        match result {
+) -> Result<bool, MatchError> {
+    let mut inconclusive: Option<MatchError> = None;
+    for (filter_index, prop) in inputs.condition.properties.iter().enumerate() {
+        match inputs.sources.match_filter(
+            inputs.index,
+            filter_index,
+            prop,
+            inputs.properties,
+            inputs.known_absent_keys,
+            property_matcher,
+        ) {
             Ok(true) => {}
-            Ok(false) => return Ok(ConditionMatch::NoMatch),
-            Err(err) => {
-                inconclusive.get_or_insert(err);
-            }
+            Ok(false) => return Ok(false),
+            Err(err) => inconclusive = Some(keep_higher_precedence(inconclusive, err)),
         }
     }
-    if let Some(err) = inconclusive {
-        return Err(err);
+    match inconclusive {
+        Some(err) => Err(err),
+        None => Ok(true),
+    }
+}
+
+fn is_condition_match<F: PropertyMatcher>(
+    flag: &FeatureFlag,
+    bucketing_id: &str,
+    inputs: &ConditionInputs,
+    property_matcher: &F,
+) -> Result<ConditionMatch, MatchError> {
+    let condition = inputs.condition;
+    // Check properties first. The caller supplies either the basic matcher or
+    // the context-aware matcher; rollout handling remains identical.
+    if !condition_filters_match(inputs, property_matcher)? {
+        return Ok(ConditionMatch::NoMatch);
     }
 
     // If all properties match (or no properties), check rollout percentage
@@ -1482,13 +1690,11 @@ where
 /// the flag itself) targets a group via `aggregation_group_type_index`.
 ///
 /// A hand-built [`FeatureFlag`] can't express a condition with an explicit
-/// person aggregation (JSON `null` under a group flag), a holdout or a group
-/// filter's own `group_type_index`, so a condition without its own aggregation
-/// uses the flag's, holdouts are ignored and group filters read the
-/// condition's group type. Definitions loaded by
-/// [`LocalEvaluator`](crate::LocalEvaluator) follow the flags service for
-/// explicit person conditions and group filter indexes, and are inconclusive
-/// when their holdout excludes anyone.
+/// person aggregation (JSON `null` under a group flag) or a group filter's own
+/// `group_type_index`, so a condition without its own aggregation uses the
+/// flag's and group filters read the condition's group type. Definitions
+/// loaded by [`LocalEvaluator`](crate::LocalEvaluator) follow the flags service
+/// for both.
 ///
 /// # Errors
 ///
@@ -1506,7 +1712,38 @@ pub fn match_feature_flag_with_context(
         ctx,
         &KnownAbsentProperties::default(),
         &HashMap::new(),
+        None,
     )
+    .map_err(Into::into)
+}
+
+/// Referenced flags already evaluated with one evaluation context. Results that
+/// depend on the path that reached a flag are left out, so the cache can be
+/// shared by every flag evaluated with that context. The evaluation budget is
+/// shared too, so a bulk pass can't spend it once per flag.
+pub(crate) struct DependencyResults {
+    results: RefCell<HashMap<String, Result<FlagValue, MatchError>>>,
+    evaluations: Cell<usize>,
+    max_evaluations: usize,
+}
+
+impl DependencyResults {
+    /// For evaluating `flag_count` flags with one context. Each flag is
+    /// evaluated at most once as a dependency unless a path to it fails, so
+    /// the budget only runs out on cycles or over-deep chains.
+    pub(crate) fn new(flag_count: usize) -> Self {
+        Self {
+            results: RefCell::default(),
+            evaluations: Cell::new(0),
+            max_evaluations: MAX_FLAG_DEPENDENCY_EVALUATIONS.saturating_add(flag_count),
+        }
+    }
+}
+
+impl Default for DependencyResults {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 #[cfg(test)]
@@ -1515,55 +1752,100 @@ pub(crate) fn match_feature_flag_with_known_absent(
     person_properties: &HashMap<String, serde_json::Value>,
     ctx: &EvaluationContext,
     known_absent: &KnownAbsentProperties,
-) -> Result<FlagValue, InconclusiveMatchError> {
-    match_flag_definition(flag, person_properties, ctx, known_absent, &HashMap::new())
+) -> Result<FlagValue, MatchError> {
+    match_flag_definition(
+        flag,
+        person_properties,
+        ctx,
+        known_absent,
+        &HashMap::new(),
+        None,
+    )
 }
 
 /// [`match_feature_flag_with_context`] with the caller's known-absent keys and
-/// the metadata of loaded definitions.
+/// the metadata of loaded definitions. `device_id` is from
+/// [`resolve_device_id`].
 pub(crate) fn match_flag_definition(
     flag: &FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
     ctx: &EvaluationContext,
     known_absent: &KnownAbsentProperties,
     metadata: &DefinitionMetadataMap,
-) -> Result<FlagValue, InconclusiveMatchError> {
-    match_feature_flag_in_context(
+    device_id: Option<&str>,
+) -> Result<FlagValue, MatchError> {
+    match_flag_definition_with_results(
         flag,
         person_properties,
         ctx,
         known_absent,
         metadata,
-        None,
-        &RefCell::default(),
-        0,
+        device_id,
+        &DependencyResults::default(),
     )
 }
 
-/// Evaluates a top-level flag, or a flag dependency with the same top-level
-/// inputs. `dependency_path` holds the flags already being evaluated, and
-/// `nesting_depth` is the depth of the flag's properties.
-#[allow(clippy::too_many_arguments)]
-fn match_feature_flag_in_context(
+/// [`match_flag_definition`] reusing the dependency results of other flags
+/// evaluated with the same `ctx`, `person_properties`, `known_absent` and
+/// `device_id`.
+pub(crate) fn match_flag_definition_with_results(
     flag: &FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
     ctx: &EvaluationContext,
     known_absent: &KnownAbsentProperties,
     metadata: &DefinitionMetadataMap,
-    dependency_path: Option<&DependencyPath>,
-    dependency_results: &RefCell<DependencyResults>,
-    nesting_depth: usize,
-) -> Result<FlagValue, InconclusiveMatchError> {
-    if let Some(result) = metadata_result(flag, person_properties, known_absent, metadata) {
+    device_id: Option<&str>,
+    dependency_results: &DependencyResults,
+) -> Result<FlagValue, MatchError> {
+    let path = DependencyPath {
+        flag_key: &flag.key,
+        parent: None,
+        depth: 0,
+    };
+    let path_failures = Cell::new(0);
+    let scope = EvaluationScope {
+        ctx,
+        person_properties,
+        known_absent,
+        known_absent_keys: None,
+        metadata,
+        device_id,
+        dependency_path: Some(&path),
+        dependency_results,
+        path_failures: &path_failures,
+    };
+    evaluate_flag_in_scope(flag, scope)
+}
+
+fn evaluate_flag_in_scope(
+    flag: &FeatureFlag,
+    scope: EvaluationScope,
+) -> Result<FlagValue, MatchError> {
+    let EvaluationScope {
+        ctx,
+        person_properties,
+        known_absent,
+        metadata,
+        device_id,
+        ..
+    } = scope;
+    let person_bucketing_id = person_bucketing_id(flag, metadata, ctx.distinct_id, device_id);
+    if let Some(result) = metadata_result(
+        flag,
+        person_properties,
+        known_absent,
+        metadata,
+        person_bucketing_id,
+        ctx.groups,
+        ctx.group_type_mapping,
+        ctx.flags,
+        ctx.cohorts,
+    ) {
         return result;
     }
-    let dependency_path = DependencyPath {
-        flag_key: &flag.key,
-        parent: dependency_path,
-    };
     evaluate_feature_flag(
         flag,
-        ctx.distinct_id,
+        person_bucketing_id,
         person_properties,
         ctx.groups,
         ctx.group_properties,
@@ -1571,63 +1853,134 @@ fn match_feature_flag_in_context(
         known_absent,
         metadata.get(&flag.key),
         |property, properties, known_absent_keys| {
-            match_property_in_context(
+            match_property_in_scope(
                 property,
                 properties,
-                &PropertyMatchContext {
-                    evaluation: ctx,
-                    person_properties,
-                    known_absent,
+                EvaluationScope {
                     known_absent_keys,
-                    metadata,
-                    dependency_path: Some(&dependency_path),
-                    dependency_results,
-                    nesting_depth,
+                    ..scope
                 },
             )
         },
     )
 }
 
-/// Matches one property filter against the condition's properties and the
-/// known-absent keys that apply to them.
-trait PropertyMatcher:
-    Fn(
-    &Property,
-    &HashMap<String, serde_json::Value>,
-    Option<KnownAbsentKeys>,
-) -> Result<bool, InconclusiveMatchError>
-{
-}
-
-impl<F> PropertyMatcher for F where
-    F: Fn(
-        &Property,
-        &HashMap<String, serde_json::Value>,
-        Option<KnownAbsentKeys>,
-    ) -> Result<bool, InconclusiveMatchError>
-{
-}
-
-/// The result of an active flag whose metadata decides it before its group
-/// aggregation and release conditions are read.
+/// The result of an active flag whose metadata decides it before its release
+/// conditions are read: experience continuity, then feature enrollment, then
+/// the holdout. `person_bucketing_id` is from [`person_bucketing_id`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn metadata_result(
     flag: &FeatureFlag,
     person_properties: &HashMap<String, serde_json::Value>,
     known_absent: &KnownAbsentProperties,
     metadata: &DefinitionMetadataMap,
-) -> Option<Result<FlagValue, InconclusiveMatchError>> {
+    person_bucketing_id: Option<&str>,
+    groups: &HashMap<String, String>,
+    group_type_mapping: &HashMap<String, String>,
+    flags: &HashMap<String, FeatureFlag>,
+    cohorts: &HashMap<String, CohortDefinition>,
+) -> Option<Result<FlagValue, MatchError>> {
     let metadata = metadata.get(&flag.key).filter(|_| flag.active)?;
     if metadata.ensure_experience_continuity {
-        return Some(Err(InconclusiveMatchError::new(
+        return Some(Err(MatchError::with_reason(
             "Flag has experience continuity enabled",
+            UnresolvedFlagReason::ExperienceContinuity,
         )));
     }
     let enrollment_key = format!("$feature_enrollment/{}", flag.key);
     // A listed enrollment key means the person isn't enrolled, even when a
     // value was supplied, so the holdout and release conditions decide.
-    (metadata.feature_enrollment && !known_absent.person.contains(&enrollment_key))
-        .then(|| match_feature_enrollment(&enrollment_key, person_properties))
+    if metadata.feature_enrollment && !known_absent.person.contains(&enrollment_key) {
+        return Some(match_feature_enrollment(&enrollment_key, person_properties));
+    }
+    let holdout = metadata.holdout?;
+    // The holdout hashes the flag-level identity, whatever a condition aggregates on.
+    let identity = match flag.filters.aggregation_group_type_index {
+        None => person_bucketing_id.ok_or_else(|| {
+            MatchError::missing_context("Flag has a holdout and its device ID was not passed")
+        }),
+        Some(index) => match group_type_mapping.get(&index.to_string()) {
+            // Passing a group key can't resolve an index with no group type.
+            None => Err(MatchError::new(
+                "Flag has a holdout on a group type index with no group type",
+            )),
+            Some(group_type) => groups
+                .get(group_type)
+                .map(String::as_str)
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| {
+                    MatchError::missing_context(
+                        "Flag has a holdout and its group key was not passed",
+                    )
+                }),
+        },
+    };
+    let identity_error = match identity {
+        Ok(bucketing_id) => return match_holdout(holdout, bucketing_id),
+        // A 0% holdout excludes no one, so it needs no identity. Any other
+        // percentage is left to `/flags`, as the sdk-specs require: the flags
+        // service holds everyone out at 100% without hashing, but below that
+        // it hashes an empty identifier, which a local result can't reproduce.
+        Err(_) if holdout.clamped_percentage() <= 0.0 => return None,
+        Err(error) => error,
+    };
+    // The holdout stops evaluation, so the release conditions it skips
+    // contribute no cause, as the sdk-specs require. Only a cause in the flag's
+    // own definition, which passing the identity can't fix, outranks it.
+    Some(Err(match definition_cause(flag, flags, cohorts) {
+        Some(cause) => keep_higher_precedence(Some(identity_error), cause),
+        None => identity_error,
+    }))
+}
+
+/// An `unsupported_definition` cause in the release conditions, found without
+/// evaluating any filter, dependency or cohort membership: an unsupported
+/// filter type or operator, a malformed target, or a dependency or cohort with
+/// no loaded definition.
+fn definition_cause(
+    flag: &FeatureFlag,
+    flags: &HashMap<String, FeatureFlag>,
+    cohorts: &HashMap<String, CohortDefinition>,
+) -> Option<MatchError> {
+    flag.filters
+        .groups
+        .iter()
+        .flat_map(|condition| &condition.properties)
+        .find_map(|property| match property.property_type.as_deref() {
+            Some("flag") => (!flags.contains_key(&property.key)).then(|| {
+                MatchError::new(&format!("Flag '{}' not found in local cache", property.key))
+            }),
+            Some("cohort") => match cohort_id_to_string(&property.value) {
+                Some(id) if cohorts.contains_key(&id) => None,
+                Some(id) => Some(MatchError::new(&format!(
+                    "Cohort '{id}' not found in local cache"
+                ))),
+                None => Some(MatchError::new("Cohort ID must be a string or number")),
+            },
+            _ => check_property_filter_type(property)
+                .and_then(|()| check_filter_definition(property))
+                .err(),
+        })
+}
+
+const HOLDOUT_HASH_PREFIX: &str = "holdout-";
+
+/// `Some(holdout-<id>)` when the identifier is held out, `None` to continue with
+/// the release conditions.
+fn match_holdout(holdout: Holdout, bucketing_id: &str) -> Option<Result<FlagValue, MatchError>> {
+    let percentage = holdout.clamped_percentage();
+    let held_out = FlagValue::String(format!("{HOLDOUT_HASH_PREFIX}{}", holdout.id));
+    if percentage >= 100.0 {
+        return Some(Ok(held_out));
+    }
+    // Inclusive, so an exact zero hash is held out even at 0%.
+    (holdout_hash(bucketing_id) <= percentage / 100.0).then_some(Ok(held_out))
+}
+
+/// The flags service's holdout hash of `holdout-<identifier>`, without the flag
+/// key or a salt.
+fn holdout_hash(bucketing_id: &str) -> f64 {
+    sha1_hash(&format!("{HOLDOUT_HASH_PREFIX}{bucketing_id}"))
 }
 
 /// An early-access feature flag returns the person's enrollment at once:
@@ -1637,9 +1990,9 @@ pub(crate) fn metadata_result(
 fn match_feature_enrollment(
     enrollment_key: &str,
     person_properties: &HashMap<String, serde_json::Value>,
-) -> Result<FlagValue, InconclusiveMatchError> {
+) -> Result<FlagValue, MatchError> {
     match person_properties.get(enrollment_key) {
-        None => Err(InconclusiveMatchError::new(&format!(
+        None => Err(MatchError::missing_context(&format!(
             "Flag has feature enrollment and '{enrollment_key}' was not passed"
         ))),
         Some(serde_json::Value::Bool(enrolled)) => Ok(FlagValue::Boolean(*enrolled)),
@@ -1648,12 +2001,67 @@ fn match_feature_enrollment(
     }
 }
 
+/// What property filters are matched in, in addition to the properties of the
+/// condition's target.
+#[derive(Clone, Copy)]
+struct EvaluationScope<'a> {
+    ctx: &'a EvaluationContext<'a>,
+    /// The person's properties, also where the condition targets a group.
+    person_properties: &'a HashMap<String, serde_json::Value>,
+    /// The caller's known-absent keys, so flag dependencies honor them too.
+    known_absent: &'a KnownAbsentProperties,
+    /// Known-absent keys for the properties being matched: the person list, or
+    /// the list for the group type being read.
+    known_absent_keys: Option<KnownAbsentKeys<'a>>,
+    metadata: &'a DefinitionMetadataMap,
+    /// From [`resolve_device_id`], so flag dependencies bucket on it too.
+    device_id: Option<&'a str>,
+    /// The flag dependencies being resolved above this evaluation.
+    dependency_path: Option<&'a DependencyPath<'a>>,
+    /// Referenced flags already evaluated with this context, so a flag several
+    /// filters depend on is evaluated once, as on the server.
+    dependency_results: &'a DependencyResults,
+    /// Cycles, depth-limit and budget failures found so far. They depend on
+    /// how a flag was reached, so a result that met one isn't cached.
+    path_failures: &'a Cell<usize>,
+}
+
+/// Deeper chains are inconclusive, so a long chain can't exhaust the stack.
+const MAX_FLAG_DEPENDENCY_DEPTH: usize = 100;
+
+/// Each referenced flag is evaluated once per call unless a path to it fails,
+/// so only a cycle or an over-deep chain repeats work. Past this many
+/// evaluations, plus one per flag in a bulk pass, the remaining flags are
+/// inconclusive instead of stalling the caller.
+const MAX_FLAG_DEPENDENCY_EVALUATIONS: usize = 10_000;
+
+/// One flag on the path of dependencies being resolved, linked to the flag
+/// that depends on it.
+struct DependencyPath<'a> {
+    flag_key: &'a str,
+    parent: Option<&'a DependencyPath<'a>>,
+    depth: usize,
+}
+
+impl DependencyPath<'_> {
+    fn contains(&self, flag_key: &str) -> bool {
+        let mut path = Some(self);
+        while let Some(current) = path {
+            if current.flag_key == flag_key {
+                return true;
+            }
+            path = current.parent;
+        }
+        false
+    }
+}
+
 /// Shared feature flag evaluation engine. Public entry points differ only in
 /// how individual properties are matched.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_feature_flag<F>(
     flag: &FeatureFlag,
-    distinct_id: &str,
+    person_bucketing_id: Option<&str>,
     person_properties: &HashMap<String, serde_json::Value>,
     groups: &HashMap<String, String>,
     group_properties: &HashMap<String, HashMap<String, serde_json::Value>>,
@@ -1661,7 +2069,7 @@ fn evaluate_feature_flag<F>(
     known_absent: &KnownAbsentProperties,
     definition: Option<&DefinitionMetadata>,
     property_matcher: F,
-) -> Result<FlagValue, InconclusiveMatchError>
+) -> Result<FlagValue, MatchError>
 where
     F: PropertyMatcher,
 {
@@ -1673,48 +2081,13 @@ where
     let definition = definition.unwrap_or(&no_metadata);
     let flag_aggregation = flag.filters.aggregation_group_type_index;
 
-    // The flags service checks the holdout before the release conditions, and
-    // this SDK doesn't evaluate holdouts, so only the server can tell whether
-    // the holdout catches the flag. Without a usable group key the cause is the
-    // missing context, which the message names first.
-    if definition.holdout_excludes() {
-        let message = if flag_aggregation
-            .is_some_and(|index| usable_group_key(index, groups, group_type_mapping).is_none())
-        {
-            "Flag has a holdout and its group key is missing"
-        } else {
-            "Flag has a holdout, which local evaluation doesn't support"
-        };
-        return Err(InconclusiveMatchError::new(message));
-    }
-
-    let mut is_inconclusive = false;
+    let mut inconclusive_reason: Option<UnresolvedFlagReason> = None;
+    // The dependency failures of the conditions that stayed inconclusive.
+    let mut dependency_failures = MatchError::new("");
 
     for (index, condition) in flag.filters.groups.iter().enumerate() {
         let aggregation = definition.condition_aggregation(index, condition, flag_aggregation);
-        let (effective_bucketing, effective_properties, known_absent_keys) =
-            match resolve_condition_target(
-                aggregation,
-                distinct_id,
-                person_properties,
-                groups,
-                group_properties,
-                group_type_mapping,
-                known_absent,
-            ) {
-                ConditionTarget::Use {
-                    bucketing,
-                    properties,
-                    known_absent_keys,
-                } => (bucketing, properties, known_absent_keys),
-                ConditionTarget::Skip => continue,
-                ConditionTarget::Inconclusive => {
-                    is_inconclusive = true;
-                    continue;
-                }
-            };
-
-        let filter_sources = FilterSources {
+        let sources = FilterSources {
             condition_aggregation: aggregation,
             person_properties,
             groups,
@@ -1723,31 +2096,94 @@ where
             known_absent,
             definition,
         };
-        match is_condition_match(
-            flag,
-            &effective_bucketing,
+        let condition_inputs = |properties, known_absent_keys| ConditionInputs {
             index,
             condition,
-            effective_properties,
+            properties,
             known_absent_keys,
-            &filter_sources,
-            &property_matcher,
+            sources: &sources,
+        };
+        let (effective_bucketing, inputs) = match resolve_condition_target(
+            aggregation,
+            person_bucketing_id,
+            person_properties,
+            groups,
+            group_properties,
+            group_type_mapping,
+            known_absent,
         ) {
-            Ok(ConditionMatch::Match) => {
-                if let Some(variant_override) = &condition.variant {
-                    let is_valid = flag
-                        .filters
-                        .multivariate
-                        .as_ref()
-                        .is_some_and(|multivariate| {
-                            multivariate
-                                .variants
-                                .iter()
-                                .any(|variant| variant.key == *variant_override)
-                        });
-                    if is_valid {
-                        return Ok(FlagValue::String(variant_override.clone()));
+            ConditionTarget::Use {
+                bucketing,
+                properties,
+                known_absent_keys,
+            } => (bucketing, condition_inputs(properties, known_absent_keys)),
+            ConditionTarget::Skip => continue,
+            ConditionTarget::Inconclusive => {
+                // The group properties are missing, but a filter can still have
+                // a cause that outranks that, such as an unsupported operator
+                // or an unresolved dependency.
+                let mut reason = UnresolvedFlagReason::MissingContext;
+                let mut condition_failures = MatchError::new("");
+                for (filter_index, property) in condition.properties.iter().enumerate() {
+                    match sources.match_filter(
+                        index,
+                        filter_index,
+                        property,
+                        no_properties(),
+                        None,
+                        &property_matcher,
+                    ) {
+                        Ok(false) => {
+                            // A false filter rules the condition out, so its
+                            // other filters don't contribute a cause.
+                            reason = UnresolvedFlagReason::MissingContext;
+                            condition_failures = MatchError::new("");
+                            break;
+                        }
+                        Ok(true) => {}
+                        Err(error) => {
+                            reason = UnresolvedFlagReason::pick(Some(reason), error.reason);
+                            condition_failures.absorb_dependency_failures(&error);
+                        }
                     }
+                }
+                dependency_failures.absorb_dependency_failures(&condition_failures);
+                inconclusive_reason = Some(UnresolvedFlagReason::pick(inconclusive_reason, reason));
+                continue;
+            }
+            ConditionTarget::MissingDeviceId {
+                properties,
+                known_absent_keys,
+            } => {
+                // Only a filter mismatch decides it; otherwise the hash needs the device ID.
+                let error = match condition_filters_match(
+                    &condition_inputs(properties, known_absent_keys),
+                    &property_matcher,
+                ) {
+                    Ok(false) => continue,
+                    Ok(true) => MatchError::missing_context(
+                        "Flag buckets on a device ID and none was passed",
+                    ),
+                    Err(error) => keep_higher_precedence(
+                        Some(MatchError::missing_context(
+                            "Flag buckets on a device ID and none was passed",
+                        )),
+                        error,
+                    ),
+                };
+                inconclusive_reason = Some(UnresolvedFlagReason::pick(
+                    inconclusive_reason,
+                    error.reason,
+                ));
+                dependency_failures.absorb_dependency_failures(&error);
+                continue;
+            }
+        };
+
+        match is_condition_match(flag, &effective_bucketing, &inputs, &property_matcher) {
+            Ok(ConditionMatch::Match) => {
+                if let Some(variant_override) = variant_override(flag, condition) {
+                    return Ok(FlagValue::String(variant_override.to_string()));
                 }
 
                 if let Some(variant) = get_matching_variant(flag, &effective_bucketing) {
@@ -1763,26 +2199,45 @@ where
                 }
             }
             Ok(ConditionMatch::NoMatch) => continue,
-            Err(_) => is_inconclusive = true,
+            Err(err) => {
+                inconclusive_reason =
+                    Some(UnresolvedFlagReason::pick(inconclusive_reason, err.reason));
+                dependency_failures.absorb_dependency_failures(&err);
+            }
         }
     }
 
-    if is_inconclusive {
-        return Err(InconclusiveMatchError::new(
+    if let Some(reason) = inconclusive_reason {
+        let mut error = MatchError::with_reason(
             "Can't determine if feature flag is enabled or not with given properties",
-        ));
+            reason,
+        );
+        error.absorb_dependency_failures(&dependency_failures);
+        return Err(error);
     }
 
     Ok(FlagValue::Boolean(false))
 }
 
+fn keep_higher_precedence(current: Option<MatchError>, new: MatchError) -> MatchError {
+    let Some(current) = current else {
+        return new;
+    };
+    let (mut kept, other) =
+        if UnresolvedFlagReason::pick(Some(current.reason), new.reason) == current.reason {
+            (current, new)
+        } else {
+            (new, current)
+        };
+    kept.absorb_dependency_failures(&other);
+    kept
+}
+
 /// Match a property with additional context for cohorts and flag dependencies.
 ///
 /// Use this when evaluating local feature flag conditions that can reference
-/// cohort membership (`type = "cohort"`) or another feature flag via
-/// `$feature/<flag-key>`.
-///
-/// A referenced flag is evaluated with `properties` as the person properties.
+/// cohort membership (`type = "cohort"`) or another feature flag
+/// (`type = "flag"`).
 ///
 /// # Errors
 ///
@@ -1793,43 +2248,61 @@ pub fn match_property_with_context(
     properties: &HashMap<String, serde_json::Value>,
     ctx: &EvaluationContext,
 ) -> Result<bool, InconclusiveMatchError> {
-    match_property_in_context(
-        property,
-        properties,
-        &PropertyMatchContext {
-            evaluation: ctx,
-            person_properties: properties,
-            known_absent: &KnownAbsentProperties::default(),
-            known_absent_keys: None,
-            metadata: &HashMap::new(),
-            dependency_path: None,
-            dependency_results: &RefCell::default(),
-            nesting_depth: 0,
-        },
-    )
+    let scope = EvaluationScope {
+        ctx,
+        // Not read without metadata.
+        person_properties: properties,
+        known_absent: &KnownAbsentProperties::default(),
+        known_absent_keys: None,
+        metadata: &HashMap::new(),
+        device_id: None,
+        dependency_path: None,
+        dependency_results: &DependencyResults::default(),
+        path_failures: &Cell::new(0),
+    };
+    match_property_in_scope(property, properties, scope).map_err(Into::into)
 }
 
-fn match_property_in_context(
+fn match_property_in_scope(
     property: &Property,
     properties: &HashMap<String, serde_json::Value>,
-    ctx: &PropertyMatchContext,
-) -> Result<bool, InconclusiveMatchError> {
-    // Check if this is a cohort membership check
-    if property.property_type.as_deref() == Some("cohort") {
-        return match_cohort_property(property, properties, ctx);
+    scope: EvaluationScope,
+) -> Result<bool, MatchError> {
+    match property.property_type.as_deref() {
+        Some("cohort") => match_cohort_property(property, properties, scope),
+        Some("flag") => match_flag_dependency_property(property, scope),
+        // Use the same snapshot version for direct and recursive cohort leaves.
+        _ => match_property_with_version(
+            property,
+            properties,
+            scope.ctx.property_matching_version,
+            scope.known_absent_keys,
+        ),
     }
+}
 
-    // Check if this is a flag dependency check
-    if property.key.starts_with("$feature/") {
-        return match_flag_dependency_property(property, ctx);
+/// A `flag` leaf inside a cohort. The flags service doesn't resolve dependencies
+/// there: it matches the leaf's key against person properties, and
+/// `flag_evaluates_to`, which the property matcher rejects, never matches. Like
+/// the server, a leaf without a value only matches a presence operator.
+fn match_cohort_flag_leaf(
+    property: &Property,
+    properties: &HashMap<String, serde_json::Value>,
+    scope: EvaluationScope,
+) -> Result<bool, MatchError> {
+    let presence = matches!(property.operator.as_str(), "is_set" | "is_not_set");
+    if property.operator == "flag_evaluates_to" || (property.value.is_null() && !presence) {
+        return Ok(false);
     }
-
-    // Use the same snapshot version for direct and recursive cohort leaves.
+    let person_property = Property {
+        property_type: None,
+        ..property.clone()
+    };
     match_property_with_version(
-        property,
+        &person_property,
         properties,
-        ctx.evaluation.property_matching_version,
-        ctx.known_absent_keys,
+        scope.ctx.property_matching_version,
+        None,
     )
 }
 
@@ -1837,48 +2310,30 @@ fn match_property_in_context(
 fn match_cohort_property(
     property: &Property,
     properties: &HashMap<String, serde_json::Value>,
-    ctx: &PropertyMatchContext,
-) -> Result<bool, InconclusiveMatchError> {
+    scope: EvaluationScope,
+) -> Result<bool, MatchError> {
     let cohort_id = cohort_id_to_string(&property.value)
-        .ok_or_else(|| InconclusiveMatchError::new("Cohort ID must be a string or number"))?;
+        .ok_or_else(|| MatchError::new("Cohort ID must be a string or number"))?;
+
+    // Cohort references omit the operator in API payloads, so "exact" means membership.
+    let negated = match property.operator.as_str() {
+        "exact" | "in" => false,
+        "not_in" => true,
+        op => return Err(MatchError::new(&format!("Unknown cohort operator: {}", op))),
+    };
 
     // A cohort in a group condition gets no group known-absent keys. Its
     // person leaves read the person keys on their own.
-    let cohort_ctx = PropertyMatchContext {
-        evaluation: ctx.evaluation,
-        person_properties: ctx.person_properties,
-        known_absent: ctx.known_absent,
-        known_absent_keys: ctx
+    let scope = EvaluationScope {
+        known_absent_keys: scope
             .known_absent_keys
             .filter(|keys| keys.filter_type == "person"),
-        metadata: ctx.metadata,
-        dependency_path: ctx.dependency_path,
-        dependency_results: ctx.dependency_results,
-        nesting_depth: ctx.nesting_depth,
+        ..scope
     };
-    // Cohort levels count on from the enclosing flag dependency depth, so
-    // flags and cohorts share one depth limit.
     let mut active_cohorts = HashSet::new();
-    let is_in_cohort = match_cohort_by_id(
-        &cohort_id,
-        properties,
-        &cohort_ctx,
-        &mut active_cohorts,
-        ctx.nesting_depth,
-    )
-    .map_err(CohortMatchError::into_inconclusive)?;
-
-    // Cohort references omit the operator in API payloads, so "exact" means membership.
-    Ok(match property.operator.as_str() {
-        "exact" | "in" => is_in_cohort,
-        "not_in" => !is_in_cohort,
-        op => {
-            return Err(InconclusiveMatchError::new(&format!(
-                "Unknown cohort operator: {}",
-                op
-            )));
-        }
-    })
+    let is_in_cohort = match_cohort_by_id(&cohort_id, properties, scope, &mut active_cohorts, 0)
+        .map_err(CohortMatchError::into_inconclusive)?;
+    Ok(is_in_cohort != negated)
 }
 
 /// Cohort IDs arrive as either a JSON string or a number depending on where the
@@ -1894,13 +2349,13 @@ fn cohort_id_to_string(value: &serde_json::Value) -> Option<String> {
 
 #[derive(Debug)]
 enum CohortMatchError {
-    Inconclusive(InconclusiveMatchError),
-    InvalidDefinition(InconclusiveMatchError),
-    MissingCohort(InconclusiveMatchError),
+    Inconclusive(MatchError),
+    InvalidDefinition(MatchError),
+    MissingCohort(MatchError),
 }
 
 impl CohortMatchError {
-    fn into_inconclusive(self) -> InconclusiveMatchError {
+    fn into_inconclusive(self) -> MatchError {
         match self {
             Self::Inconclusive(error)
             | Self::InvalidDefinition(error)
@@ -1914,24 +2369,13 @@ impl CohortMatchError {
 }
 
 /// How deeply local cohort evaluation will recurse through cohort references
-/// and nested property groups combined, counting on from the flag dependency
-/// depth the cohort is reached at.
+/// and nested property groups combined.
 ///
 /// A cycle check alone bounds repeats, not depth: a chain of distinct cohorts is
 /// acyclic and still recurses once per link. Counting only cohort references is
 /// also insufficient because each cohort can contain nested property groups.
-/// Real cohort nesting is a handful of levels at most. Cached flag dependency
-/// results are reused only where their cohort levels fit under the flag
-/// dependency limit, so the two limits are the same.
-const MAX_COHORT_RESOLUTION_DEPTH: usize = MAX_FLAG_DEPENDENCY_DEPTH;
-
-/// How many flags deep local evaluation follows flag dependencies. Cohort levels
-/// a dependency is reached through count too, so alternating cohorts and flags
-/// can't nest past either limit.
-const MAX_FLAG_DEPENDENCY_DEPTH: usize = 100;
-
-/// How many flag dependencies one top-level flag evaluation evaluates at most.
-const MAX_FLAG_DEPENDENCY_EVALUATIONS: usize = 1000;
+/// Real cohort nesting is a handful of levels at most.
+const MAX_COHORT_RESOLUTION_DEPTH: usize = 100;
 
 /// Look up a cohort by ID and evaluate its property group against `properties`.
 ///
@@ -1943,40 +2387,36 @@ const MAX_FLAG_DEPENDENCY_EVALUATIONS: usize = 1000;
 fn match_cohort_by_id(
     cohort_id: &str,
     properties: &HashMap<String, serde_json::Value>,
-    ctx: &PropertyMatchContext,
+    scope: EvaluationScope,
     active_cohorts: &mut HashSet<String>,
     resolution_depth: usize,
 ) -> Result<bool, CohortMatchError> {
-    let cohort = ctx.evaluation.cohorts.get(cohort_id).ok_or_else(|| {
-        CohortMatchError::MissingCohort(InconclusiveMatchError::new(&format!(
+    let cohort = scope.ctx.cohorts.get(cohort_id).ok_or_else(|| {
+        CohortMatchError::MissingCohort(MatchError::new(&format!(
             "Cohort '{}' not found in local cache",
             cohort_id
         )))
     })?;
 
     if resolution_depth >= MAX_COHORT_RESOLUTION_DEPTH {
-        ctx.dependency_results.borrow_mut().is_path_dependent = true;
-        return Err(CohortMatchError::InvalidDefinition(
-            InconclusiveMatchError::new(&format!(
+        return Err(CohortMatchError::InvalidDefinition(MatchError::new(
+            &format!(
                 "Cohort '{}' is nested deeper than the limit of {}",
                 cohort_id, MAX_COHORT_RESOLUTION_DEPTH
-            )),
-        ));
+            ),
+        )));
     }
 
     if !active_cohorts.insert(cohort_id.to_string()) {
-        return Err(CohortMatchError::InvalidDefinition(
-            InconclusiveMatchError::new(&format!(
-                "Cohort '{}' is part of a reference cycle",
-                cohort_id
-            )),
-        ));
+        return Err(CohortMatchError::InvalidDefinition(MatchError::new(
+            &format!("Cohort '{}' is part of a reference cycle", cohort_id),
+        )));
     }
 
     let result = match_property_group(
         &cohort.properties,
         properties,
-        ctx,
+        scope,
         active_cohorts,
         resolution_depth,
     );
@@ -1997,22 +2437,17 @@ fn match_cohort_by_id(
 fn match_property_group(
     group: &serde_json::Value,
     properties: &HashMap<String, serde_json::Value>,
-    ctx: &PropertyMatchContext,
+    scope: EvaluationScope,
     active_cohorts: &mut HashSet<String>,
     resolution_depth: usize,
 ) -> Result<bool, CohortMatchError> {
     if resolution_depth >= MAX_COHORT_RESOLUTION_DEPTH {
-        ctx.dependency_results.borrow_mut().is_path_dependent = true;
-        return Err(CohortMatchError::InvalidDefinition(
-            InconclusiveMatchError::new(&format!(
+        return Err(CohortMatchError::InvalidDefinition(MatchError::new(
+            &format!(
                 "Cohort property groups are nested deeper than the limit of {}",
                 MAX_COHORT_RESOLUTION_DEPTH
-            )),
-        ));
-    }
-    {
-        let mut results = ctx.dependency_results.borrow_mut();
-        results.deepest_dependency = results.deepest_dependency.max(resolution_depth);
+            ),
+        )));
     }
 
     if let Some(arr) = group.as_array() {
@@ -2020,16 +2455,16 @@ fn match_property_group(
             "AND",
             arr,
             properties,
-            ctx,
+            scope,
             active_cohorts,
             resolution_depth,
         );
     }
 
     let Some(obj) = group.as_object() else {
-        return Err(CohortMatchError::InvalidDefinition(
-            InconclusiveMatchError::new("Cohort property group must be an object or array"),
-        ));
+        return Err(CohortMatchError::InvalidDefinition(MatchError::new(
+            "Cohort property group must be an object or array",
+        )));
     };
 
     // The backend serializes a valid empty PropertyGroup as an empty object.
@@ -2040,16 +2475,16 @@ fn match_property_group(
     let group_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("AND");
 
     let Some(values) = obj.get("values").and_then(|v| v.as_array()) else {
-        return Err(CohortMatchError::InvalidDefinition(
-            InconclusiveMatchError::new("Cohort property group values must be an array"),
-        ));
+        return Err(CohortMatchError::InvalidDefinition(MatchError::new(
+            "Cohort property group values must be an array",
+        )));
     };
 
     match_property_group_values(
         group_type,
         values,
         properties,
-        ctx,
+        scope,
         active_cohorts,
         resolution_depth,
     )
@@ -2066,7 +2501,7 @@ fn match_property_group_values(
     group_type: &str,
     values: &[serde_json::Value],
     properties: &HashMap<String, serde_json::Value>,
-    ctx: &PropertyMatchContext,
+    scope: EvaluationScope,
     active_cohorts: &mut HashSet<String>,
     resolution_depth: usize,
 ) -> Result<bool, CohortMatchError> {
@@ -2081,38 +2516,46 @@ fn match_property_group_values(
     for value in values {
         let result = if value.get("values").is_some() {
             // Nested property group.
-            match_property_group(value, properties, ctx, active_cohorts, resolution_depth + 1)
+            match_property_group(
+                value,
+                properties,
+                scope,
+                active_cohorts,
+                resolution_depth + 1,
+            )
         } else if value.get("type").and_then(|t| t.as_str()) == Some("cohort") {
             // A cohort filter nested inside another cohort.
-            match_nested_cohort(value, properties, ctx, active_cohorts, resolution_depth + 1)
+            match_nested_cohort(
+                value,
+                properties,
+                scope,
+                active_cohorts,
+                resolution_depth + 1,
+            )
         } else {
-            // Leaf property filter. A person leaf reads person properties
-            // whatever the condition aggregates on.
+            // Leaf property filter.
             match serde_json::from_value::<CohortProperty>(value.clone()) {
                 Ok(prop) => {
-                    let leaf_ctx = PropertyMatchContext {
-                        nesting_depth: resolution_depth + 1,
-                        ..*ctx
+                    let matches = match prop.property.property_type.as_deref() {
+                        Some("flag") => match_cohort_flag_leaf(&prop.property, properties, scope),
+                        // A person leaf reads person properties whatever the
+                        // condition aggregates on.
+                        Some("person") => match_property_in_scope(
+                            &prop.property,
+                            scope.person_properties,
+                            EvaluationScope {
+                                known_absent_keys: Some(scope.known_absent.person_keys()),
+                                ..scope
+                            },
+                        ),
+                        _ => match_property_in_scope(&prop.property, properties, scope),
                     };
-                    let (properties, leaf_ctx) =
-                        if prop.property.property_type.as_deref() == Some("person") {
-                            (
-                                ctx.person_properties,
-                                PropertyMatchContext {
-                                    known_absent_keys: Some(ctx.known_absent.person_keys()),
-                                    ..leaf_ctx
-                                },
-                            )
-                        } else {
-                            (properties, leaf_ctx)
-                        };
-                    match_property_in_context(&prop.property, properties, &leaf_ctx)
+                    matches.map(|matches| matches != prop.negation)
                 }
-                .map(|matches| matches != prop.negation)
                 .map_err(CohortMatchError::Inconclusive),
-                Err(e) => Err(CohortMatchError::InvalidDefinition(
-                    InconclusiveMatchError::new(&format!("Unable to parse cohort property: {}", e)),
-                )),
+                Err(e) => Err(CohortMatchError::InvalidDefinition(MatchError::new(
+                    &format!("Unable to parse cohort property: {}", e),
+                ))),
             }
         };
 
@@ -2121,6 +2564,12 @@ fn match_property_group_values(
             Ok(false) if is_and => decisive_result = Some(false),
             Ok(_) => {}
             Err(error) if error.requires_server_evaluation() => return Err(error),
+            Err(CohortMatchError::Inconclusive(error)) => {
+                inconclusive = Some(CohortMatchError::Inconclusive(keep_higher_precedence(
+                    inconclusive.map(CohortMatchError::into_inconclusive),
+                    error,
+                )))
+            }
             Err(error) => inconclusive = Some(error),
         }
     }
@@ -2142,7 +2591,7 @@ fn match_property_group_values(
 fn match_nested_cohort(
     value: &serde_json::Value,
     properties: &HashMap<String, serde_json::Value>,
-    ctx: &PropertyMatchContext,
+    scope: EvaluationScope,
     active_cohorts: &mut HashSet<String>,
     resolution_depth: usize,
 ) -> Result<bool, CohortMatchError> {
@@ -2150,7 +2599,7 @@ fn match_nested_cohort(
         .get("value")
         .and_then(cohort_id_to_string)
         .ok_or_else(|| {
-            CohortMatchError::InvalidDefinition(InconclusiveMatchError::new(
+            CohortMatchError::InvalidDefinition(MatchError::new(
                 "Nested cohort ID must be a string or number",
             ))
         })?;
@@ -2163,153 +2612,146 @@ fn match_nested_cohort(
     let is_member = match_cohort_by_id(
         &cohort_id,
         properties,
-        ctx,
+        scope,
         active_cohorts,
         resolution_depth,
     )?;
     Ok(is_member != negation)
 }
 
-/// Evaluate a flag dependency. The referenced flag is evaluated exactly as if
-/// it were evaluated directly with the same top-level inputs, so it uses its
-/// own aggregation, properties and bucketing identifier.
+/// Evaluate a flag dependency (`type = "flag"`), as the flags service does: the
+/// referenced flag is evaluated with the same inputs as if it were requested
+/// directly, then its value is compared with the expected one.
 fn match_flag_dependency_property(
     property: &Property,
-    ctx: &PropertyMatchContext,
-) -> Result<bool, InconclusiveMatchError> {
-    // Extract flag key from "$feature/flag-key"
-    let flag_key = property
-        .key
-        .strip_prefix("$feature/")
-        .ok_or_else(|| InconclusiveMatchError::new("Invalid flag dependency format"))?;
-
-    let flag = ctx.evaluation.flags.get(flag_key).ok_or_else(|| {
-        InconclusiveMatchError::new(&format!("Flag '{}' not found in local cache", flag_key))
-    })?;
-
-    let flag_value = evaluate_flag_dependency(flag, ctx)?;
-
-    // Compare the flag value with the expected value
-    let expected = &property.value;
-
-    let matches = match (&flag_value, expected) {
-        (FlagValue::Boolean(b), serde_json::Value::Bool(expected_b)) => b == expected_b,
-        (FlagValue::String(s), serde_json::Value::String(expected_s)) => {
-            s.eq_ignore_ascii_case(expected_s)
+    scope: EvaluationScope,
+) -> Result<bool, MatchError> {
+    // The server rejects any other operator or expected value for every flag
+    // value, so neither needs the referenced flag.
+    if property.operator != "flag_evaluates_to"
+        || !matches!(
+            property.value,
+            serde_json::Value::Bool(_) | serde_json::Value::String(_)
+        )
+    {
+        return Ok(false);
+    }
+    let flag_key = property.key.as_str();
+    let cached = scope
+        .dependency_results
+        .results
+        .borrow()
+        .get(flag_key)
+        .cloned();
+    let result = match cached {
+        Some(result) => result,
+        None => {
+            let path_failures = scope.path_failures.get();
+            let result = evaluate_dependency(flag_key, scope);
+            if scope.path_failures.get() == path_failures {
+                scope
+                    .dependency_results
+                    .results
+                    .borrow_mut()
+                    .insert(flag_key.to_string(), result.clone());
+            }
+            result
         }
-        (FlagValue::Boolean(true), serde_json::Value::String(s)) => {
-            // Flag is enabled (boolean true) but we're checking for a specific variant
-            // This should not match
-            s.is_empty() || s == "true"
-        }
-        (FlagValue::Boolean(false), serde_json::Value::String(s)) => s.is_empty() || s == "false",
-        (FlagValue::String(s), serde_json::Value::Bool(true)) => {
-            // Flag returns a variant string, checking for "enabled" (any variant is enabled)
-            !s.is_empty()
-        }
-        (FlagValue::String(_), serde_json::Value::Bool(false)) => false,
-        _ => false,
     };
-
-    // Handle different operators
-    Ok(match property.operator.as_str() {
-        "exact" => matches,
-        "is_not" => !matches,
-        op => {
-            return Err(InconclusiveMatchError::new(&format!(
-                "Unknown flag dependency operator: {}",
-                op
-            )));
-        }
-    })
+    let flag_value = result.map_err(|error| dependency_error(flag_key, error, scope))?;
+    Ok(flag_value_matches(&flag_value, &property.value))
 }
 
-/// Evaluate the flag a dependency filter references, or reuse its result from
-/// earlier in the same top-level evaluation.
-fn evaluate_flag_dependency(
-    flag: &FeatureFlag,
-    ctx: &PropertyMatchContext,
-) -> Result<FlagValue, InconclusiveMatchError> {
-    let results = ctx.dependency_results;
-    let depth = ctx.nesting_depth + 1;
-
-    if ctx
-        .dependency_path
-        .is_some_and(|path| path.contains(&flag.key))
-    {
-        results.borrow_mut().is_path_dependent = true;
-        return Err(InconclusiveMatchError::new(&format!(
-            "Flag '{}' is part of a dependency cycle",
-            flag.key
-        )));
-    }
-
-    if depth >= MAX_FLAG_DEPENDENCY_DEPTH {
-        results.borrow_mut().is_path_dependent = true;
-        return Err(InconclusiveMatchError::new(&format!(
-            "Flag dependency chain is deeper than the limit of {}",
-            MAX_FLAG_DEPENDENCY_DEPTH
-        )));
-    }
-
-    // A cached result whose dependencies don't fit under the limit from here
-    // is evaluated again, so it hits the limit exactly where a fresh
-    // evaluation would.
-    let cached = results.borrow().values.get(&flag.key).and_then(|cached| {
-        (depth + cached.height < MAX_FLAG_DEPENDENCY_DEPTH)
-            .then(|| (cached.result.clone(), depth + cached.height))
-    });
-    if let Some((result, deepest)) = cached {
-        let mut results = results.borrow_mut();
-        results.deepest_dependency = results.deepest_dependency.max(deepest);
-        return result.map_err(|message| InconclusiveMatchError::new(&message));
-    }
-
-    let (outer_deepest, outer_is_path_dependent) = {
-        let mut results = results.borrow_mut();
-        if results.evaluations >= MAX_FLAG_DEPENDENCY_EVALUATIONS {
-            results.is_path_dependent = true;
-            return Err(InconclusiveMatchError::new(&format!(
-                "Too many flag dependency evaluations, over the limit of {}",
-                MAX_FLAG_DEPENDENCY_EVALUATIONS
-            )));
-        }
-        results.evaluations += 1;
-        let outer = (results.deepest_dependency, results.is_path_dependent);
-        results.deepest_dependency = depth;
-        results.is_path_dependent = false;
-        outer
-    };
-
-    let result = match_feature_flag_in_context(
-        flag,
-        ctx.person_properties,
-        ctx.evaluation,
-        ctx.known_absent,
-        ctx.metadata,
-        ctx.dependency_path,
-        results,
-        depth,
+/// The failure of the flag that holds a dependency filter on `flag_key`.
+fn dependency_error(flag_key: &str, error: MatchError, scope: EvaluationScope) -> MatchError {
+    // The referenced flag's own cause belongs to its own entry. A missing
+    // definition, a dependency cycle or a chain past the dependency limits is a
+    // definition local evaluation doesn't support.
+    let unsupported = !error.cycle_starts.is_empty()
+        || error.dependency_limit
+        || !scope.ctx.flags.contains_key(flag_key);
+    let mut dependency_error = MatchError::with_reason(
+        &format!(
+            "Flag dependency '{flag_key}' can't be evaluated: {}",
+            error.message
+        ),
+        if unsupported {
+            UnresolvedFlagReason::UnsupportedDefinition
+        } else {
+            UnresolvedFlagReason::UnresolvedDependency
+        },
     );
-
-    let mut results = results.borrow_mut();
-    let inner_deepest = results.deepest_dependency;
-    let inner_is_path_dependent = results.is_path_dependent;
-    if !inner_is_path_dependent {
-        results.values.insert(
-            flag.key.clone(),
-            CachedDependency {
-                result: result
-                    .as_ref()
-                    .map(FlagValue::clone)
-                    .map_err(|error| error.message.clone()),
-                height: inner_deepest - depth,
-            },
-        );
+    dependency_error.absorb_dependency_failures(&error);
+    // A cycle ends at the flag it leads back to, so the flags above that one
+    // only depend on the cycle.
+    if let Some(path) = scope.dependency_path {
+        dependency_error.cycle_starts.remove(path.flag_key);
     }
-    results.deepest_dependency = outer_deepest.max(inner_deepest);
-    results.is_path_dependent = outer_is_path_dependent || inner_is_path_dependent;
-    result
+    dependency_error
+}
+
+fn evaluate_dependency(flag_key: &str, scope: EvaluationScope) -> Result<FlagValue, MatchError> {
+    let flag =
+        scope.ctx.flags.get(flag_key).ok_or_else(|| {
+            MatchError::new(&format!("Flag '{flag_key}' not found in local cache"))
+        })?;
+    if scope
+        .dependency_path
+        .is_some_and(|path| path.contains(flag_key))
+    {
+        scope.path_failures.set(scope.path_failures.get() + 1);
+        let mut error = MatchError::new(&format!(
+            "Circular dependency detected for flag '{flag_key}'"
+        ));
+        error.cycle_starts.insert(flag_key.to_string());
+        return Err(error);
+    }
+    let limit_error = |message: String| {
+        scope.path_failures.set(scope.path_failures.get() + 1);
+        let mut error = MatchError::new(&message);
+        error.dependency_limit = true;
+        error
+    };
+    let budget = scope.dependency_results;
+    let evaluations = budget.evaluations.get() + 1;
+    if evaluations > budget.max_evaluations {
+        return Err(limit_error(format!(
+            "Evaluated more than {} flag dependencies",
+            budget.max_evaluations
+        )));
+    }
+    budget.evaluations.set(evaluations);
+    let depth = scope.dependency_path.map_or(0, |path| path.depth + 1);
+    if depth > MAX_FLAG_DEPENDENCY_DEPTH {
+        return Err(limit_error(format!(
+            "Flag dependency chain is deeper than {MAX_FLAG_DEPENDENCY_DEPTH}"
+        )));
+    }
+    let path = DependencyPath {
+        flag_key,
+        parent: scope.dependency_path,
+        depth,
+    };
+    evaluate_flag_in_scope(
+        flag,
+        EvaluationScope {
+            dependency_path: Some(&path),
+            ..scope
+        },
+    )
+}
+
+/// The flags service's `match_flag_value_to_flag_filter`: `true` matches any
+/// enabled value, `false` only `false`, and a string only the identical variant.
+fn flag_value_matches(flag_value: &FlagValue, expected: &serde_json::Value) -> bool {
+    match expected {
+        serde_json::Value::Bool(true) => flag_value != &FlagValue::Boolean(false),
+        serde_json::Value::Bool(false) => flag_value == &FlagValue::Boolean(false),
+        serde_json::Value::String(expected) => {
+            matches!(flag_value, FlagValue::String(variant) if variant == expected)
+        }
+        _ => false,
+    }
 }
 
 /// Parse a relative date string like "-7d", "7d", "-24h", "-2w", "-3m" or "-1y".
@@ -2498,13 +2940,13 @@ fn parse_semver_wildcard(pattern: &str) -> Option<(SemverTuple, SemverTuple)> {
         // "X.*" pattern
         [major_str, "*"] => {
             let major = parse_semver_numeric(major_str)?;
-            Some(((major, 0, 0), (major + 1, 0, 0)))
+            Some(((major, 0, 0), (major.checked_add(1)?, 0, 0)))
         }
         // "X.Y.*" pattern
         [major_str, minor_str, "*"] => {
             let major = parse_semver_numeric(major_str)?;
             let minor = parse_semver_numeric(minor_str)?;
-            Some(((major, minor, 0), (major, minor + 1, 0)))
+            Some(((major, minor, 0), (major, minor.checked_add(1)?, 0)))
         }
         _ => None,
     }
@@ -2531,12 +2973,10 @@ fn compute_caret_bounds(version: SemverTuple) -> (SemverTuple, SemverTuple) {
     }
 }
 
-fn parse_target_semver(
-    target_value: &serde_json::Value,
-) -> Result<SemverTuple, InconclusiveMatchError> {
+fn parse_target_semver(target_value: &serde_json::Value) -> Result<SemverTuple, MatchError> {
     let target_str = value_to_string(target_value);
     parse_semver(&target_str).ok_or_else(|| {
-        InconclusiveMatchError::new(&format!(
+        MatchError::new(&format!(
             "Unable to parse target semver value: {:?}",
             target_value
         ))
@@ -2547,7 +2987,7 @@ fn parse_target_semver(
 fn match_property(
     property: &Property,
     properties: &HashMap<String, serde_json::Value>,
-) -> Result<bool, InconclusiveMatchError> {
+) -> Result<bool, MatchError> {
     match_property_with_version(property, properties, 1, None)
 }
 
@@ -2556,13 +2996,43 @@ fn match_property(
 /// as `person_metadata` (a value `/flags` reads from the persons table, not from
 /// person properties), can't be evaluated locally: matching it against a caller
 /// property with the same key could disagree with `/flags`.
-fn check_property_filter_type(property: &Property) -> Result<(), InconclusiveMatchError> {
+fn check_property_filter_type(property: &Property) -> Result<(), MatchError> {
     match property.property_type.as_deref() {
         None | Some("") | Some("person") | Some("group") => Ok(()),
-        Some(other) => Err(InconclusiveMatchError::new(&format!(
+        Some(other) => Err(MatchError::new(&format!(
             "Can't evaluate a '{other}' filter on '{}' locally",
             property.key
         ))),
+    }
+}
+
+/// Definition errors that passing the property can't fix.
+fn check_filter_definition(property: &Property) -> Result<(), MatchError> {
+    match property.operator.as_str() {
+        "exact" | "is_not" | "is_set" | "is_not_set" | "icontains" | "not_icontains"
+        | "starts_with" | "not_starts_with" | "ends_with" | "not_ends_with" | "gt" | "gte"
+        | "lt" | "lte" => Ok(()),
+        // Checked when the regex is matched, to lock the regex cache only once.
+        "regex" | "not_regex" => Ok(()),
+        "is_date_before" | "is_date_after" => parse_date_value(&property.value)
+            .map(|_| ())
+            .ok_or_else(|| {
+                MatchError::new(&format!(
+                    "Unable to parse target date value: {:?}",
+                    property.value
+                ))
+            }),
+        "semver_eq" | "semver_neq" | "semver_gt" | "semver_gte" | "semver_lt" | "semver_lte"
+        | "semver_tilde" | "semver_caret" => parse_target_semver(&property.value).map(|_| ()),
+        "semver_wildcard" => parse_semver_wildcard(&value_to_string(&property.value))
+            .map(|_| ())
+            .ok_or_else(|| {
+                MatchError::new(&format!(
+                    "Unable to parse target semver wildcard pattern: {:?}",
+                    property.value
+                ))
+            }),
+        unknown => Err(MatchError::new(&format!("Unknown operator: {}", unknown))),
     }
 }
 
@@ -2571,16 +3041,21 @@ fn match_property_with_version(
     properties: &HashMap<String, serde_json::Value>,
     property_matching_version: i64,
     known_absent_keys: Option<KnownAbsentKeys>,
-) -> Result<bool, InconclusiveMatchError> {
+) -> Result<bool, MatchError> {
     check_property_filter_type(property)?;
     if known_absent_keys.is_some_and(|keys| keys.contains(property)) {
         return match_known_absent_property(property);
     }
-
+    // Before the property is read, so a definition error outranks a missing or
+    // unusable property.
+    check_filter_definition(property)?;
     let value = match properties.get(&property.key) {
         Some(v) => v,
         None => {
-            return Err(InconclusiveMatchError::new(&format!(
+            if matches!(property.operator.as_str(), "regex" | "not_regex") {
+                get_cached_regex(&value_to_string(&property.value))?;
+            }
+            return Err(MatchError::missing_context(&format!(
                 "Property '{}' not found in provided properties",
                 property.key
             )));
@@ -2590,7 +3065,7 @@ fn match_property_with_version(
     let parse_property_semver = || {
         let prop_str = value_to_string(value);
         parse_semver(&prop_str).ok_or_else(|| {
-            InconclusiveMatchError::new(&format!(
+            MatchError::missing_context(&format!(
                 "Unable to parse property semver value for '{}': {:?}",
                 property.key, value
             ))
@@ -2660,14 +3135,14 @@ fn match_property_with_version(
         "gt" | "gte" | "lt" | "lte" => compare_numeric(&property.operator, &property.value, value),
         "is_date_before" | "is_date_after" => {
             let target_date = parse_date_value(&property.value).ok_or_else(|| {
-                InconclusiveMatchError::new(&format!(
+                MatchError::new(&format!(
                     "Unable to parse target date value: {:?}",
                     property.value
                 ))
             })?;
 
             let prop_date = parse_date_value(value).ok_or_else(|| {
-                InconclusiveMatchError::new(&format!(
+                MatchError::missing_context(&format!(
                     "Unable to parse property date value for '{}': {:?}",
                     property.key, value
                 ))
@@ -2708,7 +3183,7 @@ fn match_property_with_version(
             let target_str = value_to_string(&property.value);
 
             let (lower, upper) = parse_semver_wildcard(&target_str).ok_or_else(|| {
-                InconclusiveMatchError::new(&format!(
+                MatchError::new(&format!(
                     "Unable to parse target semver wildcard pattern: {:?}",
                     property.value
                 ))
@@ -2717,19 +3192,17 @@ fn match_property_with_version(
             prop_version >= lower && prop_version < upper
         }
         unknown => {
-            return Err(InconclusiveMatchError::new(&format!(
-                "Unknown operator: {}",
-                unknown
-            )));
+            return Err(MatchError::new(&format!("Unknown operator: {}", unknown)));
         }
     })
 }
 
 /// Result for a property whose key the caller listed as known absent. Like the
 /// flags service, this never parses, compiles or validates the condition
-/// value. Unknown operators and a JSON null condition value stay inconclusive,
-/// so they still fall back to remote evaluation.
-fn match_known_absent_property(property: &Property) -> Result<bool, InconclusiveMatchError> {
+/// value. Unknown operators, and a JSON null condition value for any operator
+/// but `is_set` and `is_not_set`, stay inconclusive, so they still fall back
+/// to remote evaluation.
+fn match_known_absent_property(property: &Property) -> Result<bool, MatchError> {
     let is_absent_match = match property.operator.as_str() {
         "is_not_set" | "is_not" | "not_icontains" | "not_starts_with" | "not_ends_with"
         | "not_regex" => true,
@@ -2737,17 +3210,12 @@ fn match_known_absent_property(property: &Property) -> Result<bool, Inconclusive
         | "lt" | "lte" | "is_date_before" | "is_date_after" | "semver_eq" | "semver_neq"
         | "semver_gt" | "semver_gte" | "semver_lt" | "semver_lte" | "semver_tilde"
         | "semver_caret" | "semver_wildcard" => false,
-        unknown => {
-            return Err(InconclusiveMatchError::new(&format!(
-                "Unknown operator: {}",
-                unknown
-            )));
-        }
+        unknown => return Err(MatchError::new(&format!("Unknown operator: {}", unknown))),
     };
     // The flags service reads a JSON null condition value as omitted, and an
     // omitted value leaves every operator but the presence ones inconclusive.
     if property.value.is_null() && !matches!(property.operator.as_str(), "is_set" | "is_not_set") {
-        return Err(InconclusiveMatchError::new(&format!(
+        return Err(MatchError::new(&format!(
             "Property '{}' has no condition value for operator '{}'",
             property.key, property.operator
         )));
@@ -3406,7 +3874,7 @@ mod tests {
         properties.remove("email");
         assert!(matches!(
             match_property(&prop, &properties),
-            Err(InconclusiveMatchError { .. })
+            Err(MatchError { .. })
         ));
     }
 
@@ -3462,7 +3930,7 @@ mod tests {
         properties.remove("phone");
         assert!(matches!(
             match_property(&prop, &properties),
-            Err(InconclusiveMatchError { .. })
+            Err(MatchError { .. })
         ));
     }
 
@@ -3961,13 +4429,16 @@ mod tests {
     fn evaluate(
         flag: &FeatureFlag,
         person_properties: &HashMap<String, serde_json::Value>,
-    ) -> Result<FlagValue, InconclusiveMatchError> {
-        match_feature_flag(
+    ) -> Result<FlagValue, MatchError> {
+        match_feature_flag_with_version(
             flag,
-            "user-123",
+            Some("user-123"),
             person_properties,
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
+            1,
+            &KnownAbsentProperties::default(),
             &HashMap::new(),
         )
     }
@@ -3979,8 +4450,9 @@ mod tests {
                 "properties": [{"key": "created_at", "type": property_type, "operator": "is_date_after", "value": "2025-01-01"}],
                 "rollout_percentage": 100
             }]));
-            assert!(
-                evaluate(&flag, &created_in_2026()).is_err(),
+            assert_eq!(
+                evaluate(&flag, &created_in_2026()).unwrap_err().reason,
+                UnresolvedFlagReason::UnsupportedDefinition,
                 "{}",
                 property_type
             );
@@ -4684,10 +5156,10 @@ mod tests {
 
         // Property checking if prerequisite-flag is enabled
         let prop = Property {
-            key: "$feature/prerequisite-flag".to_string(),
+            key: "prerequisite-flag".to_string(),
             value: json!(true),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -4726,10 +5198,10 @@ mod tests {
 
         // Property checking if disabled-flag is enabled
         let prop = Property {
-            key: "$feature/disabled-flag".to_string(),
+            key: "disabled-flag".to_string(),
             value: json!(true),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -4783,10 +5255,10 @@ mod tests {
         );
 
         let mut prop = Property {
-            key: "$feature/ab-test-flag".to_string(),
+            key: "ab-test-flag".to_string(),
             value: json!("control"),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -4811,10 +5283,10 @@ mod tests {
         let flags = HashMap::new(); // No flags defined
 
         let prop = Property {
-            key: "$feature/nonexistent-flag".to_string(),
+            key: "nonexistent-flag".to_string(),
             value: json!(true),
-            operator: "exact".to_string(),
-            property_type: None,
+            operator: "flag_evaluates_to".to_string(),
+            property_type: Some("flag".to_string()),
         };
 
         let properties = HashMap::new();
@@ -5953,10 +6425,10 @@ mod tests {
             filters: FeatureFlagFilters {
                 groups: vec![FeatureFlagCondition {
                     properties: vec![Property {
-                        key: "$feature/prerequisite".to_string(),
+                        key: "prerequisite".to_string(),
                         value: json!(true),
-                        operator: "exact".to_string(),
-                        property_type: None,
+                        operator: "flag_evaluates_to".to_string(),
+                        property_type: Some("flag".to_string()),
                     }],
                     rollout_percentage: Some(100.0),
                     variant: None,
@@ -6479,8 +6951,718 @@ mod tests {
         let result = evaluate_both_ways(&flag, "user-0", &properties);
         assert!(result.is_err(), "expected inconclusive, got {:?}", result);
     }
-}
 
+    #[test]
+    fn test_holdout_hash_matches_the_flags_service() {
+        assert!((holdout_hash("user-1") - 0.17805599206573022).abs() < 1e-15);
+        assert!((holdout_hash("user-5") - 0.6563813925994418).abs() < 1e-15);
+        assert!((holdout_hash("acme") - 0.9269703562845474).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_holdout_membership_is_inclusive() {
+        let holdout = |exclusion_percentage| Holdout {
+            id: 727,
+            exclusion_percentage,
+        };
+        // Exactly representable as a percentage and back.
+        let boundary = holdout_hash("user-0") * 100.0;
+        assert_eq!(boundary / 100.0, holdout_hash("user-0"));
+        assert!(matches!(
+            match_holdout(holdout(boundary), "user-0"),
+            Some(Ok(FlagValue::String(variant))) if variant == "holdout-727"
+        ));
+        assert!(match_holdout(holdout(boundary - 1e-9), "user-0").is_none());
+        assert!(match_holdout(holdout(0.0), "user-0").is_none());
+        assert!(matches!(
+            match_holdout(holdout(150.0), "user-5"),
+            Some(Ok(FlagValue::String(_)))
+        ));
+    }
+
+    fn context_flag(
+        flag: &FeatureFlag,
+        person_properties: &HashMap<String, serde_json::Value>,
+        cohorts: &HashMap<String, CohortDefinition>,
+        flags: &HashMap<String, FeatureFlag>,
+        metadata: &DefinitionMetadataMap,
+    ) -> Result<FlagValue, MatchError> {
+        let ctx = EvaluationContext {
+            property_matching_version: 1,
+            cohorts,
+            flags,
+            distinct_id: "user-123",
+            groups: &HashMap::new(),
+            group_properties: &HashMap::new(),
+            group_type_mapping: &HashMap::new(),
+        };
+        match_flag_definition(
+            flag,
+            person_properties,
+            &ctx,
+            &KnownAbsentProperties::default(),
+            metadata,
+            None,
+        )
+    }
+
+    fn unresolved_reason(
+        flag: &FeatureFlag,
+        person_properties: &HashMap<String, serde_json::Value>,
+    ) -> UnresolvedFlagReason {
+        context_flag(
+            flag,
+            person_properties,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap_err()
+        .reason
+    }
+
+    #[test]
+    fn unresolved_reason_names_the_cause() {
+        let plan_pro =
+            json!({"key": "plan", "type": "person", "operator": "exact", "value": "pro"});
+        let static_cohort = json!({"key": "id", "type": "cohort", "value": 99});
+        let no_properties = HashMap::new();
+        let enterprise = HashMap::from([("plan".to_string(), json!("enterprise"))]);
+
+        let cases = [
+            (
+                "missing property",
+                json!([plan_pro]),
+                no_properties.clone(),
+                UnresolvedFlagReason::MissingContext,
+            ),
+            (
+                "unknown operator",
+                json!([{"key": "plan", "type": "person", "operator": "future_op", "value": "pro"}]),
+                enterprise.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+            (
+                "static cohort",
+                json!([static_cohort]),
+                no_properties.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+            (
+                "static cohort beats missing property",
+                json!([plan_pro, static_cohort]),
+                no_properties.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+            (
+                "missing property listed first still loses to static cohort",
+                json!([static_cohort, plan_pro]),
+                no_properties.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+            (
+                "unknown operator without the property",
+                json!([{"key": "plan", "type": "person", "operator": "future_op", "value": "pro"}]),
+                no_properties.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+            (
+                "invalid date target without the property",
+                json!([{"key": "signup", "type": "person", "operator": "is_date_after", "value": "not-a-date"}]),
+                no_properties.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+            (
+                "invalid semver target without the property",
+                json!([{"key": "app_version", "type": "person", "operator": "semver_gt", "value": "x.y"}]),
+                no_properties.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+            (
+                "person_metadata filter",
+                json!([{"key": "created_at", "type": "person_metadata", "operator": "is_date_after", "value": "2025-01-01"}]),
+                no_properties.clone(),
+                UnresolvedFlagReason::UnsupportedDefinition,
+            ),
+        ];
+        for (label, properties, person_properties, expected) in cases {
+            let flag =
+                flag_with_groups(json!([{ "properties": properties, "rollout_percentage": 100 }]));
+            assert_eq!(
+                unresolved_reason(&flag, &person_properties),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_reason_takes_the_highest_precedence_across_conditions() {
+        let flag = flag_with_groups(json!([
+            {"properties": [{"key": "plan", "type": "person", "operator": "exact", "value": "pro"}], "rollout_percentage": 100},
+            {"properties": [{"key": "id", "type": "cohort", "value": 99}], "rollout_percentage": 100},
+            {"properties": [{"key": "email", "type": "person", "operator": "exact", "value": "a@b.c"}], "rollout_percentage": 100}
+        ]));
+        assert_eq!(
+            unresolved_reason(&flag, &HashMap::new()),
+            UnresolvedFlagReason::UnsupportedDefinition
+        );
+    }
+
+    #[test]
+    fn unresolved_reason_in_a_cohort_takes_the_highest_precedence() {
+        let cohorts = cohort_7(json!([
+            {"key": "plan", "type": "person", "operator": "exact", "value": "pro"},
+            {"key": "created_at", "type": "person_metadata", "operator": "is_date_after", "value": "2025-01-01"}
+        ]));
+        let flag = flag_with_groups(json!([{
+            "properties": [{"key": "id", "type": "cohort", "value": 7}],
+            "rollout_percentage": 100
+        }]));
+        let error = context_flag(
+            &flag,
+            &HashMap::new(),
+            &cohorts,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::UnsupportedDefinition);
+
+        let cohorts = cohort_7(json!([
+            {"key": "plan", "type": "person", "operator": "exact", "value": "pro"}
+        ]));
+        let error = context_flag(
+            &flag,
+            &HashMap::new(),
+            &cohorts,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::MissingContext);
+    }
+
+    #[test]
+    fn unresolved_reason_for_flag_dependencies() {
+        let dependent = flag_with_groups(json!([{
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+            "rollout_percentage": 100
+        }]));
+
+        let error = context_flag(
+            &dependent,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.reason,
+            UnresolvedFlagReason::UnsupportedDefinition,
+            "missing definition"
+        );
+
+        let checkout: FeatureFlag = serde_json::from_value(json!({
+            "key": "checkout",
+            "active": true,
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+        }))
+        .unwrap();
+        let flags = HashMap::from([("checkout".to_string(), checkout)]);
+        let metadata = HashMap::from([(
+            "checkout".to_string(),
+            DefinitionMetadata {
+                feature_enrollment: false,
+                ensure_experience_continuity: true,
+                ..Default::default()
+            },
+        )]);
+        let error = context_flag(
+            &dependent,
+            &HashMap::new(),
+            &HashMap::new(),
+            &flags,
+            &metadata,
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::UnresolvedDependency);
+
+        let checkout_error = context_flag(
+            &flags["checkout"],
+            &HashMap::new(),
+            &HashMap::new(),
+            &flags,
+            &metadata,
+        )
+        .unwrap_err();
+        assert_eq!(
+            checkout_error.reason,
+            UnresolvedFlagReason::ExperienceContinuity
+        );
+    }
+
+    #[test]
+    fn an_unknown_cohort_operator_outranks_other_causes() {
+        let cohorts = cohort_7(json!([
+            {"key": "plan", "type": "person", "operator": "exact", "value": "pro"}
+        ]));
+        let flag = flag_with_groups(json!([{
+            "properties": [{"key": "id", "type": "cohort", "operator": "future_op", "value": 7}],
+            "rollout_percentage": 100
+        }]));
+        let error = context_flag(
+            &flag,
+            &HashMap::new(),
+            &cohorts,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.reason,
+            UnresolvedFlagReason::UnsupportedDefinition,
+            "cohort"
+        );
+    }
+
+    #[test]
+    fn a_group_condition_without_group_properties_still_reports_definition_errors() {
+        let flag: FeatureFlag = serde_json::from_value(json!({
+            "key": "company-flag",
+            "active": true,
+            "filters": {
+                "aggregation_group_type_index": 0,
+                "groups": [{
+                    "properties": [{"key": "plan", "type": "group", "operator": "future_op", "value": "pro"}],
+                    "rollout_percentage": 100
+                }]
+            }
+        }))
+        .unwrap();
+        let groups = HashMap::from([("company".to_string(), "acme".to_string())]);
+        let group_type_mapping = HashMap::from([("0".to_string(), "company".to_string())]);
+        let error = match_feature_flag_with_version(
+            &flag,
+            Some("user-123"),
+            &HashMap::new(),
+            &groups,
+            &HashMap::new(),
+            &group_type_mapping,
+            1,
+            &KnownAbsentProperties::default(),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::UnsupportedDefinition);
+
+        let mut flag = flag;
+        flag.filters.groups[0].properties[0].operator = "exact".to_string();
+        let error = match_feature_flag_with_version(
+            &flag,
+            Some("user-123"),
+            &HashMap::new(),
+            &groups,
+            &HashMap::new(),
+            &group_type_mapping,
+            1,
+            &KnownAbsentProperties::default(),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::MissingContext);
+    }
+
+    #[test]
+    fn a_dependency_is_evaluated_with_the_callers_properties() {
+        let pro_plan: FeatureFlag = serde_json::from_value(json!({
+            "key": "pro-plan",
+            "active": true,
+            "filters": {"groups": [{
+                "properties": [{"key": "plan", "type": "person", "operator": "exact", "value": "pro"}],
+                "rollout_percentage": 100
+            }]}
+        }))
+        .unwrap();
+        let flags = HashMap::from([("pro-plan".to_string(), pro_plan)]);
+        let dependent = flag_with_groups(json!([{
+            "properties": [{"key": "pro-plan", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+            "rollout_percentage": 100
+        }]));
+        let evaluate = |properties: &HashMap<String, serde_json::Value>| {
+            context_flag(
+                &dependent,
+                properties,
+                &HashMap::new(),
+                &flags,
+                &HashMap::new(),
+            )
+        };
+
+        let pro = HashMap::from([("plan".to_string(), json!("pro"))]);
+        assert_eq!(evaluate(&pro).unwrap(), FlagValue::Boolean(true));
+        assert_eq!(
+            evaluate(&HashMap::new()).unwrap_err().reason,
+            UnresolvedFlagReason::UnresolvedDependency
+        );
+    }
+
+    #[test]
+    fn flags_on_a_dependency_cycle_are_an_unsupported_definition() {
+        let depends_on = |key: &str, dependency: &str| -> FeatureFlag {
+            serde_json::from_value(json!({
+                "key": key,
+                "active": true,
+                "filters": {"groups": [{
+                    "properties": [{"key": dependency, "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+                    "rollout_percentage": 100
+                }]}
+            }))
+            .unwrap()
+        };
+        let flags = HashMap::from([
+            ("a".to_string(), depends_on("a", "b")),
+            ("b".to_string(), depends_on("b", "a")),
+            ("c".to_string(), depends_on("c", "a")),
+        ]);
+        let reason = |key: &str| {
+            context_flag(
+                &flags[key],
+                &HashMap::new(),
+                &HashMap::new(),
+                &flags,
+                &HashMap::new(),
+            )
+            .unwrap_err()
+            .reason
+        };
+        assert_eq!(reason("a"), UnresolvedFlagReason::UnsupportedDefinition);
+        assert_eq!(reason("b"), UnresolvedFlagReason::UnsupportedDefinition);
+        assert_eq!(reason("c"), UnresolvedFlagReason::UnresolvedDependency);
+    }
+
+    #[test]
+    fn a_continuity_dependency_with_person_conditions_is_an_unresolved_dependency() {
+        let checkout: FeatureFlag = serde_json::from_value(json!({
+            "key": "checkout",
+            "active": true,
+            "filters": {"groups": [{
+                "properties": [{"key": "plan", "type": "person", "operator": "exact", "value": "pro"}],
+                "rollout_percentage": 100
+            }]}
+        }))
+        .unwrap();
+        let flags = HashMap::from([("checkout".to_string(), checkout)]);
+        let metadata = HashMap::from([(
+            "checkout".to_string(),
+            DefinitionMetadata {
+                feature_enrollment: false,
+                ensure_experience_continuity: true,
+                ..Default::default()
+            },
+        )]);
+        let dependent = flag_with_groups(json!([{
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+            "rollout_percentage": 100
+        }]));
+        let error = context_flag(
+            &dependent,
+            &HashMap::new(),
+            &HashMap::new(),
+            &flags,
+            &metadata,
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::UnresolvedDependency);
+    }
+
+    #[test]
+    fn a_group_condition_without_group_properties_reports_its_dependency_causes() {
+        let group_flag = |dependency: &str| -> FeatureFlag {
+            serde_json::from_value(json!({
+                "key": "company-flag",
+                "active": true,
+                "filters": {
+                    "aggregation_group_type_index": 0,
+                    "groups": [{
+                        "properties": [{"key": dependency, "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+                        "rollout_percentage": 100
+                    }]
+                }
+            }))
+            .unwrap()
+        };
+        let checkout: FeatureFlag = serde_json::from_value(json!({
+            "key": "checkout",
+            "active": true,
+            "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+        }))
+        .unwrap();
+        let flags = HashMap::from([("checkout".to_string(), checkout)]);
+        let metadata = HashMap::from([(
+            "checkout".to_string(),
+            DefinitionMetadata {
+                feature_enrollment: false,
+                ensure_experience_continuity: true,
+                ..Default::default()
+            },
+        )]);
+        let groups = HashMap::from([("company".to_string(), "acme".to_string())]);
+        let group_type_mapping = HashMap::from([("0".to_string(), "company".to_string())]);
+        let ctx = EvaluationContext {
+            property_matching_version: 1,
+            cohorts: &HashMap::new(),
+            flags: &flags,
+            distinct_id: "user-123",
+            groups: &groups,
+            group_properties: &HashMap::new(),
+            group_type_mapping: &group_type_mapping,
+        };
+
+        let reason = |flag: &FeatureFlag| {
+            match_flag_definition(
+                flag,
+                &HashMap::new(),
+                &ctx,
+                &KnownAbsentProperties::default(),
+                &metadata,
+                None,
+            )
+            .unwrap_err()
+            .reason
+        };
+        assert_eq!(
+            reason(&group_flag("missing")),
+            UnresolvedFlagReason::UnsupportedDefinition
+        );
+        assert_eq!(
+            reason(&group_flag("checkout")),
+            UnresolvedFlagReason::UnresolvedDependency
+        );
+    }
+
+    #[test]
+    fn a_ruled_out_condition_does_not_decide_the_dependency_reason() {
+        let checkout: FeatureFlag = serde_json::from_value(json!({
+            "key": "checkout",
+            "active": true,
+            "filters": {
+                "aggregation_group_type_index": 0,
+                "groups": [
+                    {
+                        "properties": [
+                            {"key": "tier", "type": "group", "operator": "exact", "value": "gold"},
+                            {"key": "id", "type": "cohort", "value": 7}
+                        ],
+                        "rollout_percentage": 100
+                    },
+                    {
+                        "properties": [{"key": "plan", "type": "group", "operator": "exact", "value": "pro"}],
+                        "rollout_percentage": 100
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let flags = HashMap::from([("checkout".to_string(), checkout)]);
+        let dependent = flag_with_groups(json!([{
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+            "rollout_percentage": 100
+        }]));
+        let groups = HashMap::from([("company".to_string(), "acme".to_string())]);
+        let group_properties = HashMap::from([(
+            "company".to_string(),
+            HashMap::from([("tier".to_string(), json!("silver"))]),
+        )]);
+        let group_type_mapping = HashMap::from([("0".to_string(), "company".to_string())]);
+        let ctx = EvaluationContext {
+            property_matching_version: 1,
+            cohorts: &HashMap::new(),
+            flags: &flags,
+            distinct_id: "user-123",
+            groups: &groups,
+            group_properties: &group_properties,
+            group_type_mapping: &group_type_mapping,
+        };
+        let error = match_flag_definition(
+            &dependent,
+            &HashMap::new(),
+            &ctx,
+            &KnownAbsentProperties::default(),
+            &HashMap::new(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::UnresolvedDependency);
+    }
+
+    #[test]
+    fn a_group_condition_ruled_out_by_a_dependency_contributes_no_cause() {
+        let inactive: FeatureFlag = serde_json::from_value(json!({
+            "key": "inactive",
+            "active": false,
+            "filters": {"groups": []}
+        }))
+        .unwrap();
+        let flags = HashMap::from([("inactive".to_string(), inactive)]);
+        let flag: FeatureFlag = serde_json::from_value(json!({
+            "key": "company-flag",
+            "active": true,
+            "filters": {
+                "aggregation_group_type_index": 0,
+                "groups": [{
+                    "properties": [
+                        {"key": "inactive", "type": "flag", "operator": "flag_evaluates_to", "value": true},
+                        {"key": "missing", "type": "flag", "operator": "flag_evaluates_to", "value": true}
+                    ],
+                    "rollout_percentage": 100
+                }]
+            }
+        }))
+        .unwrap();
+        let groups = HashMap::from([("company".to_string(), "acme".to_string())]);
+        let group_type_mapping = HashMap::from([("0".to_string(), "company".to_string())]);
+        let ctx = EvaluationContext {
+            property_matching_version: 1,
+            cohorts: &HashMap::new(),
+            flags: &flags,
+            distinct_id: "user-123",
+            groups: &groups,
+            group_properties: &HashMap::new(),
+            group_type_mapping: &group_type_mapping,
+        };
+        let error = match_flag_definition(
+            &flag,
+            &HashMap::new(),
+            &ctx,
+            &KnownAbsentProperties::default(),
+            &HashMap::new(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::MissingContext);
+    }
+
+    #[test]
+    fn a_dependency_failing_for_its_own_cause_is_an_unresolved_dependency() {
+        let checkout: FeatureFlag = serde_json::from_value(json!({
+            "key": "checkout",
+            "active": true,
+            "filters": {"groups": [{
+                "properties": [
+                    {"key": "plan", "type": "person", "operator": "exact", "value": "pro"},
+                    {"key": "plan", "type": "person", "operator": "future_op", "value": "pro"}
+                ],
+                "rollout_percentage": 100
+            }]}
+        }))
+        .unwrap();
+        let flags = HashMap::from([("checkout".to_string(), checkout)]);
+        let dependent = flag_with_groups(json!([{
+            "properties": [{"key": "checkout", "type": "flag", "operator": "flag_evaluates_to", "value": true}],
+            "rollout_percentage": 100
+        }]));
+        let pro = HashMap::from([("plan".to_string(), json!("pro"))]);
+        let error =
+            context_flag(&dependent, &pro, &HashMap::new(), &flags, &HashMap::new()).unwrap_err();
+        assert_eq!(error.reason, UnresolvedFlagReason::UnresolvedDependency);
+    }
+
+    #[test]
+    fn a_malformed_target_outranks_a_malformed_property() {
+        let flag = flag_with_groups(json!([{
+            "properties": [{"key": "app_version", "type": "person", "operator": "semver_wildcard", "value": "not-a-pattern"}],
+            "rollout_percentage": 100
+        }]));
+        let malformed = HashMap::from([("app_version".to_string(), json!("x.y"))]);
+        assert_eq!(
+            unresolved_reason(&flag, &malformed),
+            UnresolvedFlagReason::UnsupportedDefinition
+        );
+    }
+
+    #[test]
+    fn an_overflowing_semver_wildcard_target_is_an_unsupported_definition() {
+        for target in ["18446744073709551615.*", "1.18446744073709551615.*"] {
+            let flag = flag_with_groups(json!([{
+                "properties": [{"key": "app_version", "type": "person", "operator": "semver_wildcard", "value": target}],
+                "rollout_percentage": 100
+            }]));
+            let version = HashMap::from([("app_version".to_string(), json!("1.2.3"))]);
+            for properties in [HashMap::new(), version] {
+                assert_eq!(
+                    unresolved_reason(&flag, &properties),
+                    UnresolvedFlagReason::UnsupportedDefinition,
+                    "{target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_regex_that_needs_the_server_outranks_a_missing_property() {
+        let flag = flag_with_groups(json!([{
+            "properties": [{"key": "email", "type": "person", "operator": "regex", "value": "(a)\\1"}],
+            "rollout_percentage": 100
+        }]));
+        assert_eq!(
+            unresolved_reason(&flag, &HashMap::new()),
+            UnresolvedFlagReason::UnsupportedDefinition
+        );
+    }
+
+    #[test]
+    fn unresolved_reason_wire_names() {
+        assert_eq!(
+            UnresolvedFlagReason::ExperienceContinuity.as_str(),
+            "experience_continuity"
+        );
+        assert_eq!(
+            UnresolvedFlagReason::UnsupportedDefinition.to_string(),
+            "unsupported_definition"
+        );
+        assert_eq!(
+            UnresolvedFlagReason::UnresolvedDependency.as_str(),
+            "unresolved_dependency"
+        );
+        assert_eq!(
+            UnresolvedFlagReason::MissingContext.as_str(),
+            "missing_context"
+        );
+    }
+
+    #[test]
+    fn quota_limited_reads_the_resources_the_flags_service_sends() {
+        let quota_limited = |value: serde_json::Value| {
+            let response =
+                json!({"flags": {}, "errorsWhileComputingFlags": false, "quotaLimited": value});
+            match serde_json::from_value::<FeatureFlagsResponse>(response).unwrap() {
+                FeatureFlagsResponse::V2 { quota_limited, .. } => quota_limited,
+                other => panic!("expected the v2 response, got {:?}", other),
+            }
+        };
+        assert!(quota_limited(json!(["feature_flags"])));
+        assert!(quota_limited(json!(["recordings", "feature_flags"])));
+        assert!(!quota_limited(json!(["recordings"])));
+        assert!(!quota_limited(json!(["futureResource", 7])));
+        assert!(!quota_limited(json!([])));
+        assert!(!quota_limited(json!(null)));
+        assert!(quota_limited(json!(true)));
+        assert!(!quota_limited(json!(false)));
+
+        let absent: FeatureFlagsResponse =
+            serde_json::from_value(json!({"flags": {}, "errorsWhileComputingFlags": false}))
+                .unwrap();
+        assert!(matches!(
+            absent,
+            FeatureFlagsResponse::V2 {
+                quota_limited: false,
+                ..
+            }
+        ));
+    }
+}
 #[cfg(test)]
 mod known_absent_tests {
     use super::*;
@@ -6512,7 +7694,7 @@ mod known_absent_tests {
         flag: &FeatureFlag,
         person_properties: &HashMap<String, serde_json::Value>,
         known_absent: &KnownAbsentProperties,
-    ) -> Result<FlagValue, InconclusiveMatchError> {
+    ) -> Result<FlagValue, MatchError> {
         evaluate_with(
             flag,
             person_properties,
@@ -6528,7 +7710,7 @@ mod known_absent_tests {
         known_absent: &KnownAbsentProperties,
         cohorts: &HashMap<String, CohortDefinition>,
         flags: &HashMap<String, FeatureFlag>,
-    ) -> Result<FlagValue, InconclusiveMatchError> {
+    ) -> Result<FlagValue, MatchError> {
         let groups = HashMap::from([("organization".to_string(), "org-1".to_string())]);
         let group_type_mapping = HashMap::from([
             ("0".to_string(), "organization".to_string()),
@@ -6771,7 +7953,7 @@ mod known_absent_tests {
         let flags = HashMap::from([(dependency.key.clone(), dependency)]);
         let flag = person_flag(
             "dependent",
-            json!([{"key": "$feature/in-cohort", "value": false, "operator": "exact", "type": "flag"}]),
+            json!([{"key": "in-cohort", "value": false, "operator": "flag_evaluates_to", "type": "flag"}]),
         );
 
         assert!(evaluate_with(
@@ -6875,7 +8057,7 @@ mod known_absent_tests {
         let flags = HashMap::from([(dependency.key.clone(), dependency)]);
         let flag = person_flag(
             "dependent",
-            json!([{"key": "$feature/profile-incomplete", "value": true, "operator": "exact", "type": "flag"}]),
+            json!([{"key": "profile-incomplete", "value": true, "operator": "flag_evaluates_to", "type": "flag"}]),
         );
 
         assert!(evaluate_with(
@@ -7044,11 +8226,11 @@ mod known_absent_tests {
         ]);
         let person_parent = person_flag(
             "person-parent",
-            json!([{"key": "$feature/org-incomplete", "value": true, "operator": "exact", "type": "flag"}]),
+            json!([{"key": "org-incomplete", "value": true, "operator": "flag_evaluates_to", "type": "flag"}]),
         );
         let group_parent = group_flag(
             "group-parent",
-            json!([{"key": "$feature/profile-incomplete", "value": true, "operator": "exact", "type": "flag"}]),
+            json!([{"key": "profile-incomplete", "value": true, "operator": "flag_evaluates_to", "type": "flag"}]),
         );
 
         assert!(evaluate_with(
@@ -7088,18 +8270,18 @@ mod known_absent_tests {
         );
         let middle = person_flag(
             "middle",
-            json!([{"key": "$feature/leaf", "value": true, "operator": "exact", "type": "flag"}]),
+            json!([{"key": "leaf", "value": true, "operator": "flag_evaluates_to", "type": "flag"}]),
         );
         let flags = HashMap::from([(leaf.key.clone(), leaf), (middle.key.clone(), middle)]);
         let flag = person_flag(
             "outer",
-            json!([{"key": "$feature/middle", "value": true, "operator": "exact", "type": "flag"}]),
+            json!([{"key": "middle", "value": true, "operator": "flag_evaluates_to", "type": "flag"}]),
         );
 
         assert!(evaluate_with(
             &flag,
             &HashMap::new(),
-            &person_keys(&["$feature/leaf"]),
+            &person_keys(&["leaf"]),
             &HashMap::new(),
             &flags
         )
@@ -7128,7 +8310,7 @@ mod flag_dependency_context_tests {
             key,
             aggregation,
             json!({
-                "properties": [{"key": format!("$feature/{parent}"), "value": true, "operator": "exact", "type": "flag"}],
+                "properties": [{"key": format!("{parent}"), "value": true, "operator": "flag_evaluates_to", "type": "flag"}],
                 "rollout_percentage": 100
             }),
         )
@@ -7160,7 +8342,7 @@ mod flag_dependency_context_tests {
         flag: &FeatureFlag,
         flags: &[&FeatureFlag],
         inputs: &Inputs,
-    ) -> Result<FlagValue, InconclusiveMatchError> {
+    ) -> Result<FlagValue, MatchError> {
         let flags: HashMap<String, FeatureFlag> = flags
             .iter()
             .map(|flag| (flag.key.clone(), (*flag).clone()))
@@ -7404,8 +8586,8 @@ mod flag_dependency_context_tests {
                 None,
                 json!({
                     "properties": [
-                        {"key": format!("$feature/flag-{}", i - 1), "value": true, "operator": "exact", "type": "flag"},
-                        {"key": format!("$feature/flag-{}", i - 2), "value": true, "operator": "exact", "type": "flag"}
+                        {"key": format!("flag-{}", i - 1), "value": true, "operator": "flag_evaluates_to", "type": "flag"},
+                        {"key": format!("flag-{}", i - 2), "value": true, "operator": "flag_evaluates_to", "type": "flag"}
                     ],
                     "rollout_percentage": 100
                 }),
@@ -7505,47 +8687,6 @@ mod flag_dependency_context_tests {
     }
 
     #[test]
-    fn cached_dependency_respects_the_depth_limit_in_either_filter_order() {
-        // `leaf` is reached directly and as the end of a chain that puts it one
-        // flag past the depth limit. The filter order mustn't change the result.
-        let leaf = flag(
-            "leaf",
-            None,
-            json!({"properties": [], "rollout_percentage": 100}),
-        );
-        let mut chain = vec![depends_on("chain-1", None, "leaf")];
-        let length = MAX_FLAG_DEPENDENCY_DEPTH - 1;
-        for i in 2..=length {
-            chain.push(depends_on(
-                &format!("chain-{i}"),
-                None,
-                &format!("chain-{}", i - 1),
-            ));
-        }
-        let leaf_filter =
-            json!({"key": "$feature/leaf", "value": true, "operator": "exact", "type": "flag"});
-        let chain_filter = json!({"key": format!("$feature/chain-{length}"), "value": true, "operator": "exact", "type": "flag"});
-        let mut refs: Vec<&FeatureFlag> = chain.iter().collect();
-        refs.push(&leaf);
-
-        for filters in [
-            json!([leaf_filter, chain_filter]),
-            json!([chain_filter, leaf_filter]),
-        ] {
-            let top = flag(
-                "top",
-                None,
-                json!({"properties": filters, "rollout_percentage": 100}),
-            );
-            assert!(
-                evaluate(&top, &refs, &Inputs::default()).is_err(),
-                "{}",
-                filters
-            );
-        }
-    }
-
-    #[test]
     fn cached_dependency_too_deep_to_reuse_is_evaluated_again() {
         // `checked` is false at any depth: its `plan` filter rules out its only
         // condition, whatever its dependency gives. It's cached at the top, then
@@ -7560,12 +8701,11 @@ mod flag_dependency_context_tests {
             "checked",
             None,
             json!({"properties": [
-                {"key": "$feature/deep", "value": true, "operator": "exact", "type": "flag"},
+                {"key": "deep", "value": true, "operator": "flag_evaluates_to", "type": "flag"},
                 {"key": "plan", "value": "pro", "operator": "exact", "type": "person"}
             ], "rollout_percentage": 100}),
         );
-        let not_checked =
-            json!({"key": "$feature/checked", "value": false, "operator": "exact", "type": "flag"});
+        let not_checked = json!({"key": "checked", "value": false, "operator": "flag_evaluates_to", "type": "flag"});
         let length = MAX_FLAG_DEPENDENCY_DEPTH - 2;
         let mut chain = vec![flag(
             "chain-1",
@@ -7584,7 +8724,7 @@ mod flag_dependency_context_tests {
             None,
             json!({"properties": [
                 not_checked,
-                {"key": format!("$feature/chain-{length}"), "value": true, "operator": "exact", "type": "flag"}
+                {"key": format!("chain-{length}"), "value": true, "operator": "flag_evaluates_to", "type": "flag"}
             ], "rollout_percentage": 100}),
         );
         let mut refs: Vec<&FeatureFlag> = chain.iter().collect();
@@ -7618,13 +8758,13 @@ mod flag_dependency_context_tests {
         let mut conditions: Vec<serde_json::Value> = (0..MAX_FLAG_DEPENDENCY_EVALUATIONS + 10)
             .map(|_| {
                 json!({"properties": [
-                    {"key": "$feature/unknown", "value": true, "operator": "exact", "type": "flag"},
+                    {"key": "unknown", "value": true, "operator": "flag_evaluates_to", "type": "flag"},
                     {"key": "region", "value": "us", "operator": "exact", "type": "person"}
                 ], "rollout_percentage": 100})
             })
             .collect();
         conditions.push(json!({"properties": [
-            {"key": "$feature/known", "value": true, "operator": "exact", "type": "flag"}
+            {"key": "known", "value": true, "operator": "flag_evaluates_to", "type": "flag"}
         ], "rollout_percentage": 100}));
         let top: FeatureFlag = serde_json::from_value(json!({
             "key": "top",
@@ -7641,175 +8781,6 @@ mod flag_dependency_context_tests {
             evaluate(&top, &[&unknown, &known], &inputs).unwrap(),
             FlagValue::Boolean(true)
         );
-    }
-
-    /// A flag whose only filter is a cohort nested `depth` groups deep, with a
-    /// leaf that depends on `next`.
-    fn flag_through_nested_cohort(
-        index: usize,
-        depth: usize,
-        next: &str,
-    ) -> (FeatureFlag, CohortDefinition) {
-        let mut group = json!({"type": "AND", "values": [
-            {"key": format!("$feature/{next}"), "value": true, "operator": "exact", "type": "flag"}
-        ]});
-        for _ in 0..depth {
-            group = json!({"type": "AND", "values": [group]});
-        }
-        (
-            flag(
-                &format!("flag-{index}"),
-                None,
-                json!({"properties": [{"key": "id", "value": index, "operator": "in", "type": "cohort"}], "rollout_percentage": 100}),
-            ),
-            CohortDefinition {
-                id: index.to_string(),
-                properties: group,
-            },
-        )
-    }
-
-    fn alternating_chain(
-        length: usize,
-        cohort_depth: usize,
-    ) -> (Vec<FeatureFlag>, HashMap<String, CohortDefinition>) {
-        let mut flags = vec![flag(
-            &format!("flag-{length}"),
-            None,
-            json!({"properties": [], "rollout_percentage": 100}),
-        )];
-        let mut cohorts = HashMap::new();
-        for i in 0..length {
-            let (flag, cohort) =
-                flag_through_nested_cohort(i, cohort_depth, &format!("flag-{}", i + 1));
-            flags.push(flag);
-            cohorts.insert(i.to_string(), cohort);
-        }
-        (flags, cohorts)
-    }
-
-    #[test]
-    fn alternating_cohort_and_flag_chain_is_inconclusive() {
-        // Each flag goes through a cohort nested just under the cohort limit,
-        // so neither limit alone stops the chain.
-        let is_inconclusive = std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let (flags, cohorts) = alternating_chain(
-                    MAX_FLAG_DEPENDENCY_DEPTH - 1,
-                    MAX_COHORT_RESOLUTION_DEPTH - 5,
-                );
-                let refs: Vec<&FeatureFlag> = flags.iter().collect();
-                let inputs = Inputs {
-                    cohorts,
-                    ..Inputs::default()
-                };
-                evaluate(&flags[1], &refs, &inputs).is_err()
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        assert!(is_inconclusive);
-    }
-
-    #[test]
-    fn short_alternating_cohort_and_flag_chain_resolves() {
-        let (flags, cohorts) = alternating_chain(3, 5);
-        let refs: Vec<&FeatureFlag> = flags.iter().collect();
-        let inputs = Inputs {
-            cohorts,
-            ..Inputs::default()
-        };
-
-        assert_eq!(
-            evaluate(&flags[1], &refs, &inputs).unwrap(),
-            FlagValue::Boolean(true)
-        );
-    }
-
-    /// A chain of flags whose deepest flag, at the depth limit's last level,
-    /// matches a cohort nested `cohort_depth` groups deep.
-    fn chain_ending_in_a_nested_cohort(
-        cohort_depth: usize,
-    ) -> (Vec<FeatureFlag>, HashMap<String, CohortDefinition>) {
-        let mut group = json!({"type": "AND", "values": [
-            {"key": "plan", "value": "pro", "operator": "exact", "type": "person"}
-        ]});
-        for _ in 0..cohort_depth {
-            group = json!({"type": "AND", "values": [group]});
-        }
-        let mut flags = chain(MAX_FLAG_DEPENDENCY_DEPTH);
-        flags[0] = flag(
-            "flag-0",
-            None,
-            json!({"properties": [{"key": "id", "value": 0, "operator": "in", "type": "cohort"}], "rollout_percentage": 100}),
-        );
-        let cohorts = HashMap::from([(
-            "0".to_string(),
-            CohortDefinition {
-                id: "0".to_string(),
-                properties: group,
-            },
-        )]);
-        (flags, cohorts)
-    }
-
-    #[test]
-    fn cohort_nesting_counts_from_the_enclosing_dependency_depth() {
-        for (cohort_depth, is_resolved) in [(0, true), (50, false)] {
-            let (flags, cohorts) = chain_ending_in_a_nested_cohort(cohort_depth);
-            let refs: Vec<&FeatureFlag> = flags.iter().collect();
-            let inputs = Inputs {
-                person_properties: props(&[("plan", json!("pro"))]),
-                cohorts,
-                ..Inputs::default()
-            };
-
-            let result = evaluate(flags.last().unwrap(), &refs, &inputs);
-            assert_eq!(result.is_ok(), is_resolved, "{cohort_depth}: {result:?}");
-        }
-    }
-
-    #[test]
-    fn cached_dependency_respects_cohort_nesting_in_either_filter_order() {
-        // `nested` matches a cohort 50 groups deep. It's reached directly and
-        // at the end of a chain that puts it at the last flag dependency level,
-        // where its cohort is past the depth limit. The filter order mustn't
-        // change the result.
-        let (flags, cohorts) = chain_ending_in_a_nested_cohort(50);
-        let mut nested = flags[0].clone();
-        nested.key = "nested".to_string();
-        let mut chain = vec![depends_on("chain-1", None, "nested")];
-        let length = MAX_FLAG_DEPENDENCY_DEPTH - 2;
-        for i in 2..=length {
-            chain.push(depends_on(
-                &format!("chain-{i}"),
-                None,
-                &format!("chain-{}", i - 1),
-            ));
-        }
-        let nested_filter =
-            json!({"key": "$feature/nested", "value": true, "operator": "exact", "type": "flag"});
-        let chain_filter = json!({"key": format!("$feature/chain-{length}"), "value": true, "operator": "exact", "type": "flag"});
-        let mut refs: Vec<&FeatureFlag> = chain.iter().collect();
-        refs.push(&nested);
-        let inputs = Inputs {
-            person_properties: props(&[("plan", json!("pro"))]),
-            cohorts,
-            ..Inputs::default()
-        };
-
-        for filters in [
-            json!([nested_filter, chain_filter]),
-            json!([chain_filter, nested_filter]),
-        ] {
-            let top = flag(
-                "top",
-                None,
-                json!({"properties": filters, "rollout_percentage": 100}),
-            );
-            assert!(evaluate(&top, &refs, &inputs).is_err(), "{}", filters);
-        }
     }
 
     #[test]

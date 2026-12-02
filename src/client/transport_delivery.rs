@@ -2,6 +2,7 @@
 //! the queue and an executor thread that sends requests. See
 //! [`queue`](super::queue) for the design.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
@@ -115,6 +116,7 @@ impl TransportHandle {
         build_http: fn(&ClientOptions) -> Option<reqwest::blocking::Client>,
     ) -> Result<Self, StartupFailure> {
         let lane = LaneConfig::analytics();
+        let persistent = store.is_some();
         let (tx, rx) = mpsc::channel();
         let pending = Arc::new(AtomicUsize::new(0));
         let max_queue_size = lane.max_queue_size(&options);
@@ -156,6 +158,8 @@ impl TransportHandle {
                         lane,
                         clock,
                         deadline,
+                        persistent,
+                        missing_tls_reported: Cell::new(false),
                     }
                     .run(jobs_rx, results);
                 })

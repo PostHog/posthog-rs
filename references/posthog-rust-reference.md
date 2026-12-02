@@ -38,11 +38,17 @@ tableOfContents:
   - value: "Evaluate flags"
     url: evaluate-flags
     depth: 0
+  - value: "Get remote config payload"
+    url: get-remote-config-payload
+    depth: 0
   - value: "Group identify"
     url: group-identify
     depth: 0
   - value: "Is feature enabled"
     url: is-feature-enabled
+    depth: 0
+  - value: "Reload feature flags"
+    url: reload-feature-flags
     depth: 0
   - value: "Shutdown"
     url: shutdown
@@ -614,6 +620,10 @@ Return the JSON payload associated with `key`, if any.
 This call does **not** count as an access and does **not** fire any
 event, matching the behavior documented for server-side SDKs.
 
+Flag evaluation through `/flags` does not return a remote config flag that
+has an encrypted payload. Read it with
+[`Client::get_remote_config_payload`](#clientget_remote_config_payload).
+
 ## Get feature flag result
 
 ### `FeatureFlagEvaluations::get_flag`
@@ -661,14 +671,68 @@ without an extra `/flags` request.
 #### Parameters
 
 - `distinct_id`: User distinct ID. Empty values return an empty snapshot.
-- `options`: Optional groups, properties, GeoIP override, local-only
-  mode, and flag-key filtering.
+- `options`: Optional groups, properties, device ID, GeoIP override,
+  local-only mode, and flag-key filtering.
 
 #### Errors
 
 Returns [`Error::Connection`](#error) or [`Error::Serialization`](#error) when remote
-evaluation is required and the `/flags` request fails before any local
-results are available.
+evaluation is required and the `/flags` request fails when local
+evaluation produced no value and left no flag unresolved.
+
+When local evaluation produced values or left flags unresolved, a failed
+`/flags` request returns the snapshot instead, so the values and
+[`FeatureFlagEvaluations::unresolved_flags`](#featureflagevaluationsunresolved_flags) can be read. The snapshot's
+`$feature_flag_called` events report the failure. To observe the failed
+request itself, register a hook with
+[`ClientOptionsBuilder::on_error`](#clientoptionsbuilderon_error),
+which receives it as [`PostHogError::FeatureFlags`](#posthogerror).
+
+## Get remote config payload
+
+### `Client::get_remote_config_payload`
+
+```rust
+pub async fn get_remote_config_payload<K: Into<String>>(&self, flag_key: K) -> Result<Option<serde_json::Value>, Error>
+```
+
+Fetch the payload of a remote config flag by key, with no distinct ID.
+
+Use this method, not [`Client::evaluate_flags`](#clientevaluate_flags) with
+[`FeatureFlagEvaluations::get_flag_payload`](#featureflagevaluationsget_flag_payload), for a remote config flag, and
+always when the payload is encrypted: flag evaluation through `/flags` does
+not return a remote config flag that has an encrypted payload. The method
+needs `secret_key`. A personal API key (`phx_...`) returns an encrypted
+payload decrypted, and a project secret API key (`phs_...`) returns it
+redacted.
+
+Remote config flags serve one payload to everyone. This method reads it
+from the PostHog API, so it works without local evaluation and sends no
+`$feature_flag_called` event.
+
+#### Parameters
+
+- `flag_key`: Key of the remote config flag. The SDK percent-encodes it as
+  one URL path segment.
+
+#### Returns
+
+The payload as JSON. PostHog stores the payload as a JSON string, so the
+SDK parses a string value a second time. A string that is not JSON is
+returned as `Value::String`. Returns `Ok(None)` when PostHog answers with an
+empty body, which means the flag has no payload. Returns `Ok(None)` without
+a request when the client is disabled.
+
+#### Errors
+
+Returns [`Error::Unauthorized`](#error) when `secret_key` is missing, or PostHog
+answers 401. Returns [`Error::Connection`](#error) for a request failure, a timeout
+(`feature_flags_request_timeout_seconds`), or a status the SDK has no
+specific error for, such as 404. Returns [`Error::RateLimit`](#error),
+[`Error::BadRequest`](#error) or [`Error::ServerError`](#error) for 429, 400 or 413, and 5xx.
+Returns [`Error::BadRequest`](#error) for an empty, `.` or `..` flag key. Returns
+[`Error::Serialization`](#error) when the body is not empty and is not JSON. The request is not
+retried and does not call the `on_error` hooks.
 
 ## Group identify
 
@@ -681,7 +745,7 @@ pub fn group_identify<T: Into<String>, K: Into<String>, P: Serialize>(&self, gro
 Create or update a group and set its properties by sending a `$groupidentify`
 event.
 
-See <https://posthog.com/docs/product-analytics/group-analytics#setting-group-properties>.
+See <https://posthog.com/docs/product-analytics/group-analytics#set-group-properties>.
 
 #### Parameters
 
@@ -740,6 +804,25 @@ Whether `key` is enabled. Records the access and fires (deduplicated)
 `true` for enabled boolean flags or matched multivariate variants, and
 `false` for disabled or missing flags.
 
+## Reload feature flags
+
+### `Client::reload_feature_flags`
+
+```rust
+pub async fn reload_feature_flags(&self) -> Result<(), Error>
+```
+
+Fetches local feature flag definitions now and returns once they are in
+use, so the next local evaluation sees them. The background poller keeps
+its own schedule.
+
+#### Errors
+
+Returns [`Error::InvalidArgument`](#error) when local evaluation is not
+configured (`enable_local_evaluation` with a `secret_key`), and
+[`Error::Connection`](#error) or [`Error::Serialization`](#error) when the request fails
+or its response cannot be parsed.
+
 ## Shutdown
 
 ### `Client::shutdown`
@@ -749,7 +832,8 @@ pub async fn shutdown(&self)
 ```
 
 Flush, stop the background worker, and join it. Idempotent: subsequent
-calls are no-ops. After shutdown, `capture` drops events and
+calls are no-ops. Also stops the local evaluation poller at its next
+tick. After shutdown, `capture` drops events and
 [`emails`](#clientemails) refuses requests with `client_closed`. Email
 requests already in flight, retries included, get until
 `shutdown_timeout_ms` from the start of shutdown to finish. When called
@@ -880,8 +964,8 @@ pub fn match_property_with_context(property: &Property, properties: &std::collec
 Match a property with additional context for cohorts and flag dependencies.
 
 Use this when evaluating local feature flag conditions that can reference
-cohort membership (`type = "cohort"`) or another feature flag via
-`$feature/<flag-key>`.
+cohort membership (`type = "cohort"`) or another feature flag
+(`type = "flag"`).
 
 #### Errors
 
@@ -1026,6 +1110,30 @@ pub fn keys(&self) -> Vec<String>
 
 All flag keys present in this snapshot.
 
+### `FeatureFlagEvaluations::unresolved_flags`
+
+```rust
+pub fn unresolved_flags(&self) -> &HashMap<String, UnresolvedFlagReason>
+```
+
+Flags that have a loaded local definition but no value, each with the
+reason local evaluation couldn't resolve it.
+
+A flag is listed when it was in the requested keys (or every loaded
+flag, without [`EvaluateFlagsOptions::flag_keys`](#evaluateflagsoptions)), local evaluation was
+inconclusive, and no remote `/flags` value filled the gap, for example
+with [`EvaluateFlagsOptions::only_evaluate_locally`](#evaluateflagsoptions). A key without a
+local definition is never listed.
+
+Listed flags are not in [`keys`](#featureflagevaluationskeys) and don't change any
+accessor's result. Reading one with [`is_enabled`](#featureflagevaluationsis_enabled) or
+[`get_flag`](#featureflagevaluationsget_flag) reports `local_evaluation_inconclusive`
+instead of `flag_missing`.
+
+Reading this map makes no request, doesn't count as an access and fires
+no event. Snapshots returned by [`only`](#featureflagevaluationsonly) and
+[`only_accessed`](#featureflagevaluationsonly_accessed) have no entries.
+
 ### `FeatureFlagEvaluations::only_accessed`
 
 ```rust
@@ -1159,6 +1267,11 @@ only consulted when the flag (or one of its conditions) targets a
 group via `aggregation_group_type_index`; pass empty maps for
 person-targeted flags.
 
+The flag's definition metadata applies too, including its experiment
+holdout. A flag that buckets on a device ID hashes the `$device_id`
+person property; pass a device ID explicitly with
+[`EvaluateFlagsOptions::device_id`](#evaluateflagsoptions).
+
 #### Returns
 
 `Ok(Some(value))` when the flag is present and evaluated,
@@ -1167,7 +1280,8 @@ person-targeted flags.
 #### Errors
 
 Returns [`InconclusiveMatchError`](#inconclusivematcherror) when required properties, cohorts, or
-dependent flags are unavailable locally.
+dependent flags are unavailable locally, or when a device-bucketed flag
+or a holdout needs a device ID or group key that wasn't passed.
 
 ### `LocalEvaluator::evaluate_flag_simple`
 
@@ -1823,11 +1937,17 @@ where
     F: Fn(&PostHogError<'_>) + Send + Sync + 'static,
 ```
 
-Add a hook invoked once per terminal failure on an SDK network surface.
+Add a hook for terminal network failures and storage errors.
 
-The hook receives a [`PostHogError`](#posthogerror) for a capture batch the SDK gave up
-delivering, a failed remote `/flags` request, or a failed
-local-evaluation poll. Multiple hooks fire in registration order.
+The hook receives a [`PostHogError`](#posthogerror) once per terminal capture failure,
+failed remote `/flags` request, or failed local-evaluation poll. With
+persistent delivery, it also receives storage read, write, and removal
+errors. A failed write drops that event (reported once per run of
+failures). A record that cannot be read is dropped and its file
+deleted. An event whose record could not be removed after it left the
+queue (delivered, reported lost, evicted, or unreadable) can come back
+after a restart, as can an event in flight at shutdown.
+Multiple hooks fire in registration order.
 
 ##### Observability only — never emit from the hook
 
@@ -1836,15 +1956,16 @@ The hook MUST NOT call back into the SDK (`capture`/`capture_batch`/
 handling a capture failure forms an amplification loop. The hook is
 `Fn + Send + Sync` and invoked without holding any SDK lock, so it may
 run concurrently on multiple threads and must be internally thread-safe.
-Keep it cheap and non-blocking; the capture hook runs on the background
-transport thread. Panics are caught and ignored.
+Keep it cheap and non-blocking; capture and storage callbacks run on the
+background transport thread. Panics are caught and ignored.
 
 Registering a hook silences the default WARN for terminal capture
-reject/exhaustion and serialization failures (the caller now owns that
-signal). Shutdown-timeout, queue-full, and `before_send` drops, and
-retryable failures that shutdown stops from being retried, keep their
-WARN logs and do **not** fire the hook. A batch that has used all
-`max_capture_attempts` still fires it.
+reject/exhaustion, serialization failures, and worker storage errors (the
+caller now owns those signals). Shutdown-timeout, queue-full, and
+`before_send` drops, and retryable failures that shutdown stops from being
+retried, keep their WARN logs and do **not** fire the hook. A batch that
+has used all `max_capture_attempts` still fires it. Stateful delivery
+has no attempt limit, so its retryable failures never fire it.
 The existing `/flags` and poller WARN logs are unaffected.
 
 #### `ClientOptionsBuilder::build`
@@ -1909,8 +2030,12 @@ pub fn error(&self) -> Option<&Error>
 
 The batch-level cause: a permanent reject, exhausted transport/HTTP
 retries, or a serialization failure.
-`None` only when the request itself succeeded (`2xx`) but some events were not
-persisted after the retry budget — inspect [`event_results`](#capturefailureevent_results).
+
+`None` when the request succeeded (`2xx`) but individual events were
+rejected or exhausted finite retries. With persistent delivery, permanent
+failures can be reported while retryable events remain queued; `None`
+does not mean the original batch has finished. Inspect
+[`event_results`](#capturefailureevent_results).
 
 #### `CaptureFailure::status`
 
@@ -1936,10 +2061,13 @@ pub fn event_count(&self) -> usize
 ```
 
 Number of events this failure dropped (lost).
-Counts only undelivered events (`retry`/`drop`), including any finalized on
-earlier attempts. This can be smaller than [`event_results`](#capturefailureevent_results)`.len()`,
-which also reports persisted `ok`/`warning` verdicts — filter by status before
-treating an entry as lost.
+
+Counts only undelivered events (`retry`/`drop`). With finite retries this
+includes losses finalized on earlier attempts. Persistent delivery counts
+only permanent losses in this callback, not retained retryable events or
+losses reported by earlier callbacks. This can be smaller than
+[`event_results`](#capturefailureevent_results)`.len()`, which also reports persisted
+`ok`/`warning` verdicts; filter by status before treating an entry as lost.
 
 It also counts each copy capture dropped because an earlier event in the
 same request had its uuid, as reported by an entry's
@@ -1971,14 +2099,16 @@ pub fn event_results(&self) -> &HashMap<Uuid, EventResult>
 
 Per-event server verdicts for the capture batch.
 
-Maps event UUID to its [`EventResult`](#eventresult). Includes **all** verdicts the
-batch collected — persisted (`ok`/`warning`) as well as lost
-(`retry`/`drop`) — so this map can be larger than
+Maps event UUID to its [`EventResult`](#eventresult). Includes persisted (`ok`/`warning`)
+as well as lost (`retry`/`drop`) verdicts, so this map can be larger than
 [`event_count`](#capturefailureevent_count); filter by
-[`EventStatus`](#eventstatus) to isolate the failures. Complete
-when [`error`](#capturefailureerror) is `None` (a `2xx` where events weren't
-persisted after retries); possibly partial on a batch-level failure
-(only verdicts collected from earlier attempts).
+[`EventStatus`](#eventstatus) to isolate the failures.
+
+With finite retries, includes all verdicts the batch collected: complete
+when [`error`](#capturefailureerror) is `None`, or possibly partial on a batch-level
+failure. With persistent delivery, a callback can report permanent failures
+before the batch finishes. Retained retryable events are absent from this
+map, and later callbacks can omit verdicts reported by earlier callbacks.
 
 An entry's [`duplicates_dropped`](#eventresult) counts
 lost copies that shared its uuid; they have no entry of their own.
@@ -2119,12 +2249,85 @@ pub enum PostHogError<'a>
 - `Capture(CaptureFailure<'a>)` - A capture batch the SDK gave up delivering (permanent reject, exhausted retries, serialization failure) or — on the V1 pipeline — a `2xx` whose per-event verdicts left events unpersisted after the retry budget.
 - `FeatureFlags(FlagsFailure<'a>)` - A remote `/flags` request that failed (transport error, non-success status, or an unparseable response body).
 - `LocalEvaluation(LocalEvaluationFailure<'a>)` - A background local-evaluation definitions poll that failed (transport error, non-success status, or an unparseable response body). The SDK keeps serving the previously cached definitions.
+- `Storage(StorageFailure<'a>)` - A persistence operation failed. For queued events, a failed write or read loses that event. For client state, the in-memory state remains usable, and what could not be persisted may be lost when the process exits.
 
-A terminal failure on one of the SDK's network surfaces, passed by reference
-to each registered `on_error` hook.
+A delivery, network, or storage failure, passed by reference to each
+registered `on_error` hook.
 
 `#[non_exhaustive]`: new variants may be added as more surfaces gain hook
 coverage, so a `match` must include a wildcard arm.
+
+### `StorageError`
+
+```rust
+pub struct StorageError
+```
+
+An immutable snapshot of an I/O or decoding error. It preserves the error
+kind, OS code and display message without retaining a backend's mutable source.
+
+#### `StorageError::kind`
+
+```rust
+pub fn kind(&self) -> std::io::ErrorKind
+```
+
+The classification of the original I/O error.
+
+#### `StorageError::raw_os_error`
+
+```rust
+pub fn raw_os_error(&self) -> Option<i32>
+```
+
+The OS error code, when the original error supplied one.
+
+### `StorageFailure`
+
+```rust
+pub struct StorageFailure<'a>
+```
+
+Details of a storage failure. The callback runs on the thread performing
+storage I/O, not on an ordinary capture caller.
+
+For client state, a failed write does not roll back the in-memory state.
+For queued events, a failed write leaves no record and the event is
+dropped. An event whose record could not be removed after it left the
+queue (delivered, reported lost, evicted, or unreadable) can come back
+after a restart, as can an event in flight at shutdown.
+
+#### `StorageFailure::operation`
+
+```rust
+pub fn operation(&self) -> StorageOperation
+```
+
+The operation that failed.
+
+#### `StorageFailure::error`
+
+```rust
+pub fn error(&self) -> &StorageError
+```
+
+An immutable diagnostic for the I/O or decoding error. The message may
+contain paths or other application context supplied by the backend.
+
+### `StorageOperation`
+
+```rust
+pub enum StorageOperation
+```
+
+**Variants**
+
+- `Open` - Opening or acquiring exclusive ownership of a store.
+- `Read` - Reading or decoding persisted data.
+- `Write` - Writing or replacing persisted data.
+- `Remove` - Removing a persisted record.
+
+The persistence operation that failed.
 
 ### `Endpoint`
 
@@ -3249,7 +3452,7 @@ pub fn add_group(&mut self, group_name: &str, group_id: &str)
 
 Capture this as a group event.
 
-See <https://posthog.com/docs/product-analytics/group-analytics#how-to-capture-group-events>.
+See <https://posthog.com/docs/product-analytics/group-analytics#link-events-to-groups>.
 
 ##### Parameters
 
@@ -3495,6 +3698,7 @@ pub struct EvaluateFlagsOptions
 - `only_evaluate_locally: bool` - When `true`, skip the remote `/flags` request and return only locally evaluated results. If local evaluation is not configured, the snapshot is empty.
 - `disable_geoip: Option<bool>` - Per-call override for GeoIP behavior on `/flags` and `$feature_flag_called` requests. `None` uses the client-level setting.
 - `flag_keys: Option<Vec<String>>` - Optional list of flag keys. When provided, only these flags are evaluated — the underlying `/flags` request asks the server for just this subset, which makes the response smaller and the request cheaper. An explicitly empty list returns an empty snapshot without local or remote evaluation; `None` evaluates all flags.
+- `device_id: Option<String>` - Device ID for flags that bucket on the device instead of the distinct ID. When `None` or empty, local evaluation reads a non-empty string `$device_id` person property instead. Only an explicit value is sent to `/flags`, as the top-level `device_id`.
 
 Optional inputs for [`Client::evaluate_flags`](#clientevaluate_flags).
 
@@ -3767,14 +3971,40 @@ pub struct Property
 
 **Fields**
 
-- `key: String` - The property key to match (e.g., "email", "country", "$feature/other-flag")
-- `value: serde_json::Value` - The value to compare against
+- `key: String` - The property key to match (e.g., "email", "country"). For a flag dependency (`type = "flag"`), the key of the referenced flag.
+- `value: serde_json::Value` - The value to compare against. The presence operators (`"is_set"` and `"is_not_set"`) never read it, and the API may omit it for them; it then deserializes as JSON null.
 - `operator: String` - Comparison operator. Supported property operators include `"exact"`, `"is_not"`, `"icontains"`, `"not_icontains"`, `"starts_with"`, `"not_starts_with"`, `"ends_with"`, `"not_ends_with"`, `"regex"`, `"not_regex"`, `"gt"`, `"gte"`, `"lt"`, `"lte"`, `"is_set"`, `"is_not_set"`, `"is_date_before"`, `"is_date_after"`, and the `"semver_*"` operators used by PostHog version targeting.
-- `property_type: Option<String>` - Property type. Use `Some("cohort")` for cohort membership checks; flag dependency checks use a property key that starts with `$feature/`.
+- `property_type: Option<String>` - Property type. Use `Some("cohort")` for cohort membership checks and `Some("flag")` with the `"flag_evaluates_to"` operator for flag dependency checks.
 
 A property filter used in feature flag targeting.
 
 Supports various operators for matching user properties against expected values.
+
+### `UnresolvedFlagReason`
+
+```rust
+pub enum UnresolvedFlagReason
+```
+
+**Variants**
+
+- `ExperienceContinuity` - The flag has experience continuity enabled, which local evaluation never resolves.
+- `UnsupportedDefinition` - The definition uses something the local evaluator does not support, such as a static cohort, an unknown operator or filter type, a malformed value, or a dependency with no loaded definition.
+- `UnresolvedDependency` - A flag the definition depends on was unresolved.
+- `MissingContext` - The call did not pass a property, group property or device ID the flag needs, or a group key its holdout needs, or passed it in a form the evaluator cannot use.
+
+Why local evaluation left a flag without a value.
+
+Reported by
+[`FeatureFlagEvaluations::unresolved_flags`](#featureflagevaluationsunresolved_flags).
+
+#### `UnresolvedFlagReason::as_str`
+
+```rust
+pub fn as_str(&self) -> &'static str
+```
+
+The reason's wire name, such as `"unsupported_definition"`.
 
 ### `Cohort`
 
@@ -3848,6 +4078,10 @@ pub fn get_flag(&self, key: &str) -> Option<FeatureFlag>
 ```
 
 Return a cached feature flag by key.
+
+[`LocalEvaluator`](#localevaluator) also uses parts of the definition that are not
+on [`FeatureFlag`](#featureflag): early-access enrollment, experience continuity,
+device ID bucketing and the experiment holdout.
 
 #### `FlagCache::get_all_flags`
 
@@ -4013,8 +4247,6 @@ parsed.
 ```rust
 pub async fn stop(&mut self)
 ```
-
-Stop the polling task.
 
 #### `AsyncFlagPoller::is_running`
 

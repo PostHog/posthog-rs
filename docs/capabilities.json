@@ -13,6 +13,7 @@
   "Client::flush": "flush",
   "Client::get_remote_config_payload": "get-remote-config-payload",
   "Client::group_identify": "group-identify",
+  "Client::reload_feature_flags": "reload-feature-flags",
   "Client::shutdown": "shutdown",
   "Event::new": "capture",
   "Event::new_anon": "capture",
