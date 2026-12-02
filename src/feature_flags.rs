@@ -8310,7 +8310,7 @@ mod flag_dependency_context_tests {
             key,
             aggregation,
             json!({
-                "properties": [{"key": format!("{parent}"), "value": true, "operator": "flag_evaluates_to", "type": "flag"}],
+                "properties": [{"key": parent, "value": true, "operator": "flag_evaluates_to", "type": "flag"}],
                 "rollout_percentage": 100
             }),
         )

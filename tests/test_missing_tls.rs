@@ -80,8 +80,9 @@ fn remote_flags_fail_without_retrying() {
             .unwrap(),
     );
 
-    let (_, error) =
-        client.evaluate_flags_with_request_error("user", EvaluateFlagsOptions::default());
+    let (_, error) = client
+        .evaluate_flags_with_request_error("user", EvaluateFlagsOptions::default())
+        .expect("default options are valid");
 
     assert_names_tls_feature(&error.expect("the /flags request should fail"));
 }
