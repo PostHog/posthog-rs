@@ -53,6 +53,7 @@ mod writer;
 #[cfg(feature = "session-replay")]
 pub use crate::client::on_error::ReplayFailure;
 pub use crate::client::on_error::{InitializationFailure, RemoteConfigFailure};
+#[allow(deprecated)]
 pub use crate::client::transport::flags::LoadError as FeatureFlagLoadError;
 pub use config::Config;
 pub use flag_listeners::{FeatureFlagsSubscription, FeatureFlagsUpdate};

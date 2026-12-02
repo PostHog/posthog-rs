@@ -2,9 +2,11 @@
 
 use httpmock::MockServer;
 use posthog::stateful::CaptureOutcome;
+#[allow(deprecated)]
+use posthog::stateful::FeatureFlagLoadError;
 use posthog::stateful::{
-    Client, Config, DeliveryOutcome, FeatureFlagLoadError, FeatureFlagsSubscription,
-    FeatureFlagsUpdate, Persistence, PersonProfiles,
+    Client, Config, DeliveryOutcome, FeatureFlagsSubscription, FeatureFlagsUpdate, Persistence,
+    PersonProfiles,
 };
 use posthog::FlagValue;
 use serde_json::{json, Value};
@@ -163,6 +165,7 @@ fn setup_runtime_order_panic_isolation_drop_and_silent_opted_out_reads() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn failures_partial_provenance_malformed_payloads_and_known_empty_are_not_conflated() {
     let server = MockServer::start();
     let client = Client::init_blocking(config(&server));
