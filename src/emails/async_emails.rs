@@ -75,7 +75,7 @@ impl<'a> Emails<'a> {
     ///         CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
     ///             .html(rendered_html)
     ///             .distinct_id("user_123")
-    ///             .idempotency_key("password-reset:user_123"),
+    ///             .idempotency_key("password-reset:reset_456"),
     ///     )
     ///     .await?;
     /// println!("queued {}", sent.id);
