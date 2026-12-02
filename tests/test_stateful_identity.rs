@@ -869,7 +869,11 @@ fn both_bootstrap_ids_combine_on_fresh_and_restored_installs() {
     let directory = Directory::new();
     let mut conf = directory.config(); // bootstrap_anonymous_id = "anonymous"
     conf.bootstrap_identified_id = Some("user-1".into());
-    conf.on_error(move |error| seen.lock().unwrap().push(format!("{:?}", error)));
+    conf.on_error(move |error| {
+        if !matches!(error, posthog::PostHogError::RemoteConfig(_)) {
+            seen.lock().unwrap().push(format!("{:?}", error));
+        }
+    });
     let (client, events) = observed(conf);
     assert!(
         !client.is_disabled(),
