@@ -402,7 +402,7 @@ pub(crate) struct DefinitionMetadata {
     /// Indexes of the conditions whose `aggregation_group_type_index` is an
     /// explicit JSON `null`. Such a condition targets persons even on a group
     /// flag, while a condition without the field uses the flag's aggregation.
-    pub(crate) person_conditions: Vec<usize>,
+    pub(crate) person_conditions: HashSet<usize>,
     /// The `group_type_index` of each filter that has one, keyed by condition
     /// index and then filter index. A group filter reads that group type.
     pub(crate) filter_group_type_indexes: HashMap<(usize, usize), i32>,
