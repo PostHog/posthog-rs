@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.15.1 — 2026-12-02
+
+### Patch changes
+
+- [2047500](https://github.com/posthog/posthog-rs/commit/20475009fe68578e6310cf4a4c2626887ba88bee) Avoid deep-cloning registered properties, groups, and flag-targeting maps under the state mutex on every `posthog::stateful::Client::capture()` by sharing unchanged snapshot maps with copy-on-write `Arc`s. — Thanks @dustinbyrne!
+
 ## 1.15.0 — 2026-12-02
 
 ### Minor changes
