@@ -2,16 +2,16 @@
 
 C bindings for the [PostHog Rust SDK](../../README.md), for C and C++ applications.
 
-The bindings wrap the SDK's blocking client:
+The bindings wrap both the blocking server client (`posthog_*`) and the stateful client (`posthog_stateful_*`, including session replay):
 
-- **Capture** queues events and returns immediately. A background thread batches, retries and sends them.
-- **Feature flag evaluation** blocks the calling thread while it fetches flags, or evaluates them locally when local evaluation is enabled.
+- **Blocking client (`PostHogClient`):** Capture queues events and returns immediately while a background thread batches, retries, and sends them. Feature flag evaluation blocks the calling thread while it fetches flags, or evaluates them locally when local evaluation is enabled.
+- **Stateful client (`PostHogStatefulClient`):** Manages persistent identity, consent, super-properties, groups, sessions, cached feature flags, callbacks (`before_send`, `on_feature_flags`, `on_error`), and BGRA8888 viewport session replay for desktop, CLI, and game engine applications.
 
-Events report `$lib` as `posthog-rs-ffi` and `$lib_version` as the `posthog-rs-ffi` version.
+Events report `$lib` as `posthog-rs-ffi` and `$lib_version` as the `posthog-rs-ffi` version (stateful clients can override this with `posthog_stateful_config_set_sdk_identity`).
 
 ## Download
 
-Prebuilt archives are attached to each [`posthog-rs-ffi` release](https://github.com/PostHog/posthog-rs/releases?q=posthog-rs-ffi), tagged `posthog-rs-ffi-v<version>`. They cover Linux (x86_64 and arm64, glibc 2.35 or newer), macOS (Intel and Apple silicon) and Windows (x86_64, MSVC). Each archive is named `posthog-rs-ffi-<version>-<target>` and has a `.sha256` file next to it.
+Prebuilt archives are attached to each [`posthog-rs-ffi` release](https://github.com/PostHog/posthog-rs/releases?q=posthog-rs-ffi), tagged `posthog-rs-ffi-v<version>`. They cover Linux (x86_64 and arm64, glibc 2.35 or newer), macOS (Intel and Apple silicon, macOS 13 or newer) and Windows (x86_64, MSVC). Each archive is named `posthog-rs-ffi-<version>-<target>` and has a `.sha256` file next to it.
 
 ```
 include/posthog.h
@@ -137,7 +137,8 @@ Functions return a `PostHogStatus`, and constructors return `NULL` on error. `po
 - **Handles:** free every handle from a `*_new` function with the matching `*_free` function.
 - **Strings:** free every `char *` the SDK writes to an `_out` argument with `posthog_string_free`.
 - **Inputs:** input strings are borrowed for the duration of the call and must be NUL-terminated UTF-8.
-- **Sharing:** you can share a `PostHogClient` or `PostHogFlags` between threads. Use each `PostHogOptions` and `PostHogEvent` from one thread at a time.
+- **Sharing:** you can share a `PostHogClient`, `PostHogFlags`, or `PostHogStatefulClient` between threads. Use each `PostHogOptions`, `PostHogEvent`, `PostHogStatefulConfig`, and `PostHogReplayFrame` from one thread at a time, and do not free a `PostHogStatefulClient` while other threads are calling into it or from inside one of its callbacks.
+- **Stateful ownership transfers:** `posthog_stateful_client_new` consumes the inner config (still free the outer handle with `posthog_stateful_config_free`), and `posthog_stateful_replay_submit_frame` always consumes and frees `frame` even on error (use `posthog_stateful_replay_frame_free` only to abandon an unsubmitted frame).
 
 ### Feature flag options
 
@@ -165,11 +166,11 @@ Never put a secret key in an application you distribute, such as a desktop app o
 
 - **Error tracking:** the bindings don't capture C or C++ crashes. Send your own `$exception` events with `posthog_capture`, or use a crash reporter.
 - **Delivery failures:** `POSTHOG_STATUS_OK` from `posthog_capture` means the call succeeded, not that the event was queued or delivered. The event is dropped without an error status when the client is shut down or the queue is full, and when PostHog rejects its batch or sending runs out of retries. Flag requests run while you wait, so their failures come back as `POSTHOG_STATUS_REQUEST`.
-- **Not in the C API yet:** the SDK's `before_send` and `on_error` hooks, AI events, and transactional email.
+- **Not in the C API yet:** `before_send` and `on_error` hooks on the blocking `PostHogClient` (available on `PostHogStatefulClient`), AI events, and transactional email.
 
 ## Development
 
-After changing a public function in `src/lib.rs`, regenerate the header:
+After changing a public function in `src/`, regenerate the header:
 
 ```bash
 cargo install cbindgen --version 0.29.4 --locked
