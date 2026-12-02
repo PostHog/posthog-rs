@@ -137,6 +137,30 @@ fn a_refused_upload_sends_nothing_and_shows_the_buckets_answer() {
 }
 
 #[test]
+#[allow(deprecated)]
+fn a_code_send_with_a_category_is_refused_before_any_upload_or_send() {
+    let posthog = FakePostHog::start();
+    let client = client_of(&posthog);
+
+    for email in [
+        invoice().category("newsletter"),
+        CodeEmail::new("user@example.com", "monthly-digest", "Your month")
+            .text("What's new.")
+            .category(""),
+    ] {
+        let error = client.emails().send(email).unwrap_err();
+
+        assert_eq!(error.code(), "invalid_form");
+        assert_eq!(error.kind(), EmailErrorKind::ValidationError);
+        assert_eq!(error.field(), Some("category"));
+        let fix = error.fix().unwrap();
+        assert!(fix.contains("PostHog workflow"), "{}", fix);
+    }
+    assert!(posthog.stored(PDF_SHA256).is_none(), "nothing is uploaded");
+    assert!(posthog.sent().is_empty(), "no email is sent");
+}
+
+#[test]
 fn an_upload_grant_that_fills_a_header_map_sends_nothing() {
     let posthog = FakePostHog::start().with_grant_headers_that_fill_a_header_map();
     let client = client_of(&posthog);
