@@ -82,7 +82,7 @@ If you send events through your own reverse proxy, update it before you upgrade:
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the batch fails.
 - **Keep PostHog credentials.** If the proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Also keep the exact `Bearer <token>` of an older project token without a prefix.
 - **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch.
-- **Pass the capture response through.** Return PostHog's status code, `Retry-After` header, and response body unchanged. `Retry-After` sets how long the SDK waits before it resends events. A proxy that answers the capture path with its own `200` fails the batch.
+- **Pass the capture response through.** Return PostHog's status code, `Retry-After` header, and response body unchanged. `Retry-After` sets the minimum wait before the SDK resends events, up to a cap (see [Check retries](#check-retries)). A proxy that answers the capture path with its own `200` fails the batch.
 
 PostHog's managed reverse proxy already does this. See the [proxy guides](https://posthog.com/docs/advanced/proxy).
 
@@ -291,7 +291,7 @@ An unset `capture_ai_compression` sends AI bodies uncompressed. Set `CaptureComp
 
 `$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set`, and `$set_once` events default to `process_person_profile: true`. These events merge persons or update person or group properties, which PostHog skips when person processing is off.
 
-PostHog drops `$create_alias` and `$groupidentify` events that have person processing off and records an `invalid_event_when_process_person_profile_is_false` ingestion warning in your project. Capture accepts these events before the drop, so `on_error` doesn't see it.
+PostHog drops `$identify`, `$create_alias`, `$merge_dangerously`, and `$groupidentify` events that have person processing off and records an `invalid_event_when_process_person_profile_is_false` ingestion warning in your project. Capture accepts these events before the drop, so `on_error` doesn't see it.
 
 The SDK therefore keeps the request context from turning person processing off for them, except on an event whose distinct ID the SDK generated. This covers `alias`, `group_identify`, and any event with one of these names that you build and capture yourself.
 
@@ -302,7 +302,6 @@ The SDK therefore keeps the request context from turning person processing off f
 - **Hooks that build or rename events.** The SDK checks the event name when you capture the event. A `before_send` hook that builds an event with one of these names, or renames an event to one, must set the option itself.
 - **Contexts you apply yourself.** When you apply a request context yourself with `RequestContext::event` or `RequestContext::apply_to_event`, set the `process_person_profile` option on an identify-style event afterwards, not the legacy `$process_person_profile` property. The SDK ignores a legacy property set after that, whether or not it generated the distinct ID. In 0.x.x, a `$process_person_profile` property set after `RequestContext::event` still applied.
 - **Keeping one personless.** To send an identify-style event without person processing, set the `process_person_profile` option to `false` on the event or in `before_send`, or turn off person processing for the project in PostHog.
-- **People who already exist.** An event without person processing doesn't update a person who already exists. PostHog still links it to that person and bills it as an identified event. See [anonymous vs identified events](https://posthog.com/docs/data/anonymous-vs-identified-events).
 
 To set options on the events that `alias` and `group_identify` send, build them with `Event::alias` and `Event::group_identify`, then capture them:
 
@@ -323,6 +322,7 @@ In 0.x.x, a context that turned person processing off reached `alias` and `group
 - **Identify-style events.** An [identify-style event](#check-identify-style-events) gets `process_person_profile: true` before the context applies, unless it sets its own value or the SDK generated its distinct ID.
 - **Groups.** Adding a group no longer turns on person processing. In 0.x.x, `Event::add_group` and `CaptureExceptionOptions::group` turned person processing on. In 1.x.x they leave it unchanged.
 - **Events from `Event::new`.** They still process person profiles by default.
+- **People who already exist.** An event without person processing doesn't update the properties of a person who already exists. PostHog still links it to that person and, unless person processing is off for the project, bills it as an identified event. See [anonymous vs identified events](https://posthog.com/docs/data/anonymous-vs-identified-events).
 - **Anonymous events with groups.** An anonymous event with groups, from `Event::new_anon` or an exception without a distinct ID, now stays personless. PostHog attaches groups for group analytics only to events that process person profiles. Set `insert_option("process_person_profile", true)` on those events if you need them in group analytics.
 
 ### Check option values
