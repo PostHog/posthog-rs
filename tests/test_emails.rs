@@ -15,7 +15,7 @@ use email_support::{
 };
 use posthog::{
     CodeEmail, EmailAttachment, EmailDeliveryStatus, EmailErrorKind, EmailTracking,
-    EmailTrackingOptions, TemplateEmail,
+    EmailTrackingOptions, SendEmail, TemplateEmail,
 };
 use serde_json::json;
 
@@ -96,6 +96,7 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
                 .reply_to("help@example.com")
                 .reply_to("support@example.com")
                 .tracking(EmailTrackingOptions::new().clicks(true).engagement(false))
+                .category("account-security")
                 .distinct_id("user_123")
                 .idempotency_key("password-reset:user_123"),
         )
@@ -114,6 +115,7 @@ async fn code_send_posts_the_rendered_content_and_its_options() {
             "from": "Acme <security@example.com>",
             "reply_to": ["help@example.com", "support@example.com"],
             "tracking": {"clicks": true, "engagement": false},
+            "category": "account-security",
             "distinct_id": "user_123",
             "to": "user@example.com",
         })
@@ -991,34 +993,78 @@ async fn quota_and_long_retry_after_fail_at_once() {
 
 #[tokio::test]
 async fn refusals_keep_posthogs_code_and_are_not_retried() {
+    let template = || SendEmail::from(TemplateEmail::new("user@example.com", TEMPLATE_ID));
+    let categorized = || {
+        SendEmail::from(
+            CodeEmail::new("user@example.com", "monthly-digest", "Your month")
+                .text("What's new.")
+                .category("newsletter"),
+        )
+    };
     let cases = [
-        (400, "invalid_input", EmailErrorKind::ValidationError),
-        (403, "permission_denied", EmailErrorKind::InvalidPermission),
-        (404, "not_found", EmailErrorKind::NotFound),
-        (409, "template_outdated", EmailErrorKind::ValidationError),
+        (
+            400,
+            "invalid_input",
+            EmailErrorKind::ValidationError,
+            "to",
+            template(),
+        ),
+        (
+            403,
+            "permission_denied",
+            EmailErrorKind::InvalidPermission,
+            "to",
+            template(),
+        ),
+        (404, "not_found", EmailErrorKind::NotFound, "to", template()),
+        (
+            409,
+            "template_outdated",
+            EmailErrorKind::ValidationError,
+            "to",
+            template(),
+        ),
         (
             422,
             "idempotency_key_reused",
             EmailErrorKind::InvalidIdempotentRequest,
+            "to",
+            template(),
         ),
-        (422, "recipient_suppressed", EmailErrorKind::ValidationError),
+        (
+            422,
+            "recipient_suppressed",
+            EmailErrorKind::ValidationError,
+            "to",
+            template(),
+        ),
+        (
+            400,
+            "category_not_found",
+            EmailErrorKind::ValidationError,
+            "category",
+            categorized(),
+        ),
+        (
+            400,
+            "sandbox_fields_unsupported",
+            EmailErrorKind::ValidationError,
+            "category",
+            categorized(),
+        ),
     ];
-    for (status, code, kind) in cases {
+    for (status, code, kind, attr, email) in cases {
         let server = ScriptedServer::start_async(vec![Answer::json(
             status,
-            json!({"code": code, "detail": "Refused.", "attr": "to", "fix": "Fix it."}),
+            json!({"code": code, "detail": "Refused.", "attr": attr, "fix": "Fix it."}),
         )])
         .await;
         let client = client_for(&server).await;
-        let error = client
-            .emails()
-            .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
-            .await
-            .unwrap_err();
+        let error = client.emails().send(email).await.unwrap_err();
         assert_eq!(error.code(), code);
         assert_eq!(error.kind(), kind, "{status} {code}");
         assert_eq!(error.status(), Some(status));
-        assert_eq!(error.field(), Some("to"));
+        assert_eq!(error.field(), Some(attr));
         assert_eq!(error.fix(), Some("Fix it."));
         assert_eq!(server.requests().len(), 1, "{status} {code}");
     }
