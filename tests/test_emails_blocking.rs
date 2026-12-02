@@ -138,9 +138,9 @@ fn a_refused_upload_sends_nothing_and_shows_the_buckets_answer() {
 
 #[test]
 #[allow(deprecated)]
-fn a_code_send_with_a_category_is_refused_before_any_upload_or_send() {
-    let posthog = FakePostHog::start();
-    let client = client_of(&posthog);
+fn a_code_send_with_a_category_is_refused_before_any_request() {
+    let server = ScriptedServer::start(vec![accepted()]);
+    let client = client_for(&server);
 
     for email in [
         invoice().category("newsletter"),
@@ -156,8 +156,7 @@ fn a_code_send_with_a_category_is_refused_before_any_upload_or_send() {
         let fix = error.fix().unwrap();
         assert!(fix.contains("PostHog workflow"), "{}", fix);
     }
-    assert!(posthog.stored(PDF_SHA256).is_none(), "nothing is uploaded");
-    assert!(posthog.sent().is_empty(), "no email is sent");
+    assert!(server.requests().is_empty(), "no request is made");
 }
 
 #[test]
