@@ -153,8 +153,17 @@ fn a_code_send_with_a_category_is_refused_before_any_request() {
         assert_eq!(error.code(), "invalid_form");
         assert_eq!(error.kind(), EmailErrorKind::ValidationError);
         assert_eq!(error.field(), Some("category"));
+        assert!(
+            error.message().contains("transactional only"),
+            "{}",
+            error.message()
+        );
         let fix = error.fix().unwrap();
         assert!(fix.contains("PostHog workflow"), "{}", fix);
+        let lower = fix.to_lowercase();
+        for word in ["remove", "omit", "drop"] {
+            assert!(!lower.contains(word), "{}", fix);
+        }
     }
     assert!(server.requests().is_empty(), "no request is made");
 }
