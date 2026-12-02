@@ -124,6 +124,7 @@ pub(crate) fn prepare_send(email: SendEmail) -> Result<PreparedSend, EmailError>
             (email.to, body, email.options, Vec::new())
         }
         SendEmail::Code(email) => {
+            refuse_category(&email)?;
             check_recipient(&email.to, &email.options)?;
             check_attachments(&email)?;
             let body = code_body(&email)?;
@@ -270,6 +271,27 @@ fn template_body(email: &TemplateEmail) -> Result<Map<String, Value>, EmailError
     Ok(body)
 }
 
+/// A code send can't name a message category, so a marketing email never goes
+/// out as transactional email, which skips opt-outs.
+fn refuse_category(email: &CodeEmail) -> Result<(), EmailError> {
+    if email.category.is_none() {
+        return Ok(());
+    }
+    Err(EmailError::invalid(
+        "invalid_form",
+        "Email sent from code is transactional only, so no email was sent.",
+        "category",
+    )
+    .with_details(
+        Some(
+            "PostHog sends email from code as transactional email, which skips marketing opt-outs."
+                .into(),
+        ),
+        Some("Send marketing email through a PostHog workflow, where opt-outs apply.".into()),
+        None,
+    ))
+}
+
 fn code_body(email: &CodeEmail) -> Result<Map<String, Value>, EmailError> {
     let key = &email.template_key;
     if key.is_empty()
@@ -327,9 +349,6 @@ fn code_body(email: &CodeEmail) -> Result<Map<String, Value>, EmailError> {
     }
     if let Some(capture) = email.capture_engagement {
         body.insert("capture_engagement".into(), Value::Bool(capture));
-    }
-    if let Some(category) = &email.category {
-        body.insert("category".into(), Value::String(category.clone()));
     }
     Ok(body)
 }
