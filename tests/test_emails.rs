@@ -1129,7 +1129,7 @@ async fn a_code_send_with_a_category_is_refused_before_any_request() {
         assert_eq!(error.field(), Some("category"));
         let fix = error.fix().unwrap();
         assert!(fix.contains("PostHog workflow"), "{}", fix);
-        assert!(!fix.contains("Remove"), "{}", fix);
+        assert!(!fix.to_lowercase().contains("remove"), "{}", fix);
     }
 
     assert!(server.requests().is_empty());
