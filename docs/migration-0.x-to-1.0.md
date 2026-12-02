@@ -76,7 +76,7 @@ If you send events through your own reverse proxy, update it before you upgrade:
 
 - **Forward both routes.** Forward `/i/v1/analytics/events` and `/i/v1/ai/events` to PostHog.
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the batch fails.
-- **Keep PostHog credentials.** If the proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Also keep the exact `Bearer <token>` of an older project token without a prefix.
+- **Keep PostHog credentials.** If the proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Also keep the exact `Bearer <key>` of an older key without a prefix, such as a project token or personal API key.
 - **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch.
 - **Pass the capture response through.** Return PostHog's status code, `Retry-After` header, and response body unchanged. `Retry-After` sets the minimum wait before the SDK resends events, up to a cap (see [Check retries](#check-retries)). A proxy that answers the capture path with its own `200` fails the batch.
 
@@ -318,7 +318,7 @@ In 0.x.x, a context that turned person processing off reached `alias` and `group
 - **Identify-style events.** An [identify-style event](#check-identify-style-events) gets `process_person_profile: true` before the context applies, unless it sets its own value or the SDK generated its distinct ID.
 - **Groups.** Adding a group no longer turns on person processing. In 0.x.x, `Event::add_group` and `CaptureExceptionOptions::group` turned person processing on. In 1.x.x they leave it unchanged.
 - **Events from `Event::new`.** They still process person profiles by default.
-- **People who already exist.** An event without person processing doesn't update the properties of a person who already exists. PostHog still links it to that person and, unless person processing is off for the project, bills it as an identified event. See [anonymous vs identified events](https://posthog.com/docs/data/anonymous-vs-identified-events).
+- **People who already exist.** An event without person processing doesn't update a person profile. If its distinct ID already belongs to a person, PostHog still links it to that person and, unless PostHog has turned off person processing for your project, bills it as an identified event. See [anonymous vs identified events](https://posthog.com/docs/data/anonymous-vs-identified-events).
 - **Anonymous events with groups.** An anonymous event with groups, from `Event::new_anon` or an exception without a distinct ID, now stays personless. PostHog attaches groups for group analytics only to events that process person profiles. Set `insert_option("process_person_profile", true)` on those events if you need them in group analytics.
 
 ### Check option values
