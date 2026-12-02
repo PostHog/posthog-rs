@@ -280,7 +280,8 @@ impl CodeEmail {
     /// - `sandbox_fields_unsupported` when the project has no verified sending
     ///   domain, so a marketing email would go out from the PostHog test
     ///   sender,
-    /// - `workflow_can_wait` when a marketing email has attachments.
+    /// - `workflow_can_wait` when a marketing email from a verified sending
+    ///   domain has attachments.
     ///
     /// ```
     /// use posthog::CodeEmail;
