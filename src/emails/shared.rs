@@ -271,8 +271,6 @@ fn template_body(email: &TemplateEmail) -> Result<Map<String, Value>, EmailError
     Ok(body)
 }
 
-/// A code send can't name a message category, so a marketing email never goes
-/// out as transactional email, which skips opt-outs.
 fn refuse_category(email: &CodeEmail) -> Result<(), EmailError> {
     if email.category.is_none() {
         return Ok(());

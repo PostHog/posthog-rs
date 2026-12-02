@@ -1111,16 +1111,19 @@ async fn a_code_send_with_a_category_is_refused_before_any_request() {
     let server = ScriptedServer::start_async(vec![accepted()]).await;
     let client = client_for(&server).await;
 
-    for category in ["newsletter", "transactional", ""] {
-        let error = client
-            .emails()
-            .send(
-                CodeEmail::new("user@example.com", "monthly-digest", "Your month")
-                    .text("What's new.")
-                    .category(category),
-            )
-            .await
-            .unwrap_err();
+    for (category, with_file) in [
+        ("newsletter", false),
+        ("newsletter", true),
+        ("transactional", false),
+        ("", false),
+    ] {
+        let mut email = CodeEmail::new("user@example.com", "monthly-digest", "Your month")
+            .text("What's new.")
+            .category(category);
+        if with_file {
+            email = email.attachment(EmailAttachment::new("invoice.pdf", PDF));
+        }
+        let error = client.emails().send(email).await.unwrap_err();
         assert_eq!(error.code(), "invalid_form", "{:?}", category);
         assert_eq!(error.kind(), EmailErrorKind::ValidationError);
         assert_eq!(error.field(), Some("category"));
