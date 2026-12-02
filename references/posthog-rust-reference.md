@@ -2555,6 +2555,37 @@ Defaults to `true`. A project whose admin turned engagement capture off
 captures nothing, whatever the send asks. PostHog refuses a send that
 sets both this and [`tracking`](#codeemailtracking).
 
+#### `CodeEmail::category`
+
+```rust
+pub fn category(self, category: impl Into<String>) -> Self
+```
+
+The key of one of the project's message categories, such as
+`"newsletter"`. A marketing category skips recipients who opted out of
+it or of all marketing email, fills `{{ unsubscribe_url }}` with the
+recipient's preferences link, and adds List-Unsubscribe headers. A
+marketing email can't have `cc` or `bcc`.
+
+PostHog refuses the send with:
+
+- `category_not_found` when the project has no category with this key,
+- `marketing_copies_unsupported` when a marketing email has `cc` or
+  `bcc`,
+- `sandbox_fields_unsupported` when the project has no verified sending
+  domain, so a marketing email would go out from the PostHog test
+  sender,
+- `workflow_can_wait` when a marketing email from a verified sending
+  domain has attachments.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "monthly-digest", "Your month in review")
+    .html(r#"<p>What's new.</p><p><a href="{{ unsubscribe_url }}">Unsubscribe</a></p>"#)
+    .category("newsletter");
+```
+
 #### `CodeEmail::distinct_id`
 
 ```rust

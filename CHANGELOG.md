@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.13.0 — 2026-12-02
+
+### Minor changes
+
+- [2bb434c](https://github.com/posthog/posthog-rs/commit/2bb434c457b70b81a79598a938c22deb2e9e0629) `CodeEmail::category` sends a code email in one of the project's message categories, by its key, such as `"newsletter"`. A marketing category skips recipients who opted out, fills `{{ unsubscribe_url }}` with the recipient's preferences link, and adds List-Unsubscribe headers. — Thanks @Silthus!
+
 ## 1.12.0 — 2026-12-01
 
 ### Minor changes
