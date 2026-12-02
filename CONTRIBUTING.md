@@ -10,6 +10,8 @@ This repo requires all commits to be signed. To configure commit signing, see th
 
 - Rust `1.78.0` or newer for the SDK library (see `Cargo.toml`). Development and test dependencies may require newer Rust.
 
+The optional `laravel` feature needs Rust 1.99, because Laravel Rust does. Its dependencies share the lockfile, and Cargo 1.78 can't read some of the versions they need, so CI runs `scripts/msrv-lockfile.sh` before each check on an older Rust. The script removes the feature from `Cargo.toml` and pins those dependencies back. It rewrites `Cargo.toml` and `Cargo.lock`, so run it locally only to reproduce an MSRV check, and restore both files afterward. If a dependency update breaks an MSRV check, pin the dependency back in the script.
+
 CI checks the minimum with both async and blocking clients using the checked-in lockfile. Dependency ranges still allow customers on newer Rust to use newer releases. When updating the lockfile, keep the library's dependency graph compatible with Rust 1.78 and rerun both MSRV checks; dependency metadata alone can understate the required compiler version.
 
 ## Development commands
@@ -31,7 +33,7 @@ scripts/check-public-api.sh
 
 ```bash
 cargo install cargo-public-api --version 0.52.0 --locked
-rustup toolchain install nightly-2026-06-12 --profile minimal
+rustup toolchain install nightly-2026-11-30 --profile minimal
 ```
 
 ## Running examples

@@ -511,6 +511,32 @@ pub(crate) fn build_exception_event<E>(
 where
     E: StdError + ?Sized,
 {
+    build_exception_event_at(error, options, et_options, None)
+}
+
+/// A failure that a framework's error handler reported: the outermost
+/// entry's type, which a type-erased error can't give, the event's
+/// `$exception_source`, and where the error was created, whose frame replaces
+/// the stack of the handler, which runs after the failing code returned.
+#[cfg(feature = "laravel")]
+pub(crate) struct CaptureBoundary {
+    pub exception_type: String,
+    pub source: &'static str,
+    pub location: Option<(String, u32)>,
+}
+
+#[cfg(not(feature = "laravel"))]
+pub(crate) enum CaptureBoundary {}
+
+pub(crate) fn build_exception_event_at<E>(
+    error: &E,
+    options: CaptureExceptionOptions,
+    et_options: &ErrorTrackingOptions,
+    boundary: Option<CaptureBoundary>,
+) -> Result<Event, Error>
+where
+    E: StdError + ?Sized,
+{
     let options = match crate::RequestContext::current() {
         Some(context) => context.exception_options(options),
         None => options,
@@ -538,7 +564,9 @@ where
         }
     });
 
-    let mut exception = Exception::from_error(error, et_options.capture_stacktrace());
+    let capture_stacktrace = et_options.capture_stacktrace();
+    let mut exception = Exception::from_error(error, capture_stacktrace && boundary.is_none());
+    let source = boundary.map(|boundary| exception.set_boundary(boundary, capture_stacktrace));
     if let Some(fingerprint) = fingerprint {
         exception.set_fingerprint(fingerprint);
     }
@@ -565,6 +593,9 @@ where
     if let Some(trace_context) = trace_context {
         event.insert_prop(TRACE_ID_PROPERTY, trace_context.trace_id)?;
         event.insert_prop(SPAN_ID_PROPERTY, trace_context.span_id)?;
+    }
+    if let Some(source) = source {
+        event.insert_prop("$exception_source", source)?;
     }
     exception.write_into(&mut event, et_options)?;
     Ok(event)
@@ -700,6 +731,38 @@ impl Exception {
             // they are reported at `fatal`, not `error`.
             level: "fatal".to_string(),
         }
+    }
+
+    /// Applies the boundary to the outermost entry, and returns its source.
+    #[cfg(feature = "laravel")]
+    fn set_boundary(
+        &mut self,
+        boundary: CaptureBoundary,
+        capture_stacktrace: bool,
+    ) -> &'static str {
+        self.items[0].exception_type = simple_type_name(&boundary.exception_type);
+        if let (true, Some((filename, line_no))) = (capture_stacktrace, boundary.location) {
+            self.captured_frames = Some(vec![StackFrame {
+                filename: Some(filename),
+                line_no: Some(line_no),
+                function: String::new(),
+                lang: "rust".to_string(),
+                in_app: false,
+                synthetic: false,
+                platform: "native".to_string(),
+                instruction_addr: None,
+                symbol_addr: None,
+                image_addr: None,
+                client_resolved: true,
+                inline: false,
+            }]);
+        }
+        boundary.source
+    }
+
+    #[cfg(not(feature = "laravel"))]
+    fn set_boundary(&mut self, boundary: CaptureBoundary, _: bool) -> &'static str {
+        match boundary {}
     }
 
     /// Set a custom exception fingerprint.

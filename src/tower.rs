@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use http::{HeaderMap, Request};
+use http::Request;
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -83,42 +83,12 @@ where
     }
 }
 
-fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get_all(name).iter().find_map(|header| {
-        let value = header.to_str().ok()?;
-        let value: String = value
-            .trim()
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(1000)
-            .collect();
-        let value = value.trim();
-        (!value.is_empty()).then(|| value.to_string())
-    })
-}
-
 fn request_context<B>(request: &Request<B>, capture_tracing_headers: bool) -> RequestContext {
-    let mut context = RequestContext::new();
-    if capture_tracing_headers {
-        if let Some(value) = header_value(request.headers(), "x-posthog-distinct-id") {
-            context = context.distinct_id(value);
-        }
-        if let Some(value) = header_value(request.headers(), "x-posthog-session-id") {
-            context = context.session_id(value);
-        }
-    }
-    context
-        .properties
-        .insert("$request_method".into(), request.method().as_str().into());
-    context
-        .properties
-        .insert("$request_path".into(), request.uri().path().into());
-    if let Some(application) = request.extensions().get::<RequestContext>() {
-        if let Some(identity) = application.get_distinct_id() {
-            context.distinct_id = Some(identity.to_string());
-        }
-        context.properties.extend(application.properties.clone());
-        context.options.extend(application.options.clone());
-    }
-    context
+    crate::request_context::from_http_request(
+        request.headers(),
+        request.method().as_str(),
+        request.uri().path(),
+        request.extensions().get::<RequestContext>(),
+        capture_tracing_headers,
+    )
 }

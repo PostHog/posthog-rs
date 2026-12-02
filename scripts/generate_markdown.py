@@ -6,7 +6,7 @@ PostHog/sdk-specs README's order, and writes front matter. Top-level items are k
 crate name, so one map serves `posthog_rs` and `posthog`. Items in its `utils` go to SDK utils.
 
 Needs the nightly that CI pins for the public API check. It only builds the docs and is never a
-dependency of the crate: `rustup toolchain install nightly-2026-06-12 --profile minimal`.
+dependency of the crate: `rustup toolchain install nightly-2026-11-30 --profile minimal`.
 
     python3 scripts/generate_markdown.py --sdk-specs DIR [--major 1]
 """
@@ -19,7 +19,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLCHAIN = os.environ.get("DOCS_TOOLCHAIN", "nightly-2026-06-12")
+TOOLCHAIN = os.environ.get("DOCS_TOOLCHAIN", "nightly-2026-11-30")
 # Cargo features that are for tests or swap a dependency, rather than add public API.
 NOT_API = {"default", "e2e-test", "test-harness", "tls-no-provider"}
 # Other public client classes: their unmapped methods get an H2 of their own.

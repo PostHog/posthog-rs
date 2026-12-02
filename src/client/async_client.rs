@@ -685,6 +685,29 @@ impl Client {
         Ok(())
     }
 
+    /// Captures an exception for a framework integration's error boundary,
+    /// such as an error handler that can't await.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn capture_boundary_exception<E>(
+        &self,
+        error: &E,
+        boundary: crate::error_tracking::CaptureBoundary,
+    ) -> Result<(), Error>
+    where
+        E: StdError + ?Sized,
+    {
+        if self.options.is_disabled() {
+            return Ok(());
+        }
+        self.capture(crate::error_tracking::build_exception_event_at(
+            error,
+            CaptureExceptionOptions::default(),
+            self.options.error_tracking(),
+            Some(boundary),
+        )?);
+        Ok(())
+    }
+
     /// Capture a collection of events.
     ///
     /// # Parameters

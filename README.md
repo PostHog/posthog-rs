@@ -164,6 +164,80 @@ Blocking applications use these explicit helpers; they have no ambient scope.
 This integration adds analytics context to events. It does not add attributes
 to application-owned tracing or OpenTelemetry spans or install a trace provider.
 
+## Laravel Rust
+
+The optional `laravel` feature integrates with [Laravel Rust](https://laravel.com/rust)
+0.1, which is in beta. It needs Rust 1.99 or later, as Laravel Rust does; the rest of
+the SDK keeps its own minimum.
+
+```toml
+[dependencies]
+posthog = { version = "1", features = ["laravel"] }
+```
+
+Register the service provider in `src/app.rs`, and add `IdentifyUser` with your
+user type to the middleware groups whose routes know the logged-in user:
+
+```rust,ignore
+use posthog::laravel::{IdentifyUser, PostHogServiceProvider};
+
+Application::configure()
+    .with_providers(|providers| {
+        providers.add(PostHogServiceProvider);
+    })
+    .with_middleware(|middleware, _| {
+        middleware.web(|web| {
+            web.append(IdentifyUser::<User>::new());
+        });
+    })
+```
+
+The provider reads these variables into `PostHogConfig`, which `with_config` may
+change through `config.section_mut::<PostHogConfig>()`:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `POSTHOG_PROJECT_TOKEN` | none | The project token. Without one, the client is disabled. |
+| `POSTHOG_HOST` | US Cloud | The ingestion host. |
+| `POSTHOG_ENABLED` | `true` | `false` disables the client. |
+| `POSTHOG_TRACING_HEADERS` | `true` | Whether to read `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id`. |
+| `POSTHOG_CAPTURE_EXCEPTIONS` | `true` | Whether to capture the failures Laravel reports. |
+
+The provider registers one `posthog::Client`, which handlers, jobs, and services
+take as `Inject<posthog::Client>`. It adds `PostHogMiddleware` before the other
+global middleware, so every request runs inside a `RequestContext` with its
+`$request_method`, `$request_path`, and tracing headers, as `PostHogLayer` does. Global
+middleware run before the session starts, so the logged-in user is known only
+to route middleware: `IdentifyUser` makes that user's `auth_id` the distinct ID
+for the rest of the request, in place of the header. A guest keeps the header
+identity, or the personless default without one.
+
+```rust,ignore
+use posthog::{Client, RequestContext};
+
+async fn checkout(posthog: Inject<Client>) -> &'static str {
+    let context = RequestContext::current().unwrap_or_default();
+    posthog.capture(context.event("checkout completed"));
+    "ok"
+}
+```
+
+Laravel reports failures, the errors and panics with a `5xx` status, and passes
+them to its reporters. The provider registers one that captures each failure as
+an `$exception` event with the request context and `$exception_source` set to
+`laravel.error_handler`. Laravel's error handler still logs and renders the
+failure, and errors with a client status, such as a `404`, aren't captured.
+The event's type is the error's original type, and its stack has the frame where
+the error was converted into a `laravel::Error`, since the reporter runs after
+the failing code has returned. Errors that `with_errors` ignores with
+`dont_report` aren't captured either. Failures reported outside the application,
+such as in a task spawned without Laravel's context, are only logged by Laravel.
+
+The client flushes queued events every hour and when the server or a queue
+worker stops, after the requests or jobs in progress finish. Console commands
+don't run ticks, so a command that captures events should call
+`posthog.flush().await` before it returns.
+
 ## Transactional email
 
 `client.emails()` sends one email per call from your backend, from an email

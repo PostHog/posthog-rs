@@ -50,8 +50,11 @@ jpeg-encoder = { version = "0.6.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = [
     "std",
 ], optional = true }
+# Needs Rust 1.99; see the `laravel` feature.
+laravel-rust = { version = "0.1.4", default-features = false, optional = true }
 
 [dev-dependencies]
+thiserror = "2"
 axum = { version = "0.8", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 dotenv = "0.15.0"
@@ -91,6 +94,7 @@ error-tracking = ["dep:backtrace", "dep:findshlibs"]
 tls = ["reqwest/rustls"]
 tls-no-provider = ["reqwest/rustls-no-provider"]
 tower = ["async-client", "dep:http", "dep:tower-layer", "dep:tower-service"]
+laravel = ["async-client", "error-tracking", "dep:http", "dep:laravel-rust"]
 mcp = [
     "async-client",
     "dep:rmcp",

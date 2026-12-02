@@ -292,6 +292,57 @@ impl RequestContext {
     }
 }
 
+/// The context of an incoming HTTP request: its tracing headers when
+/// `capture_tracing_headers` is set, its method and path, and then the
+/// identity, properties, and options of an application context, which win.
+#[cfg(any(feature = "tower", feature = "laravel"))]
+pub(crate) fn from_http_request(
+    headers: &http::HeaderMap,
+    method: &str,
+    path: &str,
+    application: Option<&RequestContext>,
+    capture_tracing_headers: bool,
+) -> RequestContext {
+    let mut context = RequestContext::new();
+    if capture_tracing_headers {
+        if let Some(value) = header_value(headers, "x-posthog-distinct-id") {
+            context = context.distinct_id(value);
+        }
+        if let Some(value) = header_value(headers, "x-posthog-session-id") {
+            context = context.session_id(value);
+        }
+    }
+    context
+        .properties
+        .insert("$request_method".into(), method.into());
+    context
+        .properties
+        .insert("$request_path".into(), path.into());
+    if let Some(application) = application {
+        if let Some(identity) = application.get_distinct_id() {
+            context.distinct_id = Some(identity.to_string());
+        }
+        context.properties.extend(application.properties.clone());
+        context.options.extend(application.options.clone());
+    }
+    context
+}
+
+#[cfg(any(feature = "tower", feature = "laravel"))]
+fn header_value(headers: &http::HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(name).iter().find_map(|header| {
+        let value = header.to_str().ok()?;
+        let value: String = value
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(1000)
+            .collect();
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
 /// The current context's distinct id, if it has one that is not blank.
 pub(crate) fn current_distinct_id() -> Option<String> {
     #[cfg(feature = "async-client")]

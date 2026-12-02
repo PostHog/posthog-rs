@@ -59,6 +59,9 @@ jobs:
       - name: Clippy (mcp)
         run: cargo clippy --tests --features mcp,tower -- -D warnings
 
+      - name: Clippy (laravel)
+        run: cargo clippy --tests --features laravel -- -D warnings
+
       - name: Clippy (stateful)
         run: cargo clippy --tests --features stateful -- -D warnings
 
@@ -75,7 +78,7 @@ jobs:
 
       - name: Install public API tooling
         run: |
-          rustup toolchain install nightly-2026-06-12 --profile minimal
+          rustup toolchain install nightly-2026-11-30 --profile minimal
           cargo install cargo-public-api --version 0.52.0 --locked
 
       - name: Check public API snapshot
@@ -106,6 +109,10 @@ jobs:
             toolchain: stable
             cache-key: mcp
             command: cargo build --verbose --features mcp
+          - name: MSRV of the laravel feature
+            toolchain: "1.99.0"
+            cache-key: msrv-laravel
+            command: cargo check --locked --package posthog --lib --features laravel
           - name: MSRV (async client)
             toolchain: "1.78.0"
             cache-key: msrv-async-client
@@ -145,6 +152,11 @@ jobs:
 
       - name: Print Rust version
         run: rustc --version
+
+      # The laravel feature's dependencies need a newer Rust than the SDK's minimum.
+      - name: Drop the laravel feature for older Rust
+        if: startsWith(matrix.toolchain, '1.') && matrix.toolchain != '1.99.0'
+        run: scripts/msrv-lockfile.sh
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -239,6 +251,9 @@ jobs:
         run: |
           rustup toolchain install 1.78.0 --profile minimal
           rustup default 1.78.0
+
+      - name: Drop the laravel feature for older Rust
+        run: scripts/msrv-lockfile.sh
 
       - name: Check
         run: cargo check --locked -p posthog-rs-ffi --lib
@@ -338,6 +353,9 @@ jobs:
           - name: Unit test (mcp)
             cache-key: mcp
             command: cargo test --verbose --features mcp,tower
+          - name: Unit test (laravel)
+            cache-key: laravel
+            command: cargo test --locked --features laravel --test test_laravel
           - name: E2E test
             cache-key: e2e
             command: cargo test --verbose --features e2e-test,tls --no-default-features
