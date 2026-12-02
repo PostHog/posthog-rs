@@ -29,6 +29,28 @@ pub(crate) fn bounded_payload(value: &Value, pass: TextPass) -> Value {
     bound(value, MAX_PAYLOAD_DEPTH, pass, &mut budget)
 }
 
+/// An object whose keys are names someone chose, not fields, such as a round's
+/// requests: one named `password` holds no password, so its value is bounded
+/// rather than redacted whole.
+pub(crate) fn bounded_named_values(values: &Map<String, Value>, pass: TextPass) -> Value {
+    let mut budget = MAX_EVENT_BYTES;
+    let mut bounded = KeptEntries::default();
+    for (name, value) in values {
+        let value = bound(value, MAX_PAYLOAD_DEPTH - 1, pass, &mut budget);
+        bounded.insert(name, bounded_key(name, pass), value);
+    }
+    Value::Object(bounded.entries)
+}
+
+/// Bounds each value in place as free text, whatever its JSON type. They share
+/// the scan budget one payload gets.
+pub(crate) fn bounded_free_texts<'a>(values: impl Iterator<Item = &'a mut Value>) {
+    let mut budget = MAX_EVENT_BYTES;
+    for value in values {
+        *value = bound(value, MAX_PAYLOAD_DEPTH, TextPass::FreeText, &mut budget);
+    }
+}
+
 /// Borrowed object entries, each bounded as `bounded_payload` bounds an
 /// object's entry, so the caller copies only what the bounds keep. There is no
 /// entry limit, but the entries stop where they would overflow an event, since

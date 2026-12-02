@@ -41,6 +41,15 @@ pub(crate) fn bounded_text(text: &str, limit: usize, pass: TextPass) -> String {
     mark_cut(&kept, limit)
 }
 
+/// Redacts all of `text` and only then cuts it, for text that is short in
+/// practice, where no cut may split a match however long it is.
+pub(crate) fn redacted_whole(text: &str, limit: usize, pass: TextPass) -> String {
+    if is_binary(text) {
+        return truncate(BINARY_PLACEHOLDER, limit);
+    }
+    truncate(&pass.apply(text), limit)
+}
+
 fn common_prefix(left: &str, right: &str) -> String {
     left.chars()
         .zip(right.chars())

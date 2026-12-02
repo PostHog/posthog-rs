@@ -3,6 +3,7 @@
 mod context;
 mod delivery;
 mod failure;
+mod input_required;
 mod outgoing;
 mod response;
 
@@ -11,5 +12,6 @@ pub(crate) use context::{
 };
 pub(crate) use delivery::Delivery;
 pub(crate) use failure::Failure;
+pub(crate) use input_required::{AskedInput, InputChoices};
 pub(crate) use outgoing::OutgoingEvent;
 pub(crate) use response::captured_response;

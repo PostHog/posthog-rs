@@ -17,7 +17,7 @@ pub(crate) const MAX_EVENT_BYTES: usize = 102_400;
 /// bounds an event, such as `$os` and `$os_version`.
 pub(crate) const HOST_PROPERTIES_HEADROOM: usize = 1_024;
 
-pub(crate) const MAX_INPUT_REQUEST_METHODS: usize = 100;
+pub(crate) const MAX_INPUT_ENTRIES: usize = 100;
 
 pub(crate) const REDACTION_SCAN_MARGIN: usize = 1_024;
 

@@ -1,10 +1,11 @@
 //! Keeps an event's properties within the byte bound without dropping a
 //! required property. Payloads shrink first, then the other optional
-//! properties, largest first. The error message is cut, never dropped, and a
-//! required list, such as a listing's tool names, loses entries from its end
-//! only as a last resort. Each entry's size is measured once and updated as it
-//! shrinks. Filler, such as the host's request context, comes last: it takes
-//! only the room the event's own properties leave.
+//! properties, largest first. A payload the event requires shrinks but is never
+//! dropped. The error message is cut, never dropped, and a required list or
+//! object, such as a listing's tool names or a round's requests, loses entries
+//! from its end only as a last resort. Each entry's size is measured once and
+//! updated as it shrinks. Filler, such as the host's request context, comes
+//! last: it takes only the room the event's own properties leave.
 
 use std::collections::HashMap;
 
@@ -12,9 +13,9 @@ use serde_json::{Map, Value};
 
 use super::text::truncate;
 use crate::mcp::contract::limits::{HOST_PROPERTIES_HEADROOM, MAX_EVENT_BYTES};
-use crate::mcp::contract::properties::{ERROR_MESSAGE, PARAMETERS, RESPONSE};
+use crate::mcp::contract::properties::{ERROR_MESSAGE, INPUT_REQUESTS, PARAMETERS, RESPONSE};
 
-const PAYLOADS: [&str; 2] = [RESPONSE, PARAMETERS];
+const PAYLOADS: [&str; 3] = [RESPONSE, PARAMETERS, INPUT_REQUESTS];
 const SHRINK_CAPS: [usize; 4] = [4_096, 1_024, 256, 64];
 const LAST_RESORT_CAP: usize = 256;
 const BUDGET: usize = MAX_EVENT_BYTES - HOST_PROPERTIES_HEADROOM;
@@ -54,12 +55,12 @@ impl<'a> SizedProperties<'a> {
             return;
         }
         for key in PAYLOADS {
-            if self.shrink_or_drop(key) {
+            if self.shrink_or_drop(key, required) {
                 return;
             }
         }
         for key in self.optional_keys_largest_first(required) {
-            if self.shrink_or_drop(&key) {
+            if self.shrink_or_drop(&key, required) {
                 return;
             }
         }
@@ -88,8 +89,9 @@ impl<'a> SizedProperties<'a> {
         self.total <= BUDGET
     }
 
-    /// Whether the event fits once `key` is shrunk or, failing that, dropped.
-    fn shrink_or_drop(&mut self, key: &str) -> bool {
+    /// Whether the event fits once `key` is shrunk or, failing that and unless
+    /// the event requires it, dropped.
+    fn shrink_or_drop(&mut self, key: &str, required: &[&str]) -> bool {
         if !self.properties.contains_key(key) {
             return false;
         }
@@ -99,7 +101,9 @@ impl<'a> SizedProperties<'a> {
                 return true;
             }
         }
-        self.drop(key);
+        if !required.contains(&key) {
+            self.drop(key);
+        }
         self.fits()
     }
 
@@ -122,18 +126,17 @@ impl<'a> SizedProperties<'a> {
     }
 
     fn drop_trailing_entries(&mut self, key: &str) {
-        let Some(Value::Array(items)) = self.properties.get_mut(key) else {
+        let Some(value) = self.properties.get_mut(key) else {
             return;
         };
         let mut size = self.entry_sizes.get(key).copied().unwrap_or(0);
         let mut total = self.total;
         while total > BUDGET {
-            let Some(item) = items.pop() else {
+            let Some(dropped) = drop_last_entry(value) else {
                 break;
             };
-            let item_size = json_length(&item) + 1;
-            size -= item_size;
-            total -= item_size;
+            size -= dropped;
+            total -= dropped;
         }
         self.entry_sizes.insert(key.to_string(), size);
         self.total = total;
@@ -167,6 +170,20 @@ fn truncate_strings(value: &mut Value, cap: usize) {
     }
 }
 
+/// Drops the last entry of a list or object and returns the bytes it took, or
+/// `None` when there is none to drop.
+fn drop_last_entry(value: &mut Value) -> Option<usize> {
+    match value {
+        Value::Array(items) => items.pop().map(|item| json_length(&item) + 1),
+        Value::Object(object) => {
+            let key = object.keys().next_back()?.clone();
+            let nested = object.remove(&key)?;
+            Some(entry_size(&key, &nested))
+        }
+        _ => None,
+    }
+}
+
 /// The bytes an entry adds to compact JSON, its separating comma included.
 fn entry_size(key: &str, value: &Value) -> usize {
     json_length(&Value::from(key)) + 1 + json_length(value) + 1
@@ -181,7 +198,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::mcp::contract::properties::{LISTED_TOOL_NAMES, TOOL_DESCRIPTION, TOOL_NAME};
+    use crate::mcp::contract::properties::{
+        INPUT_REQUEST_METHODS, LISTED_TOOL_NAMES, TOOL_DESCRIPTION, TOOL_NAME,
+    };
 
     fn serialized_size(properties: &Map<String, Value>) -> usize {
         serde_json::to_vec(properties).expect("serializes").len()
@@ -224,6 +243,46 @@ mod tests {
         assert!(serialized_size(&map) <= BUDGET);
         assert!(map.contains_key(TOOL_NAME));
         assert!(map.contains_key(ERROR_MESSAGE));
+    }
+
+    #[test]
+    fn a_rounds_requests_shrink_before_anything_else_is_dropped() {
+        let mut map = properties(json!({
+            TOOL_NAME: "deploy",
+            TOOL_DESCRIPTION: "deploys",
+            INPUT_REQUESTS: { "confirm": { "params": { "message": "m".repeat(200_000) } } },
+        }));
+        fit_event_size(&mut map, &[TOOL_NAME, INPUT_REQUESTS], &Map::new());
+        assert!(serialized_size(&map) <= BUDGET);
+        assert_eq!(map[TOOL_DESCRIPTION], "deploys");
+        let message = map[INPUT_REQUESTS]["confirm"]["params"]["message"].as_str();
+        assert!(message.unwrap().starts_with("mmm"));
+    }
+
+    #[test]
+    fn a_rounds_requests_are_never_dropped_whole() {
+        let schema: Vec<Value> = (0..100).map(Value::from).collect();
+        let requests: Map<String, Value> = (0..100)
+            .map(|index| {
+                (
+                    format!("key_{index:03}"),
+                    json!([schema, schema, schema, schema]),
+                )
+            })
+            .collect();
+        let methods = vec!["elicitation/create"; 100];
+        let mut map = properties(json!({
+            TOOL_NAME: "deploy",
+            INPUT_REQUESTS: requests,
+            INPUT_REQUEST_METHODS: methods,
+        }));
+        let required = [TOOL_NAME, INPUT_REQUESTS, INPUT_REQUEST_METHODS];
+        fit_event_size(&mut map, &required, &Map::new());
+        assert!(serialized_size(&map) <= BUDGET);
+        let kept = map[INPUT_REQUESTS].as_object().expect("requests");
+        assert!(kept.len() > 50, "{}", kept.len());
+        assert!(kept.contains_key("key_000"));
+        assert_eq!(map[INPUT_REQUEST_METHODS], json!(methods));
     }
 
     #[test]

@@ -9,8 +9,8 @@ use tokio::sync::Notify;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    InputRequests, InputRequiredResult, JsonObject, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig, Tool,
+    InputRequests, InputRequiredResult, InputResponses, JsonObject, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 
 pub const FAILURE_MESSAGE: &str = "GET https://svc:hunter2@internal.test/doc?token=abc failed";
 pub const PAGE_SIZE: usize = 100;
+pub const REQUEST_STATE: &str = "opaque-state";
+const INVOICE_QUESTION: &str = "Send the invoice to ada@example.com?";
 
 #[derive(Clone, Default)]
 pub struct TestServer {
@@ -149,6 +151,9 @@ fn standard_tools() -> Vec<Tool> {
         simple("export"),
         simple("screenshot"),
         simple("deploy"),
+        simple("send_invoice"),
+        simple("delete_project"),
+        simple("connect"),
         simple("explode"),
     ]
 }
@@ -163,21 +168,60 @@ fn text(text: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)])
 }
 
-fn deploy_round() -> InputRequiredResult {
-    let requests: InputRequests = serde_json::from_value(json!({
-        "confirm": {
-            "method": "elicitation/create",
-            "params": {
-                "message": "Deploy to production?",
-                "requestedSchema": {
-                    "type": "object",
-                    "properties": { "confirm": { "type": "boolean" } },
-                },
+/// A round asking for input under one key, with state only the server reads.
+pub fn round(key: &str, request: Value) -> InputRequiredResult {
+    let requests: InputRequests = serde_json::from_value(json!({ key: request })).unwrap();
+    InputRequiredResult::new(Some(requests), Some(REQUEST_STATE.to_string()))
+}
+
+pub fn confirmation(message: &str) -> Value {
+    json!({
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": message,
+            "requestedSchema": {
+                "type": "object",
+                "properties": { "confirm": { "type": "boolean" } },
             },
         },
-    }))
-    .unwrap();
-    InputRequiredResult::from_input_requests(requests)
+    })
+}
+
+/// The round a tool answers with until the request answers its last question.
+fn next_round(tool: &str, responses: Option<&InputResponses>) -> Option<InputRequiredResult> {
+    let questions = match tool {
+        "deploy" => vec![("confirm", confirmation("Deploy to production?"))],
+        "send_invoice" => vec![("confirm", confirmation(INVOICE_QUESTION))],
+        "delete_project" => vec![
+            ("confirm", confirmation("Delete the project?")),
+            ("type_name", confirmation("Type its name")),
+        ],
+        "connect" => {
+            let request = json!({
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "url",
+                    "message": "Connect your account",
+                    "url": "https://auth.example.com/start",
+                    "elicitationId": "el-1",
+                },
+            });
+            vec![("auth", request)]
+        }
+        _ => Vec::new(),
+    };
+    let answered = |key: &str| responses.is_some_and(|responses| responses.contains_key(key));
+    let last_answered = questions.iter().rposition(|(key, _)| answered(key));
+    let (key, request) = questions
+        .into_iter()
+        .nth(last_answered.map_or(0, |last| last + 1))?;
+    Some(round(key, request))
+}
+
+fn declined(responses: Option<&InputResponses>) -> bool {
+    let mut answers = responses.into_iter().flatten();
+    answers.any(|(_, answer)| answer["action"] == "decline")
 }
 
 impl ServerHandler for TestServer {
@@ -232,6 +276,13 @@ impl ServerHandler for TestServer {
                 return Err(McpError::internal_error("search failed", None));
             }
         }
+        let responses = request.input_responses.as_ref();
+        if let Some(round) = next_round(&name, responses) {
+            return Ok(round.into());
+        }
+        if declined(responses) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text("declined")]).into());
+        }
         let response = match name.as_str() {
             "fetch_page" => CallToolResult::error(vec![ContentBlock::text(FAILURE_MESSAGE)]).into(),
             "query" => return Err(McpError::internal_error("upstream timed out", None)),
@@ -250,7 +301,6 @@ impl ServerHandler for TestServer {
                 ])
                 .into()
             }
-            "deploy" if request.input_responses.is_none() => deploy_round().into(),
             "deploy" => text("deployed").into(),
             "explode" => panic!("index out of bounds"),
             _ => text("Found 3 results").into(),

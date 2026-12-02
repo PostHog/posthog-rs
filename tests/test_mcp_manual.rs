@@ -4,16 +4,16 @@
 
 mod mcp_support;
 
-use mcp_support::http::{call_params, HttpServer};
+use mcp_support::http::{call_params, modern_meta, HttpServer, MODERN_PROTOCOL};
 use mcp_support::recorder::{property, text_property, Recorder};
-use mcp_support::server::TestServer;
+use mcp_support::server::{confirmation, round, TestServer, REQUEST_STATE};
 use posthog::mcp::{
     Connection, McpAnalytics, McpOptions, McpOptionsBuilder, ToolCallError, ToolCallRequest,
     ToolRegistration, TransportSession,
 };
 use posthog::RequestContext;
 use rmcp::model::{
-    CallToolResult, ContentBlock, InputRequests, InputRequiredResult, JsonObject, Tool,
+    CallToolResult, ContentBlock, InputRequiredResult, InputResponses, JsonObject, Tool,
 };
 use rmcp::ServerHandler;
 use serde_json::{json, Value};
@@ -131,6 +131,142 @@ async fn a_call_to_an_unregistered_tool_is_recorded_as_unknown() {
     assert!(recorder.named("$mcp_tool_call").await.is_empty());
     let event = recorder.only("$mcp_unknown_tool").await;
     assert_eq!(text_property(&event, "$mcp_tool_name"), "no_such_tool");
+}
+
+fn invoice_call(arguments: &Value) -> ToolCallRequest {
+    let tool = TestServer::new().get_tool("send_invoice").unwrap();
+    ToolCallRequest::new("send_invoice", self::arguments(arguments.clone()))
+        .tool(ToolRegistration::Registered(tool))
+}
+
+fn accepted() -> Value {
+    json!({ "confirm": {
+        "action": "accept",
+        "content": { "note": "Ada Lovelace, 12 Baker Street" },
+    } })
+}
+
+#[tokio::test]
+async fn a_manual_round_and_its_retry_match_the_automatic_ones() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let call_arguments = json!({ "invoice_id": 42, "context": "billing run" });
+
+    let http = HttpServer::stateless(analytics.instrument(TestServer::new()));
+    let headers = [("mcp-protocol-version", MODERN_PROTOCOL)];
+    let mut params = call_params("send_invoice", call_arguments.clone());
+    params["_meta"] = modern_meta("claude-code", "2.1.0");
+    http.request("tools/call", params.clone(), &headers).await;
+    params["inputResponses"] = accepted();
+    http.request("tools/call", params, &headers).await;
+
+    let asked = round(
+        "confirm",
+        confirmation("Send the invoice to ada@example.com?"),
+    );
+    analytics
+        .start_tool_call(invoice_call(&call_arguments))
+        .input_required(&asked);
+    analytics
+        .start_tool_call(invoice_call(&call_arguments).input_responses(accepted()))
+        .complete(CallToolResult::success(vec![]));
+
+    let cases = [
+        (
+            "$mcp_input_required",
+            &[
+                "$mcp_tool_name",
+                "$mcp_input_request_methods",
+                "$mcp_input_requests",
+                "$mcp_parameters",
+            ][..],
+        ),
+        (
+            "$mcp_tool_call",
+            &["$mcp_tool_name", "$mcp_input_responses", "$mcp_parameters"][..],
+        ),
+    ];
+    for (name, keys) in cases {
+        let events = recorder.named(name).await;
+        assert_eq!(events.len(), 2, "{name}");
+        for key in keys {
+            assert_eq!(
+                property(&events[0], key),
+                property(&events[1], key),
+                "{name} {key}"
+            );
+        }
+    }
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    for never_sent in [REQUEST_STATE, "Baker Street", "ada@example.com"] {
+        assert!(!sent.contains(never_sent), "{}", never_sent);
+    }
+}
+
+#[tokio::test]
+async fn a_manual_round_that_asks_again_carries_the_choice_before_it() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+
+    analytics
+        .start_tool_call(invoice_call(&json!({})).input_responses(accepted()))
+        .input_required(&InputRequiredResult::from_request_state(REQUEST_STATE));
+
+    let event = recorder.only("$mcp_input_required").await;
+    assert_eq!(
+        property(&event, "$mcp_input_responses"),
+        &json!({ "confirm": { "action": "accept" } })
+    );
+    assert_eq!(property(&event, "$mcp_input_requests"), &json!({}));
+    assert_eq!(property(&event, "$mcp_input_request_methods"), &json!([]));
+}
+
+#[tokio::test]
+async fn a_manual_failure_carries_the_choice_before_it() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+
+    analytics
+        .start_tool_call(invoice_call(&json!({})).input_responses(accepted()))
+        .fail(ToolCallError::new(&UpstreamTimeout));
+
+    let call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(
+        property(&call, "$mcp_input_responses"),
+        &json!({ "confirm": { "action": "accept" } })
+    );
+}
+
+#[tokio::test]
+async fn answers_are_taken_as_received_and_odd_ones_set_nothing() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let model: InputResponses = serde_json::from_value(accepted()).unwrap();
+    let object: JsonObject = serde_json::from_value(accepted()).unwrap();
+    let request = || invoice_call(&json!({}));
+    let accept = json!({ "confirm": { "action": "accept" } });
+    let cases = [
+        (request().input_responses(&model), Some(&accept)),
+        (request().input_responses(Some(model)), Some(&accept)),
+        (request().input_responses(object), Some(&accept)),
+        (request().input_responses(None::<InputResponses>), None),
+        (request().input_responses(json!(["accept"])), None),
+        (request().input_responses("accept"), None),
+    ];
+    let expected: Vec<Option<&Value>> = cases.iter().map(|(_, choices)| *choices).collect();
+
+    for (request, _) in cases.clone() {
+        analytics
+            .start_tool_call(request)
+            .complete(CallToolResult::success(vec![]));
+    }
+
+    let calls = recorder.named("$mcp_tool_call").await;
+    let recorded: Vec<Option<&Value>> = calls
+        .iter()
+        .map(|call| call.properties().get("$mcp_input_responses"))
+        .collect();
+    assert_eq!(recorded, expected);
 }
 
 #[tokio::test]
@@ -258,16 +394,9 @@ async fn call_options_win_over_the_callback_and_reach_every_event_of_a_call() {
             analytics.start_tool_call(
                 request_with_options("no_such_tool").tool(ToolRegistration::NotRegistered),
             );
-            let requests: InputRequests = serde_json::from_value(json!({
-                "confirm": { "method": "elicitation/create", "params": {
-                    "message": "Deploy?", "requestedSchema": { "type": "object", "properties": {} },
-                } },
-            }))
-            .unwrap();
-            let round = InputRequiredResult::from_input_requests(requests);
             analytics
                 .start_tool_call(request_with_options("deploy"))
-                .input_required(&round);
+                .input_required(&round("confirm", confirmation("Deploy?")));
         })
         .await;
 

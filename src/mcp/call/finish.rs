@@ -2,15 +2,15 @@
 
 use std::convert::TryFrom;
 
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, InputRequests};
 use serde_json::Value;
 
 use super::handle_delivery::deliver_handle;
 use super::prepare::{PreparedCall, ToolExistence};
 use crate::mcp::analytics::Core;
-use crate::mcp::bounds::{bounded_non_empty, bounded_payload, bounded_text, truncate};
-use crate::mcp::capture::{captured_response, Failure, OutgoingEvent};
-use crate::mcp::contract::limits::{MAX_INPUT_REQUEST_METHODS, MAX_NAME_LENGTH, MAX_TEXT_LENGTH};
+use crate::mcp::bounds::{bounded_non_empty, bounded_payload, truncate};
+use crate::mcp::capture::{captured_response, AskedInput, Failure, InputChoices, OutgoingEvent};
+use crate::mcp::contract::limits::{MAX_NAME_LENGTH, MAX_TEXT_LENGTH};
 use crate::mcp::contract::properties as key;
 use crate::mcp::contract::{events, ANALYTICS_SOURCE, REDACTED};
 use crate::mcp::privacy::TextPass;
@@ -21,11 +21,18 @@ const RMCP_ARGUMENT_ERROR_PREFIX: &str = "failed to deserialize parameters:";
 
 const TOOL_CALL_REQUIRED: [&str; 4] =
     [key::TOOL_NAME, key::IS_ERROR, key::DURATION_MS, key::SOURCE];
+const INPUT_REQUIRED_REQUIRED: [&str; 4] = [
+    key::TOOL_NAME,
+    key::DURATION_MS,
+    key::INPUT_REQUESTS,
+    key::INPUT_REQUEST_METHODS,
+];
 
 /// How a call ended, when it ended without a result to deliver.
-pub(crate) enum CallEnd {
+pub(crate) enum CallEnd<'a> {
     /// A round asking the client for more input; the retry completes the call.
-    InputRequired { methods: Vec<String> },
+    /// It asks for none when it only carries the server's state.
+    InputRequired(Option<&'a InputRequests>),
     /// A task handle, which is never a successful call.
     Task,
     /// An error the handler raised.
@@ -69,7 +76,7 @@ pub(crate) fn complete_call(
 }
 
 /// Sends the events of a call that ended without a result.
-pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd) {
+pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd<'_>) {
     let duration_ms = elapsed_ms(&call);
     call.on_connection.take();
     forget_undelivered_handle(&mut call);
@@ -78,8 +85,8 @@ pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd) {
         return;
     }
     core.emit(|| match end {
-        CallEnd::InputRequired { methods } => {
-            vec![input_required_event(&call, duration_ms, &methods)]
+        CallEnd::InputRequired(requests) => {
+            vec![input_required_event(core, &call, duration_ms, requests)]
         }
         CallEnd::Task => Vec::new(),
         CallEnd::Failed(failure) => failure_events(core, &call, duration_ms, &failure, None),
@@ -138,10 +145,7 @@ fn tool_call_event(
         event.set_optional(key::TOOL_CATEGORY, limited(&facts.category));
     }
     set_intent_and_model(&mut event, call);
-    event.set_optional(
-        key::PARAMETERS,
-        call.parameters.as_ref().map(captured_parameters),
-    );
+    set_parameters_and_choices(&mut event, call);
     event.set_optional(key::RESPONSE, response.map(captured_response));
     if let Some(failure) = failure {
         event.extend(failure.call_properties());
@@ -159,20 +163,22 @@ fn exception_event(call: &PreparedCall, failure: &Failure) -> OutgoingEvent {
 }
 
 fn input_required_event(
+    core: &Core,
     call: &PreparedCall,
     duration_ms: u64,
-    methods: &[String],
+    requests: Option<&InputRequests>,
 ) -> OutgoingEvent {
     let mut event = OutgoingEvent::new(events::INPUT_REQUIRED, &call.context);
-    let methods: Vec<String> = methods
-        .iter()
-        .take(MAX_INPUT_REQUEST_METHODS)
-        .map(|method| bounded_text(method, MAX_NAME_LENGTH, TextPass::Name))
-        .collect();
+    let asked = AskedInput::of(requests);
     event.set(key::TOOL_NAME, tool_name(call));
     event.set(key::DURATION_MS, duration_ms);
-    event.set(key::INPUT_REQUEST_METHODS, methods);
-    event.bounded(&[key::TOOL_NAME, key::DURATION_MS, key::INPUT_REQUEST_METHODS])
+    event.set(key::INPUT_REQUEST_METHODS, asked.methods());
+    event.set(
+        key::INPUT_REQUESTS,
+        asked.captured(core.options.capture_responses),
+    );
+    set_parameters_and_choices(&mut event, call);
+    event.bounded(&INPUT_REQUIRED_REQUIRED)
 }
 
 /// Its name is whatever the agent sent, so it is redacted as free text.
@@ -194,6 +200,19 @@ pub(crate) fn set_intent_and_model(event: &mut OutgoingEvent, call: &PreparedCal
         event.set(key::LLM_MODEL, model.name.as_str());
         event.set(key::LLM_MODEL_SOURCE, model.source);
     }
+}
+
+/// What the request sent: its arguments, and the user's choices when it answers
+/// an earlier round.
+fn set_parameters_and_choices(event: &mut OutgoingEvent, call: &PreparedCall) {
+    event.set_optional(
+        key::PARAMETERS,
+        call.parameters.as_ref().map(captured_parameters),
+    );
+    event.set_optional(
+        key::INPUT_RESPONSES,
+        call.input_choices.as_ref().map(InputChoices::captured),
+    );
 }
 
 /// A registered tool's name is the server's own; any other name came from
