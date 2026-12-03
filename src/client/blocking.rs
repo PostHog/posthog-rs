@@ -1379,6 +1379,9 @@ mod teardown_tests {
             .unwrap();
         let client = client(options);
         let transport = Arc::clone(client.transport.as_ref().unwrap());
+        // Wait for the worker to finish HTTP/TLS client initialization before
+        // starting the drop timeout.
+        transport.tick();
         *client_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(client);
 
         client_slot
@@ -1388,7 +1391,7 @@ mod teardown_tests {
             .unwrap()
             .capture(Event::new("drop-in-callback", "user-1"));
         dropped_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("client drop blocked its transport worker");
 
         // Reap the worker externally and verify repeated close remains a no-op.

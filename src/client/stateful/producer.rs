@@ -307,7 +307,7 @@ impl Producer {
     /// but `$snapshot` carries.
     fn fill_shared_context(&self, event: &mut Event, snapshot: &Snapshot) {
         let identity_event = IDENTIFY_STYLE_EVENTS.contains(&event.event_name());
-        for (key, value) in &snapshot.registered {
+        for (key, value) in snapshot.registered.iter() {
             // A registered false would make PostHog drop or ignore an identity
             // event, so it never reaches one (capture spec), as in posthog-ios
             // and posthog-android.

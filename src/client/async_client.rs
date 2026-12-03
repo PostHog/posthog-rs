@@ -1490,11 +1490,12 @@ mod teardown_tests {
             .build()
             .unwrap();
         let client = Arc::new(client(options).await);
+        client.transport.as_ref().unwrap().tick();
         *client_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&client));
 
         client.capture(Event::new("shutdown-in-callback", "user-1"));
         shutdown_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("client shutdown blocked its transport worker");
         client_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
 
@@ -1529,6 +1530,7 @@ mod teardown_tests {
             .build()
             .unwrap();
         let client = Arc::new(client(options).await);
+        client.transport.as_ref().unwrap().tick();
         *client_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&client));
         let email_in_flight = client
             .email_tracker
@@ -1537,7 +1539,7 @@ mod teardown_tests {
 
         client.capture(Event::new("shutdown-in-callback", "user-1"));
         shutdown_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("shutdown from the transport worker waited for an email request");
 
         drop(email_in_flight);
@@ -1568,6 +1570,9 @@ mod teardown_tests {
             .unwrap();
         let client = client(options).await;
         let transport = Arc::clone(client.transport.as_ref().unwrap());
+        // Wait for the worker to finish HTTP/TLS client initialization before
+        // starting the drop timeout.
+        transport.tick();
         *client_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(client);
 
         client_slot
@@ -1577,7 +1582,7 @@ mod teardown_tests {
             .unwrap()
             .capture(Event::new("drop-in-callback", "user-1"));
         dropped_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("client drop blocked its transport worker");
 
         // Reap the worker from an external thread and verify repeated close is safe.

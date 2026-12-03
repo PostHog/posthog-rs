@@ -118,10 +118,14 @@
 //! - `async-client` (default): the async [`Client`]. Without it, [`client`]
 //!   returns the blocking client.
 //! - `error-tracking` (default): exception capture.
-//! - `tls` (default): HTTPS with reqwest's default Rustls crypto provider.
+//! - `tls` (default): HTTPS with reqwest's default Rustls crypto provider,
+//!   `aws-lc-rs`, which offers the X25519MLKEM768 post-quantum hybrid key
+//!   exchange.
 //! - `tls-no-provider`: HTTPS with a Rustls `CryptoProvider` that the
 //!   application installs before it creates a client. Creating a client
-//!   first panics.
+//!   first panics. Post-quantum key exchange depends on that provider: Rustls'
+//!   `ring` provider has no ML-KEM, so connections made with it are not
+//!   post-quantum.
 //!
 //! With `default-features = false`, enable `tls` or `tls-no-provider` to send to
 //! an HTTPS host.

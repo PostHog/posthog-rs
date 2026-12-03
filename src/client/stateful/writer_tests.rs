@@ -1029,3 +1029,158 @@ fn shutdown_outcome_waits_for_a_reader_instead_of_reporting_timeout() {
     holder.join().unwrap();
     assert_eq!(outcome, DrainOutcome::Persisted);
 }
+
+#[test]
+fn capture_admission_shares_unchanged_context_and_targeting_maps() {
+    use super::super::{CaptureOutcome, Client, Config, Persistence};
+    use std::collections::HashMap;
+    let mut config = Config::new("phc_test");
+    config.persistence = Persistence::Memory;
+    config.preload_feature_flags = false;
+    config.host = "http://127.0.0.1:1".into();
+    let client = Client::init_blocking(config);
+    client.register(HashMap::from([("plan".into(), serde_json::json!("pro"))]));
+    client.group(("company", "acme"));
+    client.set_person_properties_for_flags(
+        HashMap::from([("tier".into(), serde_json::json!("enterprise"))]),
+        false,
+    );
+    client.set_group_properties_for_flags(
+        "company",
+        HashMap::from([("seats".into(), serde_json::json!(50))]),
+        false,
+    );
+    let before = client.state.as_ref().unwrap().snapshot();
+    assert!(matches!(
+        client.capture("clicked"),
+        CaptureOutcome::Accepted { .. }
+    ));
+    let after_first = client.state.as_ref().unwrap().snapshot();
+    assert!(matches!(
+        client.capture("clicked-again"),
+        CaptureOutcome::Accepted { .. }
+    ));
+    let after_second = client.state.as_ref().unwrap().snapshot();
+
+    for after in [&after_first, &after_second] {
+        assert!(Arc::ptr_eq(&before.registered, &after.registered));
+        assert!(Arc::ptr_eq(&before.groups, &after.groups));
+        assert!(Arc::ptr_eq(
+            &before.flags.person_properties,
+            &after.flags.person_properties
+        ));
+        assert!(Arc::ptr_eq(
+            &before.flags.group_properties,
+            &after.flags.group_properties
+        ));
+    }
+
+    // Mutating one map copy-on-writes only that map and leaves earlier snapshots intact.
+    client.register(HashMap::from([("plan".into(), serde_json::json!("scale"))]));
+    let mutated = client.state.as_ref().unwrap().snapshot();
+    assert!(!Arc::ptr_eq(&after_second.registered, &mutated.registered));
+    assert_eq!(after_second.registered["plan"], "pro");
+    assert_eq!(mutated.registered["plan"], "scale");
+    assert!(Arc::ptr_eq(&after_second.groups, &mutated.groups));
+    assert!(Arc::ptr_eq(
+        &after_second.flags.person_properties,
+        &mutated.flags.person_properties
+    ));
+    assert!(Arc::ptr_eq(
+        &after_second.flags.group_properties,
+        &mutated.flags.group_properties
+    ));
+    client.shutdown_blocking(Some(Duration::ZERO));
+}
+
+#[test]
+fn noop_context_and_targeting_mutations_preserve_shared_maps() {
+    use super::super::{Client, Config, Identify, Persistence};
+    use std::collections::HashMap;
+    let mut config = Config::new("phc_test");
+    config.persistence = Persistence::Memory;
+    config.preload_feature_flags = false;
+    config.host = "http://127.0.0.1:1".into();
+    let client = Client::init_blocking(config);
+    client.register(HashMap::from([("plan".into(), serde_json::json!("pro"))]));
+    client.group(("company", "acme"));
+    client.group(("team", "sdk"));
+    client.set_person_properties_for_flags(
+        HashMap::from([("tier".into(), serde_json::json!("enterprise"))]),
+        false,
+    );
+    client.set_group_properties_for_flags(
+        "company",
+        HashMap::from([("seats".into(), serde_json::json!(50))]),
+        false,
+    );
+
+    // No-op context updates and missing-key removals keep every shared map intact.
+    let before = client.state.as_ref().unwrap().snapshot();
+    client.register(HashMap::new());
+    client.unregister("missing");
+    client.remove_group("missing");
+    client.reset_group_properties_for_flags(Some("missing"), false);
+    let after_noops = client.state.as_ref().unwrap().snapshot();
+    assert!(Arc::ptr_eq(&before.registered, &after_noops.registered));
+    assert!(Arc::ptr_eq(&before.groups, &after_noops.groups));
+    assert!(Arc::ptr_eq(
+        &before.flags.person_properties,
+        &after_noops.flags.person_properties
+    ));
+    assert!(Arc::ptr_eq(
+        &before.flags.group_properties,
+        &after_noops.flags.group_properties
+    ));
+
+    // Removing a group with no flag-targeting entry clones only `groups`, not `group_properties`.
+    client.remove_group("team");
+    let after_group_remove = client.state.as_ref().unwrap().snapshot();
+    assert!(!Arc::ptr_eq(
+        &after_noops.groups,
+        &after_group_remove.groups
+    ));
+    assert!(Arc::ptr_eq(
+        &after_noops.flags.group_properties,
+        &after_group_remove.flags.group_properties
+    ));
+
+    // `mirror_person` early-returns without cloning when properties are empty or untargetable.
+    client.identify("user-1");
+    let after_empty_identify = client.state.as_ref().unwrap().snapshot();
+    assert!(Arc::ptr_eq(
+        &after_group_remove.flags.person_properties,
+        &after_empty_identify.flags.person_properties
+    ));
+    let mut over_deep = serde_json::Value::Null;
+    for _ in 0..101 {
+        over_deep = serde_json::json!([over_deep]);
+    }
+    let mut untargetable = Identify::new("user-2");
+    untargetable.set.insert("nested".into(), over_deep);
+    client.identify(untargetable);
+    let after_untargetable_identify = client.state.as_ref().unwrap().snapshot();
+    assert!(Arc::ptr_eq(
+        &after_empty_identify.flags.person_properties,
+        &after_untargetable_identify.flags.person_properties
+    ));
+
+    // Resetting already-empty targeting maps reuses the existing empty Arcs.
+    client.reset_person_properties_for_flags(false);
+    client.reset_group_properties_for_flags(None, false);
+    let cleared = client.state.as_ref().unwrap().snapshot();
+    assert!(cleared.flags.person_properties.is_empty());
+    assert!(cleared.flags.group_properties.is_empty());
+    client.reset_person_properties_for_flags(false);
+    client.reset_group_properties_for_flags(None, false);
+    let after_empty_resets = client.state.as_ref().unwrap().snapshot();
+    assert!(Arc::ptr_eq(
+        &cleared.flags.person_properties,
+        &after_empty_resets.flags.person_properties
+    ));
+    assert!(Arc::ptr_eq(
+        &cleared.flags.group_properties,
+        &after_empty_resets.flags.group_properties
+    ));
+    client.shutdown_blocking(Some(Duration::ZERO));
+}

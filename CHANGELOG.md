@@ -1,5 +1,21 @@
 # posthog-rs
 
+## 1.15.1 — 2026-12-02
+
+### Patch changes
+
+- [2047500](https://github.com/posthog/posthog-rs/commit/20475009fe68578e6310cf4a4c2626887ba88bee) Avoid deep-cloning registered properties, groups, and flag-targeting maps under the state mutex on every `posthog::stateful::Client::capture()` by sharing unchanged snapshot maps with copy-on-write `Arc`s. — Thanks @dustinbyrne!
+
+## 1.15.0 — 2026-12-02
+
+### Minor changes
+
+- [2dc1019](https://github.com/posthog/posthog-rs/commit/2dc1019e8edfa478444245abb621f66a108b2ee1) `CodeEmail::header` and `CodeEmail::tag` add email headers and tags to a send from code. A header goes on the email itself, such as `X-Entity-Ref-ID`. A tag comes back as `$email_tags` on the email's events, so you can break them down by it. PostHog checks the names and values and refuses a send with `invalid_header` or `invalid_tag`. A `TemplateEmail` takes neither. — Thanks @mayteio!
+
+### Patch changes
+
+- [d7802d5](https://github.com/posthog/posthog-rs/commit/d7802d599dc8837dd5deac653d74336b73783c00) Deprecate `CodeEmail::category`. Code-sent emails are staying strictly transactional, and the server feature flag for categories on code sends is off. The SDK never sends the category to PostHog: a send that sets it fails before any request with an `invalid_form` validation error for the field `category` and sends nothing. Send marketing email through a PostHog workflow, where opt-outs apply. Sends without a category work as before. A crate that denies deprecation warnings, such as with `#![deny(deprecated)]`, fails to build while it still calls `category`: drop the call from transactional sends, and move marketing sends to a PostHog workflow. — Thanks @Silthus!
+
 ## 1.14.0 — 2026-12-02
 
 ### Minor changes

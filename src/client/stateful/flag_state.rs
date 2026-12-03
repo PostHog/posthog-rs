@@ -35,14 +35,25 @@ pub(super) struct FlagCompletion {
     pub(super) invalid_payloads: bool,
 }
 
+type GroupProperties = HashMap<String, HashMap<String, Value>>;
+
 // Like `registered` and `groups`, a missing field or a value this build can't
 // read or accept restores empty, so it never discards the identity and consent.
+// Shared via Arc so per-capture snapshot clones do not deep-clone targeting maps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct FlagState {
-    #[serde(default, deserialize_with = "lenient_person_properties")]
-    pub(super) person_properties: HashMap<String, Value>,
-    #[serde(default, deserialize_with = "lenient_group_properties")]
-    pub(super) group_properties: HashMap<String, HashMap<String, Value>>,
+    #[serde(
+        default,
+        serialize_with = "super::serialize_arc",
+        deserialize_with = "lenient_person_properties"
+    )]
+    pub(super) person_properties: Arc<HashMap<String, Value>>,
+    #[serde(
+        default,
+        serialize_with = "super::serialize_arc",
+        deserialize_with = "lenient_group_properties"
+    )]
+    pub(super) group_properties: Arc<GroupProperties>,
     // Immutable evaluation data is shared by otherwise independent state snapshots.
     #[serde(default, with = "super::shared_arc")]
     pub(super) cache: Option<Arc<FlagCache>>,
@@ -59,7 +70,7 @@ fn valid_person_properties(properties: &HashMap<String, Value>) -> bool {
     super::within_depth(properties.values())
 }
 
-fn valid_group_properties(properties: &HashMap<String, HashMap<String, Value>>) -> bool {
+fn valid_group_properties(properties: &GroupProperties) -> bool {
     properties.keys().all(|key| !key.trim().is_empty())
         && super::within_depth(properties.values().flat_map(HashMap::values))
 }
@@ -67,28 +78,28 @@ fn valid_group_properties(properties: &HashMap<String, HashMap<String, Value>>) 
 /// Saved person targeting, or none when it can't be read or is too deep.
 fn lenient_person_properties<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<HashMap<String, Value>, D::Error> {
+) -> Result<Arc<HashMap<String, Value>>, D::Error> {
     let properties: HashMap<String, Value> =
         serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default();
-    Ok(if valid_person_properties(&properties) {
+    Ok(Arc::new(if valid_person_properties(&properties) {
         properties
     } else {
         HashMap::new()
-    })
+    }))
 }
 
 /// Saved group targeting, or none when it can't be read, has a blank group
 /// type or is too deep.
 fn lenient_group_properties<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<HashMap<String, HashMap<String, Value>>, D::Error> {
-    let properties: HashMap<String, HashMap<String, Value>> =
+) -> Result<Arc<GroupProperties>, D::Error> {
+    let properties: GroupProperties =
         serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default();
-    Ok(if valid_group_properties(&properties) {
+    Ok(Arc::new(if valid_group_properties(&properties) {
         properties
     } else {
         HashMap::new()
-    })
+    }))
 }
 
 /// Saved flag state, or the default when it isn't an object this build can read.
@@ -115,9 +126,9 @@ impl FlagContext {
             distinct_id: snapshot.distinct_id.clone(),
             anonymous_id: snapshot.anonymous_id.clone(),
             device_id: snapshot.device_id.clone(),
-            groups: snapshot.groups.clone(),
-            person_properties: snapshot.flags.person_properties.clone(),
-            group_properties: snapshot.flags.group_properties.clone(),
+            groups: (*snapshot.groups).clone(),
+            person_properties: (*snapshot.flags.person_properties).clone(),
+            group_properties: (*snapshot.flags.group_properties).clone(),
             disable_geoip,
         }
     }

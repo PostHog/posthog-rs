@@ -11,16 +11,7 @@ use httpmock::{HttpMockRequest, HttpMockResponse};
 /// uuid, as capture does. The client counts an event that a 2xx reply does not
 /// mention as delivered, so this reply only mirrors capture's shape.
 pub fn accept_all(request: &HttpMockRequest) -> HttpMockResponse {
-    let raw = request.body_vec();
-    let mut body = Vec::new();
-    if raw.starts_with(&[0x1f, 0x8b]) {
-        flate2::read::GzDecoder::new(raw.as_slice())
-            .read_to_end(&mut body)
-            .unwrap();
-    } else {
-        body = raw;
-    }
-    let batch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let batch = decode_batch(request).unwrap();
     let results: serde_json::Map<String, serde_json::Value> = batch["batch"]
         .as_array()
         .map(|events| {
@@ -40,6 +31,38 @@ pub fn accept_all(request: &HttpMockRequest) -> HttpMockResponse {
         .header("content-type", "application/json")
         .body(serde_json::json!({ "results": results }).to_string())
         .build()
+}
+
+fn decode_batch(request: &HttpMockRequest) -> Option<serde_json::Value> {
+    let raw = request.body_vec();
+    let mut body = Vec::new();
+    if raw.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::GzDecoder::new(raw.as_slice())
+            .read_to_end(&mut body)
+            .ok()?;
+    } else {
+        body = raw;
+    }
+    serde_json::from_slice(&body).ok()
+}
+
+/// Matches a capture batch with at least one event named in `names`.
+///
+/// httpmock reuses pooled servers across tests, so a request a slow earlier
+/// test left in flight can reach a later test's server. Counting mocks match
+/// only their own events so such a request does not inflate their calls.
+pub fn batch_has_event(
+    names: &'static [&'static str],
+) -> impl Fn(&HttpMockRequest) -> bool + Send + Sync + 'static {
+    move |request| {
+        decode_batch(request)
+            .and_then(|batch| batch["batch"].as_array().cloned())
+            .is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|event| event["event"].as_str().is_some_and(|n| names.contains(&n)))
+            })
+    }
 }
 
 #[derive(Clone)]

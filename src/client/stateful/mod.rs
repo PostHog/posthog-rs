@@ -101,6 +101,13 @@ mod shared_arc {
     }
 }
 
+fn serialize_arc<T: Serialize, S: serde::Serializer>(
+    value: &Arc<T>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.as_ref().serialize(serializer)
+}
+
 pub(super) fn within_depth<'a>(values: impl IntoIterator<Item = &'a Value>) -> bool {
     fn check(value: &Value, remaining: usize) -> bool {
         match value {
@@ -131,11 +138,20 @@ struct Snapshot {
     opt_out: Option<bool>,
     // Records written before registered properties and groups lack them. A
     // value this build can't read or accept restores empty, so, like
-    // `opt_out`, it never discards the identity.
-    #[serde(default, deserialize_with = "lenient_registered")]
-    registered: HashMap<String, Value>,
-    #[serde(default, deserialize_with = "lenient_groups")]
-    groups: HashMap<String, String>,
+    // `opt_out`, it never discards the identity. Shared via Arc so per-capture
+    // snapshot clones do not deep-clone these maps under the state mutex.
+    #[serde(
+        default,
+        serialize_with = "serialize_arc",
+        deserialize_with = "lenient_registered"
+    )]
+    registered: Arc<HashMap<String, Value>>,
+    #[serde(
+        default,
+        serialize_with = "serialize_arc",
+        deserialize_with = "lenient_groups"
+    )]
+    groups: Arc<HashMap<String, String>>,
     // Records written before feature flags, or flags this build can't read,
     // restore without targeting or a cache.
     #[serde(default, deserialize_with = "flag_state::lenient_flags")]
@@ -174,27 +190,27 @@ fn lenient_bool<'de, D: serde::Deserializer<'de>>(
 /// Saved registered properties, or none when they can't be read or are too deep.
 fn lenient_registered<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<HashMap<String, Value>, D::Error> {
+) -> Result<Arc<HashMap<String, Value>>, D::Error> {
     let registered: HashMap<String, Value> =
         serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default();
-    Ok(if within_depth(registered.values()) {
+    Ok(Arc::new(if within_depth(registered.values()) {
         registered
     } else {
         HashMap::new()
-    })
+    }))
 }
 
 /// Saved groups, or none when they can't be read or hold a blank type or key.
 fn lenient_groups<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<HashMap<String, String>, D::Error> {
+) -> Result<Arc<HashMap<String, String>>, D::Error> {
     let groups: HashMap<String, String> =
         serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default();
-    Ok(if valid_groups(&groups) {
+    Ok(Arc::new(if valid_groups(&groups) {
         groups
     } else {
         HashMap::new()
-    })
+    }))
 }
 
 fn valid_groups(groups: &HashMap<String, String>) -> bool {
@@ -221,8 +237,8 @@ impl Snapshot {
             identified: false,
             person_processing: false,
             opt_out: None,
-            registered: HashMap::new(),
-            groups: HashMap::new(),
+            registered: Arc::default(),
+            groups: Arc::default(),
             flags: flag_state::FlagState::default(),
             remote_config: None,
             remote_config_loading: false,

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -22,19 +23,24 @@ impl FlagState {
         set: &HashMap<String, Value>,
         set_once: &HashMap<String, Value>,
     ) {
-        for (key, value) in targetable(set_once) {
-            self.person_properties
+        let mut set_once = targetable(set_once).peekable();
+        let mut set = targetable(set).peekable();
+        if set_once.peek().is_none() && set.peek().is_none() {
+            return;
+        }
+        let person_properties = Arc::make_mut(&mut self.person_properties);
+        for (key, value) in set_once {
+            person_properties
                 .entry(key.clone())
                 .or_insert_with(|| value.clone());
         }
-        self.person_properties
-            .extend(targetable(set).map(|(key, value)| (key.clone(), value.clone())));
+        person_properties.extend(set.map(|(key, value)| (key.clone(), value.clone())));
     }
 
     pub(super) fn mirror_group(&mut self, group_type: &str, properties: &HashMap<String, Value>) {
         let mut targetable = targetable(properties).peekable();
         if targetable.peek().is_some() {
-            self.group_properties
+            Arc::make_mut(&mut self.group_properties)
                 .entry(group_type.to_owned())
                 .or_default()
                 .extend(targetable.map(|(key, value)| (key.clone(), value.clone())));
@@ -69,14 +75,24 @@ impl Client {
         if properties.is_empty() {
             return;
         }
-        self.mutate_flag_targeting(|flags| flags.person_properties.extend(properties), reload);
+        self.mutate_flag_targeting(
+            |flags| Arc::make_mut(&mut flags.person_properties).extend(properties),
+            reload,
+        );
     }
 
     /// Clear all local person targeting. Does not change the analytics profile.
     /// Pass `true` for `reload` to refresh flags even when already empty; `false`
     /// starts no request.
     pub fn reset_person_properties_for_flags(&self, reload: bool) {
-        self.mutate_flag_targeting(|flags| flags.person_properties.clear(), reload);
+        self.mutate_flag_targeting(
+            |flags| {
+                if !flags.person_properties.is_empty() {
+                    flags.person_properties = Arc::default();
+                }
+            },
+            reload,
+        );
     }
 
     /// Merge local targeting for one nonblank group type without changing group
@@ -98,8 +114,7 @@ impl Client {
         }
         self.mutate_flag_targeting(
             |flags| {
-                flags
-                    .group_properties
+                Arc::make_mut(&mut flags.group_properties)
                     .entry(group_type)
                     .or_default()
                     .extend(properties)
@@ -119,9 +134,15 @@ impl Client {
         self.mutate_flag_targeting(
             |flags| match group_type {
                 Some(kind) => {
-                    flags.group_properties.remove(kind);
+                    if flags.group_properties.contains_key(kind) {
+                        Arc::make_mut(&mut flags.group_properties).remove(kind);
+                    }
                 }
-                None => flags.group_properties.clear(),
+                None => {
+                    if !flags.group_properties.is_empty() {
+                        flags.group_properties = Arc::default();
+                    }
+                }
             },
             reload,
         );
