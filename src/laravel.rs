@@ -133,7 +133,7 @@ impl ServiceProvider for PostHogServiceProvider {
         }
 
         app.ticks()
-            .every(1.hours(), flush)
+            .every(5.seconds(), flush)
             .name("posthog:flush")
             .run_on_shutdown();
     }

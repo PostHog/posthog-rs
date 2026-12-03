@@ -236,9 +236,10 @@ SDK's own `capture_panics`, a panic is captured once. Errors that `with_errors` 
 `dont_report` aren't captured either. Failures reported outside the application,
 such as in a task spawned without Laravel's context, are only logged by Laravel.
 
-The client flushes queued events every hour and when the server or a queue
-worker stops, after the requests or jobs in progress finish. Console commands
-don't run ticks, so a command that captures events should call
+The client sends queued events every 5 seconds or once 100 are queued, as the
+SDK does by default. The provider also flushes them every 5 seconds and when the
+server or a queue worker stops, after the requests or jobs in progress finish.
+Console commands don't run ticks, so a command that captures events should call
 `posthog.flush().await` before it returns.
 
 ## Transactional email
