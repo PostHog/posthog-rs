@@ -26,6 +26,206 @@ permissions:
   contents: read
 
 jobs:
+  build-linux:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    # Build inside AlmaLinux 8 (glibc 2.28) so Linux archives work on older
+    # enterprise distros and Unreal Engine 5.8's Linux sysroot.
+    container:
+      image: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:13fcfc34ebda190dc5781b8abef30bb4ebd41b947cc9e48af93a21ce73492fd4
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:05d90f7f4d0ebc1992532a5da93eaf1e513356ce6c43eed885faf773e41583d5
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/posthog-rs-ffi
+    steps:
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a version like 1.2.0"
+            exit 1
+          fi
+        working-directory: .
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release && format('refs/tags/posthog-rs-ffi-v{0}', inputs.version) || '' }}
+          persist-credentials: false
+
+      - name: Check the tag points to the release commit
+        if: inputs.release
+        env:
+          RELEASE_COMMIT: ${{ inputs.release-commit }}
+          VERSION: ${{ inputs.version }}
+        working-directory: .
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [ -z "$RELEASE_COMMIT" ] || [ "$actual" != "$RELEASE_COMMIT" ]; then
+            echo "::error::Tag posthog-rs-ffi-v$VERSION points to $actual, not the release commit $RELEASE_COMMIT"
+            exit 1
+          fi
+
+      - name: Check the posthog-rs-ffi version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          crate_version=$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed 's/version = "\(.*\)"/\1/')
+          if [ "$crate_version" != "$VERSION" ]; then
+            echo "::error::Expected posthog-rs-ffi $VERSION, found $crate_version"
+            exit 1
+          fi
+
+      - name: Set up Rust, CMake, pkg-config, and Python
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          dnf install -y cmake pkgconf-pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          pybin=$(ls -d /opt/python/cp3*[0-9]-cp3*[0-9]/bin | sort -V | tail -1)
+          test -x "$pybin/python3"
+          echo "$pybin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" target add "$TARGET"
+
+      - name: Test notice collector
+        run: python3 -m unittest discover -s packaging -p 'test_*.py' -v
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release -p posthog-rs-ffi --target "$TARGET"
+
+      - name: List the system libraries the static library needs
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo rustc --locked --release -p posthog-rs-ffi --lib --target "$TARGET" --crate-type staticlib -- --print native-static-libs 2>&1 \
+            | sed -n 's/.*native-static-libs: //p' | tail -1 | tr -d '\r' > "../../target/$TARGET/release/native-static-libs.txt"
+          cat "../../target/$TARGET/release/native-static-libs.txt"
+
+      - name: Link, run, and verify glibc 2.28 compatibility
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          out="../../target/$TARGET/release"
+          read -ra native_libs < "$out/native-static-libs.txt"
+          # The examples need a PostHog project, so they're only built.
+          cc -std=c99 -Wall -Wextra -Werror -pedantic examples/capture.c -Iinclude -L"$out" -lposthog_ffi -o capture
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic examples/capture.cpp -Iinclude -L"$out" -lposthog_ffi -o capture-cpp
+          c++ -std=c++11 -Wall -Wextra -Werror tests/c/smoke.cpp -Iinclude -L"$out" -lposthog_ffi -o smoke-shared
+          c++ -std=c++11 -Wall -Wextra -Werror tests/c/smoke.cpp -Iinclude "$out/libposthog_ffi.a" "${native_libs[@]}" -o smoke-static
+          c++ -std=c++11 -fshort-enums -Wall -Wextra -Werror tests/c/smoke.cpp -Iinclude "$out/libposthog_ffi.a" "${native_libs[@]}" -o smoke-short-enums
+          LD_LIBRARY_PATH="$out" ./smoke-shared
+          ./smoke-static
+          ./smoke-short-enums
+          syms=$(
+            readelf -sW "$out/libposthog_ffi.a"
+            readelf --dyn-syms -W "$out/libposthog_ffi.so"
+            readelf --dyn-syms -W ./smoke-static
+            readelf --dyn-syms -W ./smoke-shared
+          )
+          if grep -E '__isoc23_|GLIBC_([3-9]|2\.(29|[3-9][0-9]))' <<<"$syms"; then
+            echo "::error::Found symbols newer than glibc 2.28" >&2
+            exit 1
+          fi
+
+      - name: Install license notice generator
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about@0.8.4
+          fallback: none
+
+      - name: Collect third-party and Rust notices
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo about generate \
+            --config about.toml \
+            --manifest-path Cargo.toml \
+            --locked --fail \
+            --target "$TARGET" \
+            packaging/third-party-notices.hbs \
+            --output-file "dist/.third-party-notices-$TARGET.txt"
+          python3 packaging/collect-notices.py stage \
+            --notices "dist/.third-party-notices-$TARGET.txt" \
+            --output "dist/.notices-$TARGET"
+
+      - name: Package
+        id: package
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          archive=$(packaging/package.sh "$TARGET" "$VERSION" "$PWD/../../target/$TARGET/release" "$PWD/dist" "dist/.notices-$TARGET")
+          python3 packaging/collect-notices.py validate "dist/$archive"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Use the archive from CMake and pkg-config
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Unpack to a new place, as a customer would, so nothing points back at the build.
+          consumer="$RUNNER_TEMP/consumer"
+          rm -rf "$consumer" && mkdir -p "$consumer"
+          archive="dist/posthog-rs-ffi-$VERSION-$TARGET"
+          tar -xzf "$archive.tar.gz" -C "$consumer"
+          prefix="$consumer/posthog-rs-ffi-$VERSION-$TARGET"
+          minor=$(echo "$VERSION" | cut -d. -f1,2)
+          for mode in OFF ON; do
+            cmake -S packaging/test -B "$consumer/cmake-$mode" -DCMAKE_PREFIX_PATH="$prefix" \
+              -DPOSTHOG_RS_FFI_STATIC="$mode" -DPOSTHOG_RS_FFI_VERSION="$minor"
+            cmake --build "$consumer/cmake-$mode" --config Release
+            smoke=$(find "$consumer/cmake-$mode" -name 'smoke' | head -1)
+            (cd "$(dirname "$smoke")" && "./$(basename "$smoke")")
+          done
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+          # shellcheck disable=SC2046 # pkg-config prints several flags.
+          c++ -std=c++11 tests/c/smoke.cpp $(pkg-config --cflags --libs posthog-rs-ffi) -Wl,-rpath,"$prefix/lib" -o "$consumer/pc-shared"
+          # shellcheck disable=SC2046
+          c++ -std=c++11 tests/c/smoke.cpp $(pkg-config --cflags --libs posthog-rs-ffi-static) -o "$consumer/pc-static"
+          "$consumer/pc-shared"
+          "$consumer/pc-static"
+
+          # Ship the CMake-built program with its shared library to a new folder,
+          # then delete the archive. The program must still find the library there,
+          # so it can't have recorded the archive's path.
+          deploy="$consumer/deploy"
+          mkdir -p "$deploy"
+          smoke=$(find "$consumer/cmake-OFF" -name 'smoke' | head -1)
+          cp "$smoke" "$deploy/"
+          cp "$prefix/lib/libposthog_ffi.so" "$deploy/"
+          rm -rf "$prefix"
+          (cd "$deploy" && LD_LIBRARY_PATH="$deploy" "./$(basename "$smoke")")
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: posthog-rs-ffi-${{ matrix.target }}
+          path: |
+            crates/posthog-rs-ffi/dist/${{ steps.package.outputs.archive }}
+            crates/posthog-rs-ffi/dist/${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -33,10 +233,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
           - target: x86_64-apple-darwin
             os: macos-15-intel
           - target: aarch64-apple-darwin
@@ -95,6 +291,17 @@ jobs:
           rustup default stable
           rustup target add "$TARGET"
 
+      - name: Test notice collector
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "$TARGET" == *windows* ]]; then
+            PYTHON=python
+          else
+            PYTHON=python3
+          fi
+          "$PYTHON" -m unittest discover -s packaging -p 'test_*.py' -v
+
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
@@ -121,7 +328,7 @@ jobs:
           c++ -std=c++11 -Wall -Wextra -Werror tests/c/smoke.cpp -Iinclude -L"$out" -lposthog_ffi -o smoke-shared
           c++ -std=c++11 -Wall -Wextra -Werror tests/c/smoke.cpp -Iinclude "$out/libposthog_ffi.a" "${native_libs[@]}" -o smoke-static
           c++ -std=c++11 -fshort-enums -Wall -Wextra -Werror tests/c/smoke.cpp -Iinclude "$out/libposthog_ffi.a" "${native_libs[@]}" -o smoke-short-enums
-          LD_LIBRARY_PATH="$out" DYLD_LIBRARY_PATH="$out" ./smoke-shared
+          DYLD_LIBRARY_PATH="$out" ./smoke-shared
           ./smoke-static
           ./smoke-short-enums
 
@@ -146,13 +353,48 @@ jobs:
           cl /nologo /MD /std:c++17 /EHsc /W4 /WX tests\c\smoke.cpp /Iinclude /Fe:smoke-static.exe /link "%OUT%\posthog_ffi.lib" %NATIVE% || exit /b 1
           smoke-static.exe
 
+      - name: Install license notice generator
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about@0.8.4
+          fallback: none
+
+      - name: Collect third-party and Rust notices
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *windows* ]]; then
+            PYTHON=python
+          else
+            PYTHON=python3
+          fi
+          mkdir -p dist
+          cargo about generate \
+            --config about.toml \
+            --manifest-path Cargo.toml \
+            --locked --fail \
+            --target "$TARGET" \
+            packaging/third-party-notices.hbs \
+            --output-file "dist/.third-party-notices-$TARGET.txt"
+          "$PYTHON" packaging/collect-notices.py stage \
+            --notices "dist/.third-party-notices-$TARGET.txt" \
+            --output "dist/.notices-$TARGET"
+
       - name: Package
         id: package
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ inputs.version }}
         run: |
-          archive=$(packaging/package.sh "$TARGET" "$VERSION" "$PWD/../../target/$TARGET/release" "$PWD/dist")
+          set -euo pipefail
+          if [[ "$TARGET" == *windows* ]]; then
+            PYTHON=python
+          else
+            PYTHON=python3
+          fi
+          archive=$(packaging/package.sh "$TARGET" "$VERSION" "$PWD/../../target/$TARGET/release" "$PWD/dist" "dist/.notices-$TARGET")
+          "$PYTHON" packaging/collect-notices.py validate "dist/$archive"
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
       - name: Use the archive from CMake and pkg-config
@@ -198,10 +440,9 @@ jobs:
           case "$TARGET" in
             *windows*) cp "$prefix/lib/posthog_ffi.dll" "$deploy/" ;;
             *apple*) cp "$prefix/lib/libposthog_ffi.dylib" "$deploy/" ;;
-            *) cp "$prefix/lib/libposthog_ffi.so" "$deploy/" ;;
           esac
           rm -rf "$prefix"
-          (cd "$deploy" && LD_LIBRARY_PATH="$deploy" DYLD_LIBRARY_PATH="$deploy" "./$(basename "$smoke")")
+          (cd "$deploy" && DYLD_LIBRARY_PATH="$deploy" "./$(basename "$smoke")")
 
       - name: Upload archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
