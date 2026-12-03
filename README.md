@@ -227,9 +227,12 @@ them to its reporters. The provider registers one that captures each failure as
 an `$exception` event with the request context and `$exception_source` set to
 `laravel.error_handler`. Laravel's error handler still logs and renders the
 failure, and errors with a client status, such as a `404`, aren't captured.
-The event's type is the error's original type, and its stack has the frame where
-the error was converted into a `laravel::Error`, since the reporter runs after
-the failing code has returned. Errors that `with_errors` ignores with
+The event's type is the error's original type. The reporter runs after the
+failing code has returned, so an error's stack is the frame where it was
+converted into a `laravel::Error`. A panic keeps its full stack: once the
+application boots, the provider installs a panic hook that records each panic's
+stack before Laravel catches it, and the event's mechanism is `panic`. With the
+SDK's own `capture_panics`, a panic is captured once. Errors that `with_errors` ignores with
 `dont_report` aren't captured either. Failures reported outside the application,
 such as in a task spawned without Laravel's context, are only logged by Laravel.
 

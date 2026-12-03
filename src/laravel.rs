@@ -14,10 +14,12 @@
 //! events when the server or a queue worker stops. To identify logged-in
 //! users, add [`IdentifyUser`] to the `web` or `api` middleware group.
 
+use std::collections::VecDeque;
 use std::error::Error as StdError;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use laravel::auth::Authenticatable;
 use laravel::config::{Config, Env};
@@ -26,7 +28,9 @@ use laravel::foundation::ServiceProvider;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::time::ToSpan;
 
-use crate::error_tracking::CaptureBoundary;
+use crate::error_tracking::{
+    panic_payload_message, record_panic_stack, BoundaryStack, CaptureBoundary, RecordedStack,
+};
 use crate::{Client, ClientOptionsBuilder, RequestContext};
 
 const EXCEPTION_SOURCE: &str = "laravel.error_handler";
@@ -136,6 +140,9 @@ impl ServiceProvider for PostHogServiceProvider {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         app.resolve::<Client>().await?;
+        if app.config().section::<PostHogConfig>().capture_exceptions {
+            record_panic_stacks();
+        }
         Ok(())
     }
 }
@@ -145,16 +152,118 @@ async fn flush(client: Inject<Client>) {
 }
 
 fn capture_failure(client: &Client, error: &laravel::Error) {
-    let boundary = CaptureBoundary {
-        exception_type: error.type_name().to_string(),
-        source: EXCEPTION_SOURCE,
-        location: error
-            .location()
-            .map(|location| (location.file().to_string(), location.line())),
+    let exception_type = error.type_name();
+    let boundary = if exception_type == PANIC_TYPE {
+        // The SDK's own panic hook, installed after this one, already captured it.
+        if crate::error_tracking::panic_hook_installed()
+            && !GLOBAL_HOOK_BEFORE.load(Ordering::Acquire)
+        {
+            return;
+        }
+        CaptureBoundary {
+            exception_type: exception_type.to_string(),
+            mechanism_type: "panic",
+            source: EXCEPTION_SOURCE,
+            stack: take_panic_stack(&error.to_string())
+                .map_or(BoundaryStack::None, BoundaryStack::Recorded),
+        }
+    } else {
+        CaptureBoundary {
+            exception_type: exception_type.to_string(),
+            mechanism_type: "generic",
+            source: EXCEPTION_SOURCE,
+            stack: error.location().map_or(BoundaryStack::None, |location| {
+                BoundaryStack::Location(location.file().to_string(), location.line())
+            }),
+        }
     };
     let error: Box<dyn StdError + Send + Sync> = error.clone().into();
     if let Err(capture) = client.capture_boundary_exception(&*error, boundary) {
         tracing::warn!("PostHog could not capture a Laravel failure: {capture}");
+    }
+}
+
+/// The type of the error Laravel makes of a caught panic.
+const PANIC_TYPE: &str = "laravel::errors::panic::Panic";
+
+/// At most this many panic stacks wait for their report; older ones are dropped.
+const MAX_PANIC_STACKS: usize = 32;
+
+/// A panic's stack, recorded by the panic hook before the stack unwound, until
+/// Laravel reports the panic, maybe on another thread.
+struct PanicStack {
+    message: Option<String>,
+    location: Option<(String, u32, u32)>,
+    stack: RecordedStack,
+}
+
+static PANIC_STACKS: Mutex<VecDeque<PanicStack>> = Mutex::new(VecDeque::new());
+/// Whether the SDK's global panic hook was installed before ours. Laravel's
+/// hook, which runs before ours, keeps caught panics from earlier hooks.
+static GLOBAL_HOOK_BEFORE: AtomicBool = AtomicBool::new(false);
+
+/// Installs a panic hook that records each panic's stack, then runs the hook
+/// it replaced. It must run after Laravel installs its own hook, which doesn't
+/// pass on the panics it catches.
+#[allow(deprecated)]
+fn record_panic_stacks() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        GLOBAL_HOOK_BEFORE.store(
+            crate::error_tracking::panic_hook_installed(),
+            Ordering::Release,
+        );
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic_info| {
+            let recorded = PanicStack {
+                message: panic_payload_message(panic_info),
+                location: panic_info.location().map(|location| {
+                    (
+                        location.file().to_string(),
+                        location.line(),
+                        location.column(),
+                    )
+                }),
+                stack: record_panic_stack(),
+            };
+            if let Ok(mut stacks) = PANIC_STACKS.try_lock() {
+                if stacks.len() == MAX_PANIC_STACKS {
+                    stacks.pop_front();
+                }
+                stacks.push_back(recorded);
+            }
+            previous(panic_info);
+        }));
+    });
+}
+
+/// Takes the latest recorded stack of the panic that Laravel describes as
+/// `panic at {file}:{line}:{column}: {message}`, or `panic: {message}`.
+fn take_panic_stack(description: &str) -> Option<RecordedStack> {
+    let mut stacks = PANIC_STACKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = stacks
+        .iter()
+        .rposition(|recorded| describes(description, recorded))?;
+    stacks.remove(index).map(|recorded| recorded.stack)
+}
+
+fn describes(description: &str, recorded: &PanicStack) -> bool {
+    let message = recorded.message.as_deref().unwrap_or("it panicked");
+    let Some(rest) = description
+        .strip_suffix(message)
+        .and_then(|rest| rest.strip_suffix(": "))
+    else {
+        return false;
+    };
+    match (rest.strip_prefix("panic at "), &recorded.location) {
+        // Laravel shortens the file to the path from its crate or project.
+        (Some(location), Some((file, line, column))) => location
+            .strip_suffix(&format!(":{line}:{column}"))
+            .is_some_and(|shown| file.ends_with(shown)),
+        (None, None) => rest == "panic",
+        _ => false,
     }
 }
 
@@ -258,4 +367,58 @@ async fn user_distinct_id<U: Authenticatable>(request: &Request) -> Option<Strin
         id => Some(id.to_string()),
     }
     .filter(|id| !id.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded(message: Option<&str>, location: Option<(&str, u32, u32)>) -> PanicStack {
+        PanicStack {
+            message: message.map(str::to_string),
+            location: location.map(|(file, line, column)| (file.to_string(), line, column)),
+            stack: RecordedStack::empty(),
+        }
+    }
+
+    #[test]
+    fn a_description_matches_the_panic_it_names() {
+        let panic = recorded(
+            Some("the cart is gone"),
+            Some(("/home/app/src/http/cart.rs", 12, 9)),
+        );
+
+        assert!(describes(
+            "panic at src/http/cart.rs:12:9: the cart is gone",
+            &panic
+        ));
+        assert!(!describes(
+            "panic at src/http/cart.rs:13:9: the cart is gone",
+            &panic
+        ));
+        assert!(!describes(
+            "panic at src/http/order.rs:12:9: the cart is gone",
+            &panic
+        ));
+        assert!(!describes(
+            "panic at src/http/cart.rs:12:9: the cart is full",
+            &panic
+        ));
+    }
+
+    #[test]
+    fn a_panic_without_a_location_or_message_matches_its_description() {
+        assert!(describes(
+            "panic: the cart is gone",
+            &recorded(Some("the cart is gone"), None)
+        ));
+        assert!(describes(
+            "panic at src/cart.rs:1:1: it panicked",
+            &recorded(None, Some(("src/cart.rs", 1, 1)))
+        ));
+        assert!(!describes(
+            "panic: the cart is gone",
+            &recorded(Some("the cart is gone"), Some(("src/cart.rs", 1, 1)))
+        ));
+    }
 }

@@ -282,6 +282,20 @@ async fn panics_are_captured() {
     assert_eq!(events.len(), 1);
     let exception = &events[0]["properties"]["$exception_list"][0];
     assert_eq!(exception["type"], "laravel::errors::panic::Panic");
+    assert_eq!(exception["mechanism"]["type"], "panic");
+    assert_eq!(exception["mechanism"]["handled"], true);
+    let frames = exception["stacktrace"]["frames"]
+        .as_array()
+        .expect("the panic has a stack trace");
+    let handler = frames
+        .iter()
+        .rposition(|frame| {
+            frame["function"]
+                .as_str()
+                .is_some_and(|function| function.contains("test_laravel"))
+        })
+        .expect("the stack has the handler that panicked");
+    assert!(frames[handler]["in_app"].as_bool().unwrap());
     assert!(exception["value"]
         .as_str()
         .unwrap()
