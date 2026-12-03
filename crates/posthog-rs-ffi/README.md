@@ -11,9 +11,12 @@ Events report `$lib` as `posthog-rs-ffi` and `$lib_version` as the `posthog-rs-f
 
 ## Download
 
-Prebuilt archives are attached to each [`posthog-rs-ffi` release](https://github.com/PostHog/posthog-rs/releases?q=posthog-rs-ffi), tagged `posthog-rs-ffi-v<version>`. They cover Linux (x86_64 and arm64, glibc 2.35 or newer), macOS (Intel and Apple silicon) and Windows (x86_64, MSVC). Each archive is named `posthog-rs-ffi-<version>-<target>` and has a `.sha256` file next to it.
+Prebuilt archives are attached to each [`posthog-rs-ffi` release](https://github.com/PostHog/posthog-rs/releases?q=posthog-rs-ffi), tagged `posthog-rs-ffi-v<version>`. They cover Linux (x86_64 and arm64, glibc 2.28 or newer), macOS (Intel and Apple silicon) and Windows (x86_64, MSVC). Each archive is named `posthog-rs-ffi-<version>-<target>` and has a `.sha256` file next to it.
 
 ```
+LICENSE
+THIRD_PARTY_NOTICES.txt             third-party crate licenses and attribution
+rust-notices/                       Rust standard-library copyright and licenses
 include/posthog.h
 lib/libposthog_ffi.so, .dylib or posthog_ffi.dll (+ posthog_ffi.dll.lib)   shared library
 lib/libposthog_ffi.a or posthog_ffi.lib                                    static library

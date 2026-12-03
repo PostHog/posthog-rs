@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # Builds the release archive for one target from an existing release build.
 #
-#   packaging/package.sh <target> <version> <build-dir> <dist-dir>
+#   packaging/package.sh <target> <version> <build-dir> <dist-dir> [notices-dir]
 #
 # <build-dir> holds the built libraries and native-static-libs.txt, for example
-# ../../target/x86_64-unknown-linux-gnu/release. Prints the archive's file name.
+# ../../target/x86_64-unknown-linux-gnu/release. When <notices-dir> is provided,
+# its THIRD_PARTY_NOTICES.txt and rust-notices/ entries are bundled at the
+# archive root. Prints the archive's file name.
 set -euo pipefail
 
 target="$1"
 version="$2"
 out="$3"
 dist="$4"
+notices_dir="${5:-}"
 
 crate_dir="$(cd "$(dirname "$0")/.." && pwd)"
 name="posthog-rs-ffi-$version-$target"
@@ -24,6 +27,10 @@ cp "$crate_dir/examples/capture.c" "$crate_dir/examples/capture.cpp" "$root/exam
 cp "$crate_dir/README.md" "$root/"
 cp "$crate_dir/../../LICENSE" "$root/"
 cp "$out/native-static-libs.txt" "$root/lib/"
+if [ -n "$notices_dir" ]; then
+    cp "$notices_dir/THIRD_PARTY_NOTICES.txt" "$root/"
+    cp -R "$notices_dir/rust-notices" "$root/"
+fi
 
 case "$target" in
     *windows*)
@@ -99,7 +106,7 @@ if [[ "$target" == *windows* ]]; then
     7z a -tzip "$archive" "$name" >/dev/null
 else
     archive="$name.tar.gz"
-    tar -czf "$archive" "$name"
+    COPYFILE_DISABLE=1 tar -czf "$archive" "$name"
 fi
 if command -v sha256sum >/dev/null; then
     sha256sum "$archive" > "$archive.sha256"
