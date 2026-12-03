@@ -380,156 +380,58 @@ fn invalid_state() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid persisted client state")
 }
 
+#[cfg(any(test, unix, windows))]
+fn non_empty_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 #[cfg(any(test, target_os = "macos", target_os = "ios"))]
-fn resolve_apple_data_local_dir(home: Option<PathBuf>) -> Option<PathBuf> {
-    home.map(|path| path.join("Library/Application Support"))
+fn resolve_apple_data_local_dir(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    non_empty_path(home).map(|path| path.join("Library/Application Support"))
 }
 
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios")))))]
 fn resolve_xdg_data_local_dir(
     xdg_data_home: Option<std::ffi::OsString>,
-    home: impl FnOnce() -> Option<PathBuf>,
+    home: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_data_home.map(PathBuf::from) {
+    if let Some(xdg) = non_empty_path(xdg_data_home) {
         if xdg.is_absolute() {
             return Some(xdg);
         }
     }
-    home().map(|path| path.join(".local/share"))
+    non_empty_path(home).map(|path| path.join(".local/share"))
 }
 
-#[cfg(unix)]
-fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home));
+#[cfg(any(test, windows))]
+fn resolve_windows_data_local_dir(
+    local_app_data: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(local) = non_empty_path(local_app_data) {
+        if local.is_absolute() {
+            return Some(local);
         }
     }
-    home_dir_from_passwd()
-}
-
-#[cfg(all(
-    unix,
-    any(target_os = "android", target_os = "ios", target_os = "emscripten")
-))]
-fn home_dir_from_passwd() -> Option<PathBuf> {
-    None
-}
-
-#[cfg(all(
-    unix,
-    not(any(target_os = "android", target_os = "ios", target_os = "emscripten"))
-))]
-fn home_dir_from_passwd() -> Option<PathBuf> {
-    use std::ffi::{CStr, OsString};
-    use std::mem::MaybeUninit;
-    use std::os::unix::ffi::OsStringExt;
-
-    const MAX_PASSWD_BUF: usize = 1024 * 1024;
-
-    // SAFETY: sysconf(_SC_GETPW_R_SIZE_MAX) and getuid() have no preconditions.
-    let initial_size = unsafe {
-        let n = libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX);
-        if n > 0 {
-            n as usize
-        } else {
-            1024
-        }
-    };
-    let uid = unsafe { libc::getuid() };
-    let mut buf_len = initial_size.min(MAX_PASSWD_BUF);
-    for _ in 0..8 {
-        let mut buf: Vec<libc::c_char> = vec![0; buf_len];
-        let mut passwd = MaybeUninit::<libc::passwd>::uninit();
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        // SAFETY: passwd, buf, and result are valid writable pointers for buf_len bytes.
-        let rc = unsafe {
-            libc::getpwuid_r(
-                uid,
-                passwd.as_mut_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == 0 {
-            if result.is_null() {
-                return None;
-            }
-            // SAFETY: getpwuid_r succeeded with non-null result, so passwd is initialized
-            // and pw_dir points into `buf` (valid until `buf` drops).
-            let dir = unsafe {
-                let pw_dir = (*result).pw_dir;
-                if pw_dir.is_null() {
-                    return None;
-                }
-                CStr::from_ptr(pw_dir).to_bytes()
-            };
-            if dir.is_empty() {
-                return None;
-            }
-            return Some(PathBuf::from(OsString::from_vec(dir.to_vec())));
-        }
-        if rc != libc::ERANGE || buf_len >= MAX_PASSWD_BUF {
-            return None;
-        }
-        buf_len = buf_len.saturating_mul(2).min(MAX_PASSWD_BUF);
-    }
-    None
+    non_empty_path(user_profile).map(|path| path.join("AppData").join("Local"))
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn data_local_dir() -> Option<PathBuf> {
-    resolve_apple_data_local_dir(home_dir())
+    resolve_apple_data_local_dir(std::env::var_os("HOME"))
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 fn data_local_dir() -> Option<PathBuf> {
-    resolve_xdg_data_local_dir(std::env::var_os("XDG_DATA_HOME"), home_dir)
+    resolve_xdg_data_local_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
 }
 
 #[cfg(windows)]
 fn data_local_dir() -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
-
-    struct CoTaskMemGuard(*mut u16);
-    impl Drop for CoTaskMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: pointer was allocated by SHGetKnownFolderPath via CoTaskMemAlloc.
-                unsafe { CoTaskMemFree(self.0.cast()) };
-            }
-        }
-    }
-
-    let mut path_ptr: *mut u16 = std::ptr::null_mut();
-    // SAFETY: FOLDERID_LocalAppData is a valid GUID; null htoken requests the current user's
-    // local app-data folder; path_ptr receives a CoTaskMem-allocated UTF-16 string freed by _guard.
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_LocalAppData,
-            0,
-            std::ptr::null_mut(),
-            &mut path_ptr,
-        )
-    };
-    let _guard = CoTaskMemGuard(path_ptr);
-    if hr != 0 || path_ptr.is_null() {
-        return None;
-    }
-    // SAFETY: SHGetKnownFolderPath returns a NUL-terminated UTF-16 string when hr == 0.
-    let wide = unsafe {
-        let mut len = 0usize;
-        while *path_ptr.add(len) != 0 {
-            len += 1;
-        }
-        std::slice::from_raw_parts(path_ptr, len)
-    };
-    let path = PathBuf::from(OsString::from_wide(wide));
-    path.is_absolute().then_some(path)
+    resolve_windows_data_local_dir(
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("USERPROFILE"),
+    )
 }
 
 #[cfg(not(any(unix, windows)))]

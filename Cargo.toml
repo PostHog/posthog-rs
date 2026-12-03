@@ -50,15 +50,6 @@ futures-util = { version = "0.3", default-features = false, features = [
     "std",
 ], optional = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_System_Com",
-    "Win32_UI_Shell",
-], optional = true }
-
 [dev-dependencies]
 axum = { version = "0.8", default-features = false }
 tower = { version = "0.5", features = ["util"] }
@@ -93,12 +84,7 @@ default = ["async-client", "error-tracking", "tls"]
 e2e-test = []
 async-client = ["tokio"]
 test-harness = []
-stateful = [
-    "dep:fs2",
-    "dep:libc",
-    "dep:windows-sys",
-    "serde_json/float_roundtrip",
-]
+stateful = ["dep:fs2", "serde_json/float_roundtrip"]
 session-replay = ["stateful", "dep:jpeg-encoder", "dep:base64"]
 error-tracking = ["dep:backtrace", "dep:findshlibs"]
 tls = ["reqwest/rustls"]

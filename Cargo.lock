@@ -1702,7 +1702,6 @@ dependencies = [
  "httpmock",
  "jpeg-decoder",
  "jpeg-encoder",
- "libc",
  "os_info",
  "regex",
  "reqwest",
@@ -1721,7 +1720,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "windows-sys 0.61.2",
  "zstd",
 ]
 
