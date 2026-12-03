@@ -3255,7 +3255,6 @@ dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
  "laravel-rust",
- "libc",
  "opentelemetry",
  "os_info",
  "regex",
@@ -3276,7 +3275,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "windows-sys 0.61.2",
  "zstd",
 ]
 
