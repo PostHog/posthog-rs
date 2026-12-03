@@ -889,8 +889,10 @@ PostHogStatus posthog_stateful_flush(const struct PostHogStatefulClient *client,
 
 /**
  * Closes admission, waits up to the configured shutdown timeout for state
- * persistence and delivery, and detaches host callbacks (when not called from
- * within a host callback). `report_out` may be `NULL`.
+ * persistence and delivery, and prevents new host callback invocations
+ * without blocking on any callback already in flight (waiting for in-flight
+ * callbacks is deferred to `posthog_stateful_client_free`). `report_out`
+ * may be `NULL`.
  */
 PostHogStatus posthog_stateful_shutdown(const struct PostHogStatefulClient *client,
                                         struct PostHogDrainReport *report_out);

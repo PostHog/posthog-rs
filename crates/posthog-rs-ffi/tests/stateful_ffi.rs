@@ -1306,6 +1306,140 @@ fn shutdown_detaches_callbacks_and_is_safe_from_callback_thread() {
 }
 
 #[test]
+fn shutdown_does_not_block_on_stalled_callback_and_suppresses_subsequent_callbacks() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+
+    struct SendClient(*mut PostHogStatefulClient);
+    unsafe impl Send for SendClient {}
+
+    struct HookState {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        received_release: AtomicBool,
+        exited: AtomicBool,
+        error_calls: AtomicUsize,
+    }
+
+    unsafe extern "C" fn stalled_before_send(
+        user_data: *mut c_void,
+        _event_json: *const c_char,
+        out_event_json: *mut *mut c_char,
+    ) -> bool {
+        let state = &*(user_data as *const HookState);
+        if let Some(tx) = state.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let got_release = state
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        state.received_release.store(got_release, Ordering::SeqCst);
+        state.exited.store(true, Ordering::SeqCst);
+        // Return invalid JSON to trigger emit_error after shutdown already detached callbacks.
+        let bad = CString::new("not-json").unwrap();
+        *out_event_json = posthog_string_copy(bad.as_ptr());
+        true
+    }
+
+    unsafe extern "C" fn count_errors(user_data: *mut c_void, _message: *const c_char) {
+        let state = &*(user_data as *const HookState);
+        state.error_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let dir = TempDir::new();
+    let storage = dir.path().to_string_lossy().into_owned();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let state = Box::new(HookState {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        received_release: AtomicBool::new(false),
+        exited: AtomicBool::new(false),
+        error_calls: AtomicUsize::new(0),
+    });
+    let state_ptr = &*state as *const HookState as *mut c_void;
+
+    let (shutdown_status, exited_during_shutdown, worker_result) = unsafe {
+        let cfg = posthog_stateful_config_new(c("phc_test").as_ptr());
+        assert_eq!(
+            posthog_stateful_config_set_host(cfg, c("http://127.0.0.1:9").as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_storage_dir(cfg, c(&storage).as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_preload_feature_flags(cfg, false),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_shutdown_timeout_ms(cfg, 100),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_before_send(cfg, Some(stalled_before_send), state_ptr),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_on_error(cfg, Some(count_errors), state_ptr),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        let client = posthog_stateful_client_new(cfg);
+        posthog_stateful_config_free(cfg);
+        assert!(!client.is_null());
+
+        let send_client = SendClient(client);
+        let worker = std::thread::spawn(move || {
+            let send_client = send_client;
+            let mut outcome = PostHogCaptureOutcome::POSTHOG_CAPTURE_INVALID;
+            let status = posthog_stateful_capture(
+                send_client.0,
+                c("stalled_event").as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut outcome,
+            );
+            assert_eq!(status, PostHogStatus::POSTHOG_STATUS_OK);
+        });
+
+        let entered_ok = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+
+        // Shutdown must return while stalled_before_send is still blocked on release_rx.
+        let mut report = PostHogDrainReport {
+            state: PostHogPersistenceOutcome::POSTHOG_PERSISTENCE_UNKNOWN,
+            delivery: PostHogDeliveryOutcome::POSTHOG_DELIVERY_UNKNOWN,
+        };
+        let shutdown_status = posthog_stateful_shutdown(client, &mut report);
+        let exited_during_shutdown = state.exited.load(Ordering::SeqCst);
+
+        // Unblock, join, and free before asserting so worker cannot outlive state/client on failure.
+        let _ = release_tx.send(());
+        let worker_result = worker.join();
+        posthog_stateful_client_free(client);
+        assert!(entered_ok, "before_send should enter");
+        (shutdown_status, exited_during_shutdown, worker_result)
+    };
+
+    assert_eq!(shutdown_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        !exited_during_shutdown,
+        "posthog_stateful_shutdown must return while callback is still blocked"
+    );
+    worker_result.expect("worker should finish");
+    assert!(
+        state.received_release.load(Ordering::SeqCst),
+        "stalled callback should only exit after explicit release"
+    );
+    assert_eq!(state.error_calls.load(Ordering::SeqCst), 0);
+    drop(state);
+}
+
+#[test]
 fn is_session_active_tracks_session_lifecycle_and_null_client() {
     let server = MockServer::start();
     unsafe {

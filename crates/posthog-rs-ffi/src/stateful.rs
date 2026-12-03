@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, TryLockError};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
@@ -205,6 +206,7 @@ pub struct PostHogStatefulConfig {
 /// A stateful PostHog client, created with `posthog_stateful_client_new`.
 pub struct PostHogStatefulClient {
     client: stateful::Client,
+    callbacks_detached: Arc<AtomicBool>,
     before_send: CallbackSlot<BeforeSendFn>,
     on_feature_flags: CallbackSlot<FeatureFlagsFn>,
     on_error: CallbackSlot<ErrorFn>,
@@ -913,7 +915,27 @@ fn in_client_callback(client_token: usize) -> bool {
         .unwrap_or(false)
 }
 
-fn detach_callbacks(client: &PostHogStatefulClient) {
+fn try_clear_slot<F: Copy>(slot: &CallbackSlot<F>) {
+    match slot.try_write() {
+        Ok(mut guard) => *guard = None,
+        Err(TryLockError::Poisoned(poisoned)) => *poisoned.into_inner() = None,
+        Err(TryLockError::WouldBlock) => {}
+    }
+}
+
+fn detach_callbacks_nonblocking(client: &PostHogStatefulClient) {
+    client.callbacks_detached.store(true, Ordering::Release);
+    let client_token = Arc::as_ptr(&client.before_send) as usize;
+    if in_client_callback(client_token) {
+        return;
+    }
+    try_clear_slot(&client.before_send);
+    try_clear_slot(&client.on_feature_flags);
+    try_clear_slot(&client.on_error);
+}
+
+fn detach_callbacks_blocking(client: &PostHogStatefulClient) {
+    client.callbacks_detached.store(true, Ordering::Release);
     let client_token = Arc::as_ptr(&client.before_send) as usize;
     if in_client_callback(client_token) {
         return;
@@ -929,8 +951,19 @@ fn detach_callbacks(client: &PostHogStatefulClient) {
     *client.on_error.write().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
-fn emit_error(slot: &CallbackSlot<ErrorFn>, client_token: usize, message: &str) {
+fn emit_error(
+    slot: &CallbackSlot<ErrorFn>,
+    detached: &AtomicBool,
+    client_token: usize,
+    message: &str,
+) {
+    if detached.load(Ordering::Acquire) {
+        return;
+    }
     let guard = slot.read().unwrap_or_else(|p| p.into_inner());
+    if detached.load(Ordering::Acquire) {
+        return;
+    }
     let Some(binding) = *guard else {
         return;
     };
@@ -959,6 +992,7 @@ pub unsafe extern "C" fn posthog_stateful_client_new(
             )
         })?;
 
+        let callbacks_detached = Arc::new(AtomicBool::new(false));
         let on_error: CallbackSlot<ErrorFn> = Arc::new(RwLock::new(holder.on_error));
 
         let before_send: CallbackSlot<BeforeSendFn> = Arc::new(RwLock::new(holder.before_send));
@@ -966,8 +1000,15 @@ pub unsafe extern "C" fn posthog_stateful_client_new(
         if holder.before_send.is_some() {
             let slot = before_send.clone();
             let error_slot = on_error.clone();
+            let detached = callbacks_detached.clone();
             inner.before_send(move |event| {
+                if detached.load(Ordering::Acquire) {
+                    return None;
+                }
                 let guard = slot.read().unwrap_or_else(|p| p.into_inner());
+                if detached.load(Ordering::Acquire) {
+                    return None;
+                }
                 let binding = (*guard)?;
                 let _callback_guard = CallbackGuard::enter(client_token);
                 let encoded = serde_json::to_string(&event).ok()?;
@@ -992,6 +1033,7 @@ pub unsafe extern "C" fn posthog_stateful_client_new(
                     Err(_) => {
                         emit_error(
                             &error_slot,
+                            &detached,
                             client_token,
                             "posthog-rs-ffi: before_send returned non-UTF-8 replacement JSON; dropping event",
                         );
@@ -1003,6 +1045,7 @@ pub unsafe extern "C" fn posthog_stateful_client_new(
                     Err(_) => {
                         emit_error(
                             &error_slot,
+                            &detached,
                             client_token,
                             "posthog-rs-ffi: before_send returned invalid replacement event JSON; dropping event",
                         );
@@ -1012,7 +1055,7 @@ pub unsafe extern "C" fn posthog_stateful_client_new(
                 match parsed.into_event() {
                     Ok(next) => Some(next),
                     Err(message) => {
-                        emit_error(&error_slot, client_token, message);
+                        emit_error(&error_slot, &detached, client_token, message);
                         None
                     }
                 }
@@ -1023,8 +1066,15 @@ pub unsafe extern "C" fn posthog_stateful_client_new(
             Arc::new(RwLock::new(holder.on_feature_flags));
         if holder.on_feature_flags.is_some() {
             let slot = on_feature_flags.clone();
+            let detached = callbacks_detached.clone();
             inner.on_feature_flags(move |update: &FeatureFlagsUpdate| {
+                if detached.load(Ordering::Acquire) {
+                    return;
+                }
                 let guard = slot.read().unwrap_or_else(|p| p.into_inner());
+                if detached.load(Ordering::Acquire) {
+                    return;
+                }
                 let Some(binding) = *guard else {
                     return;
                 };
@@ -1044,14 +1094,16 @@ pub unsafe extern "C" fn posthog_stateful_client_new(
 
         if holder.on_error.is_some() {
             let slot = on_error.clone();
+            let detached = callbacks_detached.clone();
             inner.on_error(move |error| {
-                emit_error(&slot, client_token, &describe_error(error));
+                emit_error(&slot, &detached, client_token, &describe_error(error));
             });
         }
 
         let client = stateful::Client::init_blocking(inner);
         Ok(PostHogStatefulClient {
             client,
+            callbacks_detached,
             before_send,
             on_feature_flags,
             on_error,
@@ -1068,7 +1120,7 @@ pub unsafe extern "C" fn posthog_stateful_client_free(client: *mut PostHogStatef
         let client = Box::from_raw(client);
         let _ = catch_unwind(AssertUnwindSafe(move || {
             let _ = client.client.shutdown_blocking(None);
-            detach_callbacks(&client);
+            detach_callbacks_blocking(&client);
             drop(client);
         }));
     }
@@ -1097,8 +1149,10 @@ pub unsafe extern "C" fn posthog_stateful_flush(
 }
 
 /// Closes admission, waits up to the configured shutdown timeout for state
-/// persistence and delivery, and detaches host callbacks (when not called from
-/// within a host callback). `report_out` may be `NULL`.
+/// persistence and delivery, and prevents new host callback invocations
+/// without blocking on any callback already in flight (waiting for in-flight
+/// callbacks is deferred to `posthog_stateful_client_free`). `report_out`
+/// may be `NULL`.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_stateful_shutdown(
     client: *const PostHogStatefulClient,
@@ -1114,7 +1168,7 @@ pub unsafe extern "C" fn posthog_stateful_shutdown(
     ffi_call(|| {
         let client = ref_arg(client, "client")?;
         let report = client.client.shutdown_blocking(None);
-        detach_callbacks(client);
+        detach_callbacks_nonblocking(client);
         write_out(report_out, report.into());
         Ok(())
     })
