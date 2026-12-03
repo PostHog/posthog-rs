@@ -115,6 +115,38 @@ class CollectNoticesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "copyright"):
                 MOD.validate_archive(empty_copyright)
 
+            outside_dir_tar = root / "outside-dir.tar.gz"
+            with tarfile.open(outside_dir_tar, "w:gz") as tf:
+                for name, data in base.items():
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+                bad_dir = tarfile.TarInfo(name="../outside/")
+                bad_dir.type = tarfile.DIRTYPE
+                tf.addfile(bad_dir)
+            with self.assertRaisesRegex(ValueError, "Unsafe archive entry path"):
+                MOD.validate_archive(outside_dir_tar)
+
+            device_tar = root / "device.tar.gz"
+            with tarfile.open(device_tar, "w:gz") as tf:
+                for name, data in base.items():
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+                dev = tarfile.TarInfo(name="pkg/null")
+                dev.type = tarfile.CHRTYPE
+                tf.addfile(dev)
+            with self.assertRaisesRegex(ValueError, "Unsupported archive entry type"):
+                MOD.validate_archive(device_tar)
+
+            outside_dir_zip = root / "outside-dir.zip"
+            with zipfile.ZipFile(outside_dir_zip, "w") as zf:
+                for name, data in base.items():
+                    zf.writestr(name, data)
+                zf.writestr("../outside/", b"")
+            with self.assertRaisesRegex(ValueError, "Unsafe archive entry path"):
+                MOD.validate_archive(outside_dir_zip)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,50 +55,58 @@ def collect_notices(notices: Path, output: Path, rust_docs: Path) -> Path:
     return output
 
 
-def _normalize_archive_path(raw_name: str, archive: Path) -> str:
+def _normalize_archive_path(raw_name: str, archive: Path, *, is_dir: bool = False) -> str:
     name = raw_name
     while name.startswith("./"):
         name = name[2:]
+    if is_dir:
+        name = name.rstrip("/")
     if not name or name.startswith("/") or "\\" in name or ".." in name.split("/"):
         raise ValueError(f"Unsafe archive entry path {raw_name!r} in {archive.name}")
     return name
 
 
-def _read_archive_files(archive: Path) -> dict[str, bytes]:
+def _read_archive_files(archive: Path) -> tuple[dict[str, bytes], set[str]]:
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as zf:
             if zf.testzip() is not None:
                 raise ValueError(f"Corrupt ZIP archive: {archive}")
             result: dict[str, bytes] = {}
+            roots: set[str] = set()
             for info in zf.infolist():
-                if stat.S_ISLNK(info.external_attr >> 16):
+                file_type = stat.S_IFMT(info.external_attr >> 16)
+                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
                     raise ValueError(
-                        f"Unexpected symlink entry {info.filename!r} in {archive.name}"
+                        f"Unsupported archive entry type for {info.filename!r} in {archive.name}"
                     )
-                if not info.is_dir():
-                    name = _normalize_archive_path(info.filename, archive)
+                is_dir = info.is_dir() or file_type == stat.S_IFDIR
+                name = _normalize_archive_path(info.filename, archive, is_dir=is_dir)
+                roots.add(name.split("/", 1)[0])
+                if not is_dir:
                     result[name] = zf.read(info.filename)
-            return result
+            return result, roots
     if archive.name.endswith(".tar.gz") or archive.suffix == ".tgz":
         with tarfile.open(archive, "r:gz") as tf:
             result = {}
+            roots = set()
             for member in tf.getmembers():
-                if member.issym() or member.islnk():
+                if not (member.isfile() or member.isdir()):
                     raise ValueError(
-                        f"Unexpected link entry {member.name!r} in {archive.name}"
+                        f"Unsupported archive entry type for {member.name!r} in {archive.name}"
                     )
+                name = _normalize_archive_path(member.name, archive, is_dir=member.isdir())
+                roots.add(name.split("/", 1)[0])
                 if member.isfile():
-                    name = _normalize_archive_path(member.name, archive)
                     extracted = tf.extractfile(member)
                     if extracted is not None:
                         result[name] = extracted.read()
-            return result
+            return result, roots
     raise ValueError(f"Unsupported archive format: {archive}")
 
 
 def validate_archive(archive: Path) -> None:
     """Verify a packaged posthog-rs-ffi archive includes all required notices."""
-    entries = _read_archive_files(archive)
+    entries, roots = _read_archive_files(archive)
     if not entries:
         raise ValueError(f"Archive is empty: {archive}")
 
@@ -109,7 +117,6 @@ def validate_archive(archive: Path) -> None:
             f"{sorted(stray_top_level)}"
         )
 
-    roots = {name.split("/", 1)[0] for name in entries}
     if len(roots) != 1:
         raise ValueError(f"Expected a single archive root directory, found: {sorted(roots)}")
     prefix = next(iter(roots)) + "/"
