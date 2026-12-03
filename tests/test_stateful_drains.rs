@@ -187,7 +187,8 @@ fn async_drains_from_delivery_callback_defer_without_waiting() {
     use std::sync::{Mutex, Weak};
     let server = MockServer::start();
     let rejected = server.mock(|when, then| {
-        when.method(POST).is_true(batch_has_event(&["rejected"]));
+        when.method(POST)
+            .is_true(batch_has_event(&["deferred-rejected"]));
         then.status(400);
     });
     let slot = Arc::new(Mutex::new(Weak::<Client>::new()));
@@ -205,7 +206,7 @@ fn async_drains_from_delivery_callback_defer_without_waiting() {
     });
     let client = Arc::new(Client::init_blocking(setup));
     *slot.lock().unwrap() = Arc::downgrade(&client);
-    client.capture("rejected");
+    client.capture("deferred-rejected");
     futures::executor::block_on(client.flush());
     let (flush, shutdown) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(flush.delivery, DeliveryOutcome::Deferred);
@@ -251,7 +252,8 @@ fn cancelled_and_concurrent_shutdown_waiters_await_delivery_body_without_blockin
     use std::task::{Context, Poll};
     let server = MockServer::start();
     let rejected = server.mock(|when, then| {
-        when.method(POST).is_true(batch_has_event(&["rejected"]));
+        when.method(POST)
+            .is_true(batch_has_event(&["waited-rejected"]));
         then.status(400);
     });
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -271,7 +273,7 @@ fn cancelled_and_concurrent_shutdown_waiters_await_delivery_body_without_blockin
             .unwrap();
     });
     let client = Arc::new(Client::init_blocking(setup));
-    client.capture("rejected");
+    client.capture("waited-rejected");
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let caller_client = client.clone();
     let (polled_tx, polled_rx) = mpsc::channel();
