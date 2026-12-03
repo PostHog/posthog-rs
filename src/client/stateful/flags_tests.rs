@@ -574,6 +574,7 @@ fn partial_merge_preserves_record_provenance_through_a_restart() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn failures_retain_cache_and_completion_records_error_for_the_request() {
     let server = Server::new(vec![
         (503, json!({})),
@@ -1062,6 +1063,7 @@ fn preload_uses_restored_targeting_after_identified_bootstrap_reconciliation() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn preload_failure_reports_without_disabling_the_ready_client() {
     let server = Server::new(vec![(503, json!({}))]);
     let mut config = preload_config(&server.host);

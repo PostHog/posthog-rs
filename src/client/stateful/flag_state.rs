@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Snapshot;
-use crate::client::transport::flags::{LoadError, LoadedFlags};
+#[allow(deprecated)]
+use crate::client::transport::flags::LoadError;
+use crate::client::transport::flags::LoadedFlags;
 use crate::feature_flag_evaluations::EvaluatedFlagRecord;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,6 +28,7 @@ pub(super) struct FlagLoadState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(deprecated)]
 pub(super) struct FlagCompletion {
     pub(super) context: Arc<FlagContext>,
     pub(super) revision: u64,

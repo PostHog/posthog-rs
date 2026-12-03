@@ -1,5 +1,11 @@
 # posthog-rs-ffi
 
+## 0.2.8 — 2026-12-03
+
+### Patch changes
+
+- Updated dependencies: posthog@1.15.2
+
 ## 0.2.7 — 2026-12-02
 
 ### Patch changes
