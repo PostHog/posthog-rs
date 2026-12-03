@@ -11,7 +11,7 @@ mod scope;
 mod tool_scope;
 mod virtual_call;
 
-pub(crate) use finish::{complete_call, end_call, CallEnd};
+pub(crate) use finish::{complete_call, end_call, is_round, CallEnd};
 pub(crate) use listing::{emit_initialized, emit_tools_listed};
 pub(crate) use prepare::{prepare_call, CallRequest, PreparedCall, ToolExistence};
 pub(crate) use scope::RequestScope;

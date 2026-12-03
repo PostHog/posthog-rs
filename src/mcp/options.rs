@@ -99,8 +99,8 @@ pub struct McpOptions {
     pub(crate) capture_parameters: bool,
     /// Send the call's result as `$mcp_response`, successful calls included,
     /// and what an `input_required` round asks for as `$mcp_input_requests`
-    /// (default: `true`). Without it, a round still says what kind of input
-    /// each request asks for.
+    /// (default: `true`). Without it, a round still says what kind of input it
+    /// asks for.
     pub(crate) capture_responses: bool,
     /// Modifies or drops each MCP event after redaction and size bounds.
     /// Dropping a `$mcp_tool_call` also drops its `$exception`. A panic drops

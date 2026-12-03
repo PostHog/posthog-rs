@@ -103,20 +103,25 @@
 //! requests and the choices made in the round before it. Both events carry the
 //! call's arguments as `$mcp_parameters`.
 //!
-//! Requests are redacted like `$mcp_response`. A request's `message` also has
+//! Only a question to the user keeps what it asks. Any other request, such as
+//! sampling, keeps only its `method`, because it is a prompt built from the
+//! conversation.
+//!
+//! Questions are redacted like `$mcp_response`. A question's `message` also has
 //! emails, phone numbers, card numbers, IP addresses and social security numbers
 //! removed, because servers often write the user's details into the question,
 //! and is cut to 2,048 characters. Values a form comes pre-filled with (`default`
 //! in `requestedSchema`) are dropped. An answer keeps only its `action`
 //! (`accept`, `decline` or `cancel`), never what the user typed, and
 //! `requestState` is never read. With [`McpOptionsBuilder::capture_responses`]
-//! off, each request keeps only its `method` and an elicitation's `mode`.
+//! off, a question keeps only its `method` and `mode`.
 //!
 //! A client on an earlier revision cannot receive a round, so its call is a
 //! failed `$mcp_tool_call` with `$mcp_error_type: "input_required"`.
 //!
 //! With the manual API, pass each request's `inputResponses` as received, and
-//! finish a round with [`StartedToolCall::input_required`]:
+//! finish a round with [`StartedToolCall::input_required`]. A round is not a
+//! result to [`StartedToolCall::complete`] a call with:
 //!
 //! ```no_run
 //! # use posthog::mcp::{McpAnalytics, ToolCallRequest};

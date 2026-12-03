@@ -14,8 +14,8 @@ use rmcp::{ErrorData as McpError, ServerHandler};
 use super::request::RequestFacts;
 use super::Instrumented;
 use crate::mcp::call::{
-    answer_virtual_call, complete_call, end_call, prepare_call, CallEnd, CallRequest, PreparedCall,
-    ToolExistence,
+    answer_virtual_call, complete_call, end_call, is_round, prepare_call, CallEnd, CallRequest,
+    PreparedCall, ToolExistence,
 };
 use crate::mcp::capture::{Failure, InputChoices};
 use crate::mcp::tools::catalog::ToolFacts;
@@ -90,6 +90,10 @@ impl<H: ServerHandler> Instrumented<H> {
     ) -> Result<CallToolResponse, McpError> {
         let core = &self.analytics.core;
         match outcome {
+            Ok(CallToolResponse::Complete(result)) if modern_protocol && is_round(&result) => {
+                end_call(core, call, CallEnd::InputRequired(None));
+                Ok(CallToolResponse::Complete(result))
+            }
             Ok(CallToolResponse::Complete(result)) => Ok(CallToolResponse::Complete(
                 complete_call(core, call, result),
             )),
@@ -98,7 +102,7 @@ impl<H: ServerHandler> Instrumented<H> {
                 Ok(CallToolResponse::InputRequired(round))
             }
             Ok(other) => {
-                end_call(core, call, CallEnd::Task);
+                end_call(core, call, CallEnd::Unrecorded);
                 Ok(other)
             }
             Err(error) => {

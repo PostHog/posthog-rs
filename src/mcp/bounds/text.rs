@@ -2,7 +2,8 @@
 //! a match that crosses the limit is still recognized whole.
 
 use crate::mcp::contract::limits::{REDACTION_SCAN_MARGIN, TRUNCATION_MARKER};
-use crate::mcp::privacy::{is_binary, TextPass, BINARY_PLACEHOLDER};
+use crate::mcp::contract::REDACTED;
+use crate::mcp::privacy::{is_binary, may_open_credential, TextPass, BINARY_PLACEHOLDER};
 
 /// Keeps the start of `text`, marker included, within `limit` characters.
 pub(crate) fn truncate(text: &str, limit: usize) -> String {
@@ -41,13 +42,31 @@ pub(crate) fn bounded_text(text: &str, limit: usize, pass: TextPass) -> String {
     mark_cut(&kept, limit)
 }
 
-/// Redacts all of `text` and only then cuts it, for text that is short in
-/// practice, where no cut may split a match however long it is.
-pub(crate) fn redacted_whole(text: &str, limit: usize, pass: TextPass) -> String {
-    if is_binary(text) {
-        return truncate(BINARY_PLACEHOLDER, limit);
+/// Like [`bounded_text`], at the same bounded cost, but a word the scan never
+/// saw the end of is redacted when it may open a credential that only its end
+/// gives away, such as the `@` after a long password in a URL.
+pub(crate) fn bounded_text_strict(text: &str, limit: usize, pass: TextPass) -> String {
+    match unfinished_credential(text, limit) {
+        Some(start) if !is_binary(text) => {
+            let redacted = pass.apply(&text[..start]) + REDACTED;
+            mark_cut(&redacted, limit)
+        }
+        _ => bounded_text(text, limit, pass),
     }
-    truncate(&pass.apply(text), limit)
+}
+
+/// Where the word running past the end of the scan starts, when it starts
+/// within `limit` and may open a credential.
+fn unfinished_credential(text: &str, limit: usize) -> Option<usize> {
+    let scanned = prefix(text, limit + REDACTION_SCAN_MARGIN);
+    let runs_on = text[scanned.len()..].starts_with(|next: char| !next.is_whitespace());
+    let start = scanned
+        .char_indices()
+        .rev()
+        .find(|(_, character)| character.is_whitespace())
+        .map_or(0, |(space, character)| space + character.len_utf8());
+    let kept = start < prefix(text, limit).len();
+    (runs_on && kept && may_open_credential(&scanned[start..])).then_some(start)
 }
 
 fn common_prefix(left: &str, right: &str) -> String {

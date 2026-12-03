@@ -29,23 +29,22 @@ pub(crate) fn bounded_payload(value: &Value, pass: TextPass) -> Value {
     bound(value, MAX_PAYLOAD_DEPTH, pass, &mut budget)
 }
 
-/// An object whose keys are names someone chose, not fields, such as a round's
-/// requests: one named `password` holds no password, so its value is bounded
-/// rather than redacted whole. `finish` gets each bounded value and the one it
-/// came from.
-pub(crate) fn bounded_named_values(
+/// The values of an object whose keys are names, already bounded, such as a
+/// round's requests. A name says nothing about its value, so one called
+/// `password` does not redact it. `finish` gets each bounded value and the one
+/// it came from.
+pub(crate) fn bounded_values(
     values: &Map<String, Value>,
     pass: TextPass,
     finish: impl Fn(&mut Value, &Value),
 ) -> Value {
     let mut budget = MAX_EVENT_BYTES;
-    let mut bounded = KeptEntries::default();
-    for (name, value) in values {
-        let mut bounded_value = bound(value, MAX_PAYLOAD_DEPTH - 1, pass, &mut budget);
-        finish(&mut bounded_value, value);
-        bounded.insert(name, bounded_key(name, pass), bounded_value);
-    }
-    Value::Object(bounded.entries)
+    let bounded = values.iter().map(|(name, value)| {
+        let mut bounded = bound(value, MAX_PAYLOAD_DEPTH - 1, pass, &mut budget);
+        finish(&mut bounded, value);
+        (name.clone(), bounded)
+    });
+    Value::Object(bounded.collect())
 }
 
 /// Borrowed object entries, each bounded as `bounded_payload` bounds an

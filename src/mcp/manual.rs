@@ -32,8 +32,8 @@ use serde::Serialize;
 
 use super::analytics::{Core, McpAnalytics};
 use super::call::{
-    complete_call, end_call, prepare_call, CallEnd, CallRequest, PreparedCall, RequestScope,
-    ToolExistence,
+    complete_call, end_call, is_round, prepare_call, CallEnd, CallRequest, PreparedCall,
+    RequestScope, ToolExistence,
 };
 use super::capture::{ClientIdentity, Failure, InputChoices, ServerIdentity};
 use super::session::TransportSession;
@@ -296,11 +296,25 @@ impl StartedToolCall {
 
     /// Sends the call's events and returns the result to deliver, which
     /// carries the conversation handle when it is new.
+    ///
+    /// A result whose `result_type` says it asks for input is not a tool call:
+    /// finish that with [`input_required`](Self::input_required). Passed here,
+    /// it logs one warning per [`McpAnalytics`] and sends nothing, or, when
+    /// `is_error` is set, the failed call without the result.
     pub fn complete(self, result: CallToolResult) -> CallToolResult {
-        match self.call {
-            Some(call) => complete_call(&self.core, call, result),
-            None => result,
+        let Some(call) = self.call else {
+            return result;
+        };
+        if !is_round(&result) {
+            return complete_call(&self.core, call, result);
         }
+        self.core.warn_round_completed();
+        let end = match result.is_error {
+            Some(true) => CallEnd::Failed(Failure::reported(String::new())),
+            _ => CallEnd::Unrecorded,
+        };
+        end_call(&self.core, call, end);
+        result
     }
 
     pub fn fail(self, error: ToolCallError) {
@@ -375,5 +389,37 @@ fn scope(request: &ToolCallRequest) -> RequestScope<'_> {
         timestamp: Utc::now() - elapsed,
         started,
         event_options: Some(&request.event_options),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::ResultType;
+
+    use super::*;
+    use crate::client::tests::with_logs;
+    use crate::mcp::McpOptions;
+    use crate::ClientOptionsBuilder;
+
+    #[tokio::test]
+    async fn a_round_completed_as_a_call_warns_once_per_client() {
+        let options = ClientOptionsBuilder::default().build().unwrap();
+        let client = Arc::new(crate::client(options).await);
+        let complete = |analytics: &McpAnalytics, is_error| {
+            let mut round = CallToolResult::default();
+            round.result_type = Some(ResultType::INPUT_REQUIRED);
+            round.is_error = is_error;
+            let call = analytics.start_tool_call(ToolCallRequest::new("deploy", None));
+            call.complete(round);
+        };
+        for _client in 0..2 {
+            let analytics = McpAnalytics::new(client.clone(), McpOptions::default());
+            let (_, logs) = with_logs(|| {
+                complete(&analytics, None);
+                complete(&analytics.clone(), Some(true));
+                complete(&analytics, Some(false));
+            });
+            assert_eq!(logs.matches("StartedToolCall::input_required").count(), 1);
+        }
     }
 }

@@ -13,7 +13,7 @@ use posthog::mcp::{
 };
 use posthog::RequestContext;
 use rmcp::model::{
-    CallToolResult, ContentBlock, InputRequiredResult, InputResponses, JsonObject, Tool,
+    CallToolResult, ContentBlock, InputRequiredResult, InputResponses, JsonObject, ResultType, Tool,
 };
 use rmcp::ServerHandler;
 use serde_json::{json, Value};
@@ -235,6 +235,53 @@ async fn a_manual_failure_carries_the_choice_before_it() {
         property(&call, "$mcp_input_responses"),
         &json!({ "confirm": { "action": "accept" } })
     );
+}
+
+/// A round labeled by hand as a tool's result, which `rmcp`'s own types keep
+/// apart.
+fn round_as_result(is_error: Option<bool>) -> CallToolResult {
+    let mut result = CallToolResult::success(vec![ContentBlock::text("opaque-state for Ada")]);
+    result.result_type = Some(ResultType::INPUT_REQUIRED);
+    result.is_error = is_error;
+    result
+}
+
+#[tokio::test]
+async fn a_round_completed_as_a_call_sends_nothing() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+
+    for is_error in [None, Some(false)] {
+        let round = round_as_result(is_error);
+        let delivered = analytics
+            .start_tool_call(invoice_call(&json!({})).input_responses(accepted()))
+            .complete(round.clone());
+        assert_eq!(delivered, round, "the result is delivered as given");
+    }
+
+    assert!(recorder.events().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_round_completed_as_a_failed_call_is_sent_without_the_round() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+
+    analytics
+        .start_tool_call(invoice_call(&json!({})).input_responses(accepted()))
+        .complete(round_as_result(Some(true)));
+
+    let call = recorder.sent_properties("$mcp_tool_call").await;
+    assert_eq!(call["$mcp_is_error"], true);
+    assert!(call.get("$mcp_response").is_none(), "{:#}", call);
+    assert_eq!(
+        call["$mcp_input_responses"],
+        json!({ "confirm": { "action": "accept" } })
+    );
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    for never_sent in ["opaque-state", "Ada", "$mcp_input_required"] {
+        assert!(!sent.contains(never_sent), "{}", never_sent);
+    }
 }
 
 #[tokio::test]

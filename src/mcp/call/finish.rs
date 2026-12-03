@@ -2,7 +2,7 @@
 
 use std::convert::TryFrom;
 
-use rmcp::model::{CallToolResult, ContentBlock, InputRequests};
+use rmcp::model::{CallToolResult, ContentBlock, InputRequests, ResultType};
 use serde_json::Value;
 
 use super::handle_delivery::deliver_handle;
@@ -33,8 +33,9 @@ pub(crate) enum CallEnd<'a> {
     /// A round asking the client for more input; the retry completes the call.
     /// It asks for none when it only carries the server's state.
     InputRequired(Option<&'a InputRequests>),
-    /// A task handle, which is never a successful call.
-    Task,
+    /// Nothing to send: a task handle, which is never a successful call, or a
+    /// round passed off as a result.
+    Unrecorded,
     /// An error the handler raised.
     Failed(Failure),
     /// The call named a tool the server does not have.
@@ -75,6 +76,13 @@ pub(crate) fn complete_call(
     delivered
 }
 
+/// Whether a result is labeled as a round, which only a hand-set `result_type`
+/// can do: `rmcp` gives rounds a type of their own.
+pub(crate) fn is_round(result: &CallToolResult) -> bool {
+    let result_type = result.result_type.as_ref();
+    result_type.is_some_and(ResultType::is_input_required)
+}
+
 /// Sends the events of a call that ended without a result.
 pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd<'_>) {
     let duration_ms = elapsed_ms(&call);
@@ -88,7 +96,7 @@ pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd<'_>) {
         CallEnd::InputRequired(requests) => {
             vec![input_required_event(core, &call, duration_ms, requests)]
         }
-        CallEnd::Task => Vec::new(),
+        CallEnd::Unrecorded => Vec::new(),
         CallEnd::Failed(failure) => failure_events(core, &call, duration_ms, &failure, None),
         CallEnd::UnknownTool => vec![unknown_tool_event(&call)],
     });
@@ -172,7 +180,7 @@ fn input_required_event(
     let asked = AskedInput::of(requests);
     event.set(key::TOOL_NAME, tool_name(call));
     event.set(key::DURATION_MS, duration_ms);
-    event.set(key::INPUT_REQUEST_METHODS, asked.methods());
+    event.set(key::INPUT_REQUEST_METHODS, asked.methods().to_vec());
     event.set(
         key::INPUT_REQUESTS,
         asked.captured(core.options.capture_responses),

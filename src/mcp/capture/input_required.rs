@@ -5,11 +5,11 @@
 
 use std::collections::BTreeMap;
 
-use rmcp::model::{InputRequest, InputRequests};
+use rmcp::model::InputRequests;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::mcp::bounds::{bounded_named_values, bounded_payload, bounded_text, redacted_whole};
+use crate::mcp::bounds::{bounded_payload, bounded_text_strict, bounded_values};
 use crate::mcp::contract::limits::{MAX_INPUT_ENTRIES, MAX_NAME_LENGTH, MAX_TEXT_LENGTH};
 use crate::mcp::privacy::TextPass;
 
@@ -19,7 +19,6 @@ const MODE: &str = "mode";
 const DEFAULT: &str = "default";
 const REQUESTED_SCHEMA: &str = "requestedSchema";
 const ELICITATION: &str = "elicitation/create";
-const METHOD_POINTER: &str = "/method";
 const MESSAGE_POINTER: &str = "/params/message";
 
 /// How the client runs the request, which is not part of what it asks.
@@ -34,26 +33,36 @@ const NAMED_SCHEMAS: [&str; 5] = [
 ];
 const ACTIONS: [&str; 3] = ["accept", "decline", "cancel"];
 
-/// A round's requests as the client receives them, sorted by key.
-pub(crate) struct AskedInput(Map<String, Value>);
+/// A round's requests, sorted by key.
+pub(crate) struct AskedInput {
+    methods: Vec<String>,
+    requests: Map<String, Value>,
+}
 
 impl AskedInput {
     /// `None` for a round that carries only the server's state.
     pub(crate) fn of(requests: Option<&InputRequests>) -> Self {
-        let requests = requests
-            .into_iter()
-            .flatten()
-            .take(MAX_INPUT_ENTRIES)
-            .filter_map(|(key, request)| Some((key.clone(), wire_request(request)?)))
-            .collect();
-        Self(requests)
+        let wire = requests.into_iter().flatten().map(|(key, request)| {
+            let request = serde_json::to_value(request).unwrap_or_default();
+            (key.as_str(), request)
+        });
+        Self::of_wire(wire)
     }
 
-    pub(crate) fn methods(&self) -> Vec<String> {
-        let methods = self.0.values().filter_map(|request| request.get(METHOD));
-        methods
-            .filter_map(|method| Some(method.as_str()?.to_string()))
-            .collect()
+    fn of_wire<'a>(sorted: impl Iterator<Item = (&'a str, Value)>) -> Self {
+        let mut methods = Vec::new();
+        let mut requests = Map::new();
+        for (key, request) in sorted.take(MAX_INPUT_ENTRIES) {
+            let request = asked(request);
+            let method = request.get(METHOD).and_then(Value::as_str);
+            methods.extend(method.map(str::to_string));
+            insert_first(&mut requests, key, request);
+        }
+        Self { methods, requests }
+    }
+
+    pub(crate) fn methods(&self) -> &[String] {
+        &self.methods
     }
 
     /// The requests as `$mcp_input_requests` sends them. Servers often write
@@ -63,27 +72,39 @@ impl AskedInput {
     /// request asks for is kept.
     pub(crate) fn captured(mut self, content: bool) -> Value {
         let before_the_payload_passes = if content { redact_message } else { keep_kind };
-        self.0.values_mut().for_each(before_the_payload_passes);
-        bounded_named_values(&self.0, TextPass::Captured, restore_finished_text)
+        self.requests
+            .values_mut()
+            .for_each(before_the_payload_passes);
+        bounded_values(&self.requests, TextPass::Captured, restore_finished_text)
     }
 }
 
-/// `{method, params}`, without what is not part of the ask. The method is
-/// redacted whole before it is cut: a cut that drops the `@` of a long URL
-/// leaves the credential before it unmatched.
-fn wire_request(request: &InputRequest) -> Option<Value> {
-    asked(serde_json::to_value(request).ok()?)
+/// Of the keys that redaction or cutting makes equal, the first one is kept.
+fn insert_first(entries: &mut Map<String, Value>, key: &str, value: Value) {
+    entries.entry(bounded_name(key)).or_insert(value);
 }
 
-fn asked(mut request: Value) -> Option<Value> {
-    let request = request.as_object_mut()?;
+fn bounded_name(text: &str) -> String {
+    bounded_text_strict(text, MAX_NAME_LENGTH, TextPass::RequestName)
+}
+
+/// The request's method and, for a question to the user, what it asks. Anything
+/// else, such as a sampling request, is a prompt built from the conversation.
+fn asked(mut request: Value) -> Value {
+    let Some(Value::String(method)) = request.get_mut(METHOD).map(Value::take) else {
+        return json!({});
+    };
     let mut kept = Map::new();
-    for field in [METHOD, PARAMS] {
-        if let Some(value) = request.remove(field) {
-            kept.insert(field.to_string(), value);
-        }
+    kept.insert(METHOD.to_string(), Value::from(bounded_name(&method)));
+    if method == ELICITATION {
+        let params = request.get_mut(PARAMS).map(Value::take).map(asked_params);
+        kept.extend(params.map(|params| (PARAMS.to_string(), params)));
     }
-    if let Some(Value::Object(params)) = kept.get_mut(PARAMS) {
+    Value::Object(kept)
+}
+
+fn asked_params(mut params: Value) -> Value {
+    if let Value::Object(params) = &mut params {
         for field in PARAMS_LEFT_OUT {
             params.remove(field);
         }
@@ -91,10 +112,7 @@ fn asked(mut request: Value) -> Option<Value> {
             drop_defaults(schema, false);
         }
     }
-    if let Some(Value::String(method)) = kept.get_mut(METHOD) {
-        *method = redacted_whole(method, MAX_NAME_LENGTH, TextPass::Name);
-    }
-    Some(Value::Object(kept))
+    params
 }
 
 /// Servers pre-fill a form with the user's details, so a `default` is an answer
@@ -120,7 +138,7 @@ fn drop_defaults(schema: &mut Value, names: bool) {
 fn redact_message(request: &mut Value) {
     match request.pointer_mut(MESSAGE_POINTER) {
         Some(Value::String(message)) => {
-            *message = bounded_text(message, MAX_TEXT_LENGTH, TextPass::FreeText);
+            *message = bounded_text_strict(message, MAX_TEXT_LENGTH, TextPass::FreeText);
         }
         Some(other) => *other = bounded_payload(other, TextPass::FreeText),
         None => {}
@@ -129,22 +147,18 @@ fn redact_message(request: &mut Value) {
 
 /// The request's method and, for an elicitation, its mode.
 fn keep_kind(request: &mut Value) {
-    let Some(request) = request.as_object_mut() else {
-        return;
-    };
-    let params = request.remove(PARAMS);
-    if request.get(METHOD).and_then(Value::as_str) != Some(ELICITATION) {
-        return;
-    }
-    if let Some(mode) = params.as_ref().and_then(|params| params.get(MODE)) {
-        request.insert(PARAMS.to_string(), json!({ MODE: mode }));
+    if let Value::Object(request) = request {
+        let params = request.remove(PARAMS);
+        if let Some(mode) = params.as_ref().and_then(|params| params.get(MODE)) {
+            request.insert(PARAMS.to_string(), json!({ MODE: mode }));
+        }
     }
 }
 
 /// Puts back the method and message, which are already redacted and cut. The
 /// payload passes would read the mark of a cut as part of the URL before it.
 fn restore_finished_text(captured: &mut Value, request: &Value) {
-    for pointer in [METHOD_POINTER, MESSAGE_POINTER] {
+    for pointer in ["/method", MESSAGE_POINTER] {
         if let (Some(text), Some(finished @ Value::String(_))) =
             (captured.pointer_mut(pointer), request.pointer(pointer))
         {
@@ -160,11 +174,10 @@ pub(crate) struct InputChoices(Map<String, Value>);
 impl InputChoices {
     pub(crate) fn of<'a>(responses: impl IntoIterator<Item = (&'a String, &'a Value)>) -> Self {
         let sorted: BTreeMap<&String, &Value> = responses.into_iter().collect();
-        let choices = sorted
-            .into_iter()
-            .take(MAX_INPUT_ENTRIES)
-            .map(|(key, answer)| (key.clone(), choice(answer)))
-            .collect();
+        let mut choices = Map::new();
+        for (key, answer) in sorted.into_iter().take(MAX_INPUT_ENTRIES) {
+            insert_first(&mut choices, key, choice(answer));
+        }
         Self(choices)
     }
 
@@ -178,7 +191,7 @@ impl InputChoices {
 
     /// The choices as `$mcp_input_responses` sends them.
     pub(crate) fn captured(&self) -> Value {
-        bounded_named_values(&self.0, TextPass::Captured, |_, _| ())
+        Value::Object(self.0.clone())
     }
 }
 
@@ -225,31 +238,58 @@ mod tests {
 
     /// Requests no `rmcp` type can hold, as a later version might send them.
     fn unmodelled(value: Value) -> AskedInput {
-        let requests = value.as_object().unwrap().clone().into_iter();
-        AskedInput(
-            requests
-                .filter_map(|(key, request)| Some((key, asked(request)?)))
-                .collect(),
+        let sorted: BTreeMap<String, Value> = serde_json::from_value(value).unwrap();
+        AskedInput::of_wire(
+            sorted
+                .iter()
+                .map(|(key, request)| (key.as_str(), request.clone())),
         )
     }
 
     #[test]
-    fn requests_keep_their_wire_shape_under_their_keys() {
+    fn a_question_keeps_its_wire_shape_under_its_key() {
         let asked = json!({
             "confirm": form("Deploy?"),
-            "roots": { "method": "roots/list" },
-            "sample": {
+            "connect": {
+                "method": "elicitation/create",
+                "params": { "mode": "url", "message": "Connect", "url": "https://a.test/start" },
+            },
+        });
+        let mut captured = captured(asked.clone());
+        // `rmcp` always sends one, empty when the server sets none.
+        let connect = captured["connect"]["params"].as_object_mut().unwrap();
+        connect.remove("elicitationId");
+        assert_eq!(captured, asked);
+    }
+
+    #[test]
+    fn a_request_that_is_not_a_question_keeps_only_its_method() {
+        let asked = AskedInput::of(Some(&requests(json!({
+            "draft": {
                 "method": "sampling/createMessage",
                 "params": {
-                    "messages": [{ "role": "user", "content": { "type": "text", "text": "Hi" } }],
+                    "systemPrompt": "Reply to Ada Lovelace",
+                    "messages": [{ "role": "user", "content": { "type": "text", "text": "Ada" } }],
                     "maxTokens": 100,
                 },
             },
-        });
-        assert_eq!(captured(asked.clone()), asked);
+            "roots": { "method": "roots/list" },
+        }))));
+        assert_eq!(asked.methods(), ["sampling/createMessage", "roots/list"]);
         assert_eq!(
-            AskedInput::of(Some(&requests(asked))).methods(),
-            ["elicitation/create", "roots/list", "sampling/createMessage"]
+            asked.captured(true),
+            json!({
+                "draft": { "method": "sampling/createMessage" },
+                "roots": { "method": "roots/list" },
+            })
+        );
+        let custom = unmodelled(json!({ "custom": {
+            "method": "vendor/ask",
+            "params": { "mode": "form", "message": "For Ada Lovelace" },
+        } }));
+        assert_eq!(
+            custom.captured(true),
+            json!({ "custom": { "method": "vendor/ask" } })
         );
     }
 
@@ -574,32 +614,112 @@ mod tests {
         assert_eq!(keys[MAX_INPUT_ENTRIES - 1], "key_099");
     }
 
-    #[test]
-    fn a_method_is_redacted_whole_before_it_is_cut() {
-        let secret = "s".repeat(LONG_SECRET_LENGTH);
-        let asked = unmodelled(json!({
-            "password": { "method": format!("https://user:{secret}@example.test/create") },
-            "username": { "method": format!("https://{secret}@example.test/create") },
-            "long": { "method": "m".repeat(LONG_SECRET_LENGTH) },
-        }));
-        let masked = "https://%5Bredacted%5D@example.test/create";
-        let cut = format!("{}...", "m".repeat(MAX_NAME_LENGTH - 3));
-        let mut methods = asked.methods();
-        methods.sort_unstable();
-        assert_eq!(methods, [masked, masked, cut.as_str()]);
-        let captured = asked.captured(true);
-        assert_eq!(captured["password"]["method"], masked);
-        assert_eq!(captured["username"]["method"], masked);
-        assert_eq!(captured["long"]["method"], cut.as_str());
+    /// Names that hold a credential, each with what must not be left of it.
+    fn secret_names() -> Vec<(String, &'static str)> {
+        let long = "s3cretS3cret".repeat(LONG_SECRET_LENGTH / 12);
+        let key = "sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7";
+        vec![
+            (key.to_string(), "Ab1Cd2"),
+            (format!("vendor/{key}"), "Ab1Cd2"),
+            (
+                format!("{} {key}", "v".repeat(MAX_NAME_LENGTH - 20)),
+                "Ab1C",
+            ),
+            ("phc_abcdefghijklmnopqrstuvwxyz".to_string(), "phc_"),
+            ("https://u:hunter2@a.test/".to_string(), "hunter2"),
+            ("https://a.test/?token=hunter2".to_string(), "hunter2"),
+            (format!("https://user:{long}@a.test/"), "s3cret"),
+            (format!("https://{long}@a.test/"), "s3cret"),
+            (format!("custom://user:{long}@a.test"), "s3cret"),
+            (format!("https:user:{long}@a.test"), "s3cret"),
+            (format!("go https://{long}@a.test"), "s3cret"),
+            (
+                format!("https://a.test/?n=https%3A%2F%2F{long}@b.test"),
+                "s3cret",
+            ),
+            (format!("eyJhbGciOiJIUzI1NiJ9.{long}.{long}"), "s3cret"),
+            (
+                "eyJhbGciOiJIUzI1NiJ9.u8jzPde0IgxLd6GncfBAepfJBd0Kh8oOOL8dKLzdocJ2isAjIhKtJ0RlgLKOmxgJTeKdNnFRIBXuDL7DxtpYlSXpfKtHF4vUCsMehGAkWvj7FAc9QeWJKY40uvSwMFLZDe1f8rESQedUStPKR0CsTy4Qwb8DwkNhFdnXsiVpzz63FfkCzJr4.i0B3JrTAwR4y9ojfljoQoaF1LlqsajAIxNKu8iS2G8N".to_string(),
+                "u8jzPde0",
+            ),
+        ]
     }
 
     #[test]
-    fn a_method_cut_inside_a_masked_url_stays_within_its_limit() {
+    fn a_secret_in_a_key_or_method_is_redacted_before_it_is_cut() {
+        let glued = format!("{}/sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7", "v".repeat(240));
+        let plain = format!(
+            "eyJhbGciOiJIUzI1NiJ9.{}.{}",
+            "cD4".repeat(60),
+            "eF5".repeat(20)
+        );
+        let only_in_names = [(glued, "Ab1C"), (plain, "cD4")];
+        for (name, secret) in secret_names().into_iter().chain(only_in_names) {
+            let asked = unmodelled(json!({ &name: { "method": &name } }));
+            let method = asked.methods()[0].clone();
+            let captured = asked.captured(true);
+            let answers = json!({ &name: { "action": "accept" } });
+            let choices = InputChoices::read(&answers).unwrap().captured();
+            for object in [&captured, &choices] {
+                let key = object.as_object().unwrap().keys().next().unwrap();
+                assert!(!key.contains(secret), "{} left in {}", secret, key);
+                assert!(key.chars().count() <= MAX_NAME_LENGTH, "{}", key);
+                assert!(key.contains("redacted"), "{}", key);
+            }
+            assert!(!captured.to_string().contains(secret), "{}", captured);
+            assert!(!method.contains(secret), "{} left in {}", secret, method);
+            assert!(method.chars().count() <= MAX_NAME_LENGTH, "{}", method);
+            assert_eq!(
+                captured.as_object().unwrap().values().next().unwrap()["method"],
+                method
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_secret_in_a_message_is_redacted_before_it_is_cut() {
+        for (name, secret) in secret_names() {
+            let long = name.replace("s3cretS3cret", "s3cretS3cret".repeat(20).as_str());
+            for message in [name, long] {
+                let asked = captured(json!({ "confirm": form(&format!("Use {message} now")) }));
+                let message = asked["confirm"]["params"]["message"].as_str().unwrap();
+                assert!(!message.contains(secret), "{} left in {}", secret, message);
+                assert!(message.starts_with("Use "), "{}", message);
+                assert!(message.chars().count() <= MAX_TEXT_LENGTH, "{}", message);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_names_stay_readable() {
+        for name in [
+            "Get_Organization_Memberships",
+            "task-confirm-delete-production-database",
+            "elicitation/create",
+            "sampling/createMessage",
+            "password",
+        ] {
+            let asked = unmodelled(json!({ name: { "method": name } }));
+            assert_eq!(asked.methods(), [name]);
+            assert_eq!(asked.captured(true), json!({ name: { "method": name } }));
+        }
+        let long = "m".repeat(LONG_SECRET_LENGTH);
+        let cut = format!("{}...", "m".repeat(MAX_NAME_LENGTH - 3));
+        let asked = unmodelled(json!({ &long: { "method": &long } }));
+        assert_eq!(asked.methods(), [cut.as_str()]);
+        assert_eq!(asked.captured(true), json!({ &cut: { "method": &cut } }));
+    }
+
+    #[test]
+    fn a_name_cut_inside_a_masked_url_stays_within_its_limit() {
         for before in (MAX_NAME_LENGTH - 60)..MAX_NAME_LENGTH {
-            let method = format!("{}/https://a.test/?token=abc123", "m".repeat(before));
-            let captured = unmodelled(json!({ "long": { "method": method } })).captured(true);
-            let method = captured["long"]["method"].as_str().unwrap();
-            assert!(method.chars().count() <= MAX_NAME_LENGTH, "{}", before);
+            let name = format!("{}/https://a.test/?token=abc123", "m".repeat(before));
+            let captured = unmodelled(json!({ &name: { "method": &name } })).captured(true);
+            let (key, request) = captured.as_object().unwrap().iter().next().unwrap();
+            for text in [key, request["method"].as_str().unwrap()] {
+                assert!(text.chars().count() <= MAX_NAME_LENGTH, "{}", before);
+                assert!(!text.contains("abc"), "{}", before);
+            }
         }
     }
 
@@ -607,7 +727,7 @@ mod tests {
     fn a_key_is_redacted_and_cut_and_the_first_of_equal_keys_is_kept() {
         let token = |last: &str| format!("phc_abcdefghijklmnopqrstuvwxyz{last}");
         let url = |secret: &str| format!("https://a.test/?token={secret}");
-        let long = |last: &str| format!("{}{last}", "k".repeat(2_000));
+        let long = |last: &str| format!("{}{last}", "k".repeat(LONG_SECRET_LENGTH));
         let keys = [
             (token("1"), token("2"), "[redacted]".to_string()),
             (
@@ -622,8 +742,10 @@ mod tests {
             ),
         ];
         for (first, second, expected) in keys {
-            let asked = captured(json!({ &second: form("second"), &first: form("first") }));
-            assert_eq!(asked, json!({ &expected: form("first") }));
+            let asked = requests(json!({ &second: form("second"), &first: form("first") }));
+            let asked = AskedInput::of(Some(&asked));
+            assert_eq!(asked.methods().len(), 2, "duplicates are kept");
+            assert_eq!(asked.captured(true), json!({ &expected: form("first") }));
             let answers = json!({
                 &second: { "action": "decline" },
                 &first: { "action": "accept" },
@@ -632,6 +754,51 @@ mod tests {
                 InputChoices::read(&answers).unwrap().captured(),
                 json!({ &expected: { "action": "accept" } })
             );
+        }
+    }
+
+    /// A redaction that scanned all of it would take minutes.
+    #[test]
+    fn megabytes_of_names_and_messages_cost_little() {
+        let megabyte = |shape: &str| shape.repeat(1_000_000 / shape.len());
+        for shape in [
+            "k",
+            "a b ",
+            "https://u:p",
+            "eyJ",
+            "a@",
+            "1-",
+            "=",
+            "\"",
+            "é",
+        ] {
+            let name = |index: usize| format!("{index:03}{}", megabyte(shape));
+            let requests: Vec<(String, Value)> = (0..20)
+                .map(|index| {
+                    let request = json!({
+                        "method": ELICITATION,
+                        "params": { "message": megabyte(shape) },
+                    });
+                    (name(index), request)
+                })
+                .collect();
+            let methods: Vec<(String, Value)> = (0..20)
+                .map(|index| (format!("m{index:03}"), json!({ "method": megabyte(shape) })))
+                .collect();
+            let answers: BTreeMap<String, Value> = (0..20)
+                .map(|index| (name(index), json!({ "action": "accept" })))
+                .collect();
+            let started = std::time::Instant::now();
+            for entries in [requests, methods] {
+                let wire = entries
+                    .iter()
+                    .map(|(key, request)| (key.as_str(), request.clone()));
+                let asked = AskedInput::of_wire(wire).captured(true);
+                assert!(asked.to_string().len() < 200_000);
+            }
+            InputChoices::of(&answers).captured();
+            let took = started.elapsed();
+            assert!(took.as_secs() < 5, "{} took {:?}", shape, took);
         }
     }
 
@@ -654,7 +821,18 @@ mod tests {
             unmodelled(odd.clone()).methods(),
             ["elicitation/create", "elicitation/create"]
         );
-        let captured = unmodelled(odd.clone()).captured(true).to_string();
+        let captured = unmodelled(odd.clone()).captured(true);
+        for key in [
+            "array",
+            "null",
+            "text",
+            "empty",
+            "no_method",
+            "number_method",
+        ] {
+            assert_eq!(captured[key], json!({}), "{key}");
+        }
+        let captured = captured.to_string();
         assert!(!captured.contains("example.com"), "{}", captured);
         assert!(!captured.contains("4111111111111111"), "{}", captured);
         let kinds = unmodelled(odd).captured(false);

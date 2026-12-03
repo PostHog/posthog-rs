@@ -134,7 +134,10 @@ impl<'a> SizedProperties<'a> {
     }
 
     fn replace_strings(&mut self, key: &str, cap: usize) {
-        self.edit(key, |value| truncate_strings(value, cap));
+        match key {
+            INPUT_REQUESTS => self.edit(key, |requests| truncate_params(requests, cap)),
+            _ => self.edit(key, |value| truncate_strings(value, cap)),
+        }
     }
 
     fn edit(&mut self, key: &str, change: impl FnOnce(&mut Value)) {
@@ -188,6 +191,16 @@ fn truncate_strings(value: &mut Value, cap: usize) {
             .values_mut()
             .for_each(|nested| truncate_strings(nested, cap)),
         _ => {}
+    }
+}
+
+/// Leaves each request's method whole.
+fn truncate_params(requests: &mut Value, cap: usize) {
+    if let Value::Object(requests) = requests {
+        let params = requests
+            .values_mut()
+            .filter_map(|request| request.get_mut("params"));
+        params.for_each(|params| truncate_strings(params, cap));
     }
 }
 
@@ -331,6 +344,21 @@ mod tests {
         }
         assert_eq!(map[INPUT_REQUEST_METHODS], json!(methods));
         assert_eq!(map[CLIENT_NAME], "agent");
+    }
+
+    #[test]
+    fn a_rounds_methods_stay_whole_however_small_its_params_get() {
+        let method = "m".repeat(256);
+        let map = fitted_round(json!({
+            INPUT_REQUESTS: { "confirm": {
+                "method": method,
+                "params": { "fields": vec!["f".repeat(2_000); 600] },
+            } },
+        }));
+        let request = &map[INPUT_REQUESTS]["confirm"];
+        assert_eq!(request["method"], method.as_str());
+        let field = request["params"]["fields"][0].as_str().unwrap();
+        assert_eq!(field.len(), SHRINK_CAPS[3]);
     }
 
     #[test]

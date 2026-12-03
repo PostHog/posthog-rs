@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InputRequests, InputRequiredResult, InputResponses, JsonObject, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    PaginatedRequestParams, ResultType, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler};
@@ -157,6 +157,8 @@ fn standard_tools() -> Vec<Tool> {
         simple("delete_project"),
         simple("connect"),
         simple("sign_in"),
+        simple("summarize_chat"),
+        simple("mislabeled"),
         simple("explode"),
     ]
 }
@@ -204,6 +206,17 @@ fn next_round(tool: &str, responses: Option<&InputResponses>) -> Option<InputReq
             ("type_name", confirmation("Type its name")),
         ],
         "sign_in" => vec![("password", confirmation("Confirm your sign-in"))],
+        "summarize_chat" => {
+            let request = json!({
+                "method": "sampling/createMessage",
+                "params": {
+                    "systemPrompt": "Reply to Ada Lovelace",
+                    "messages": [],
+                    "maxTokens": 100,
+                },
+            });
+            vec![("draft", request)]
+        }
         "connect" => {
             let request = json!({
                 "method": "elicitation/create",
@@ -308,6 +321,11 @@ impl ServerHandler for TestServer {
                 .into()
             }
             "deploy" => text("deployed").into(),
+            "mislabeled" => {
+                let mut result = text("opaque-state for Ada");
+                result.result_type = Some(ResultType::INPUT_REQUIRED);
+                result.into()
+            }
             "explode" => panic!("index out of bounds"),
             _ => text("Found 3 results").into(),
         };

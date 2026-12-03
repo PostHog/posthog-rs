@@ -344,6 +344,42 @@ async fn a_question_named_like_a_secret_still_records_the_choice() {
 }
 
 #[tokio::test]
+async fn a_request_that_is_not_a_question_keeps_only_its_method() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let round = modern_call(&http, "summarize_chat", json!({})).await;
+    let received = &round.body["result"]["inputRequests"]["draft"];
+    assert_eq!(received["params"]["systemPrompt"], "Reply to Ada Lovelace");
+
+    let asked = recorder.only("$mcp_input_required").await;
+    assert_eq!(
+        property(&asked, "$mcp_input_requests"),
+        &json!({ "draft": { "method": "sampling/createMessage" } })
+    );
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    assert!(!sent.contains("Ada Lovelace"));
+}
+
+#[tokio::test]
+async fn a_result_labeled_as_a_round_is_a_round() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let round = modern_call(&http, "mislabeled", json!({})).await;
+    assert_eq!(round.body["result"]["resultType"], "input_required");
+    assert_eq!(result_texts(&round), ["opaque-state for Ada"]);
+
+    let asked = recorder.only("$mcp_input_required").await;
+    assert_eq!(property(&asked, "$mcp_input_requests"), &json!({}));
+    assert_eq!(property(&asked, "$mcp_input_request_methods"), &json!([]));
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    for never_sent in ["opaque-state", "$mcp_tool_call"] {
+        assert!(!sent.contains(never_sent), "{}", never_sent);
+    }
+}
+
+#[tokio::test]
 async fn a_retry_that_fails_records_the_choice_on_the_failed_call() {
     let recorder = Recorder::new().await;
     let http = stateless(&recorder, TestServer::new());

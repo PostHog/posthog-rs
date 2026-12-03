@@ -1,4 +1,5 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -33,6 +34,7 @@ pub(crate) struct Core {
     pub(crate) injection: ArgumentInjection,
     pub(crate) catalog: ToolCatalog,
     delivery: Delivery,
+    warned_round_completed: AtomicBool,
 }
 
 impl McpAnalytics {
@@ -44,6 +46,7 @@ impl McpAnalytics {
             injection,
             catalog: ToolCatalog::default(),
             delivery,
+            warned_round_completed: AtomicBool::new(false),
         };
         Self {
             core: Arc::new(core),
@@ -86,6 +89,14 @@ impl Core {
         let outcome = catch_unwind(AssertUnwindSafe(|| self.delivery.send(build())));
         if outcome.is_err() {
             tracing::warn!("PostHog MCP analytics failed to build an event; dropped it");
+        }
+    }
+
+    pub(crate) fn warn_round_completed(&self) {
+        if !self.warned_round_completed.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "StartedToolCall::complete received a result that asks the user for input, which is not a tool call, so it was not captured. Use StartedToolCall::input_required for it instead."
+            );
         }
     }
 
