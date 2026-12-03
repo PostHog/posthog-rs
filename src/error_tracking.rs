@@ -523,6 +523,7 @@ where
 pub(crate) struct CaptureBoundary {
     pub exception_type: String,
     pub mechanism_type: &'static str,
+    pub handled: bool,
     pub source: &'static str,
     pub stack: BoundaryStack,
 }
@@ -789,6 +790,7 @@ impl Exception {
         let item = &mut self.items[0];
         item.exception_type = simple_type_name(&boundary.exception_type);
         item.mechanism.mechanism_type = boundary.mechanism_type.to_string();
+        item.mechanism.handled = boundary.handled;
         if !capture_stacktrace {
             return boundary.source;
         }

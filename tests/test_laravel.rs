@@ -234,6 +234,34 @@ fn configure_with(server: &MockServer, provider: PostHogServiceProvider) -> Appl
                     ChargeCard.dispatch().await?;
                     Ok("ok")
                 });
+                route.get("/reported", async || -> &'static str {
+                    laravel::report(laravel::Error::new(500, PaymentFailed));
+                    "ok"
+                });
+                route.get(
+                    "/background",
+                    async |posthog: Inject<Client>| -> laravel::Result<&'static str> {
+                        let posthog = posthog.clone();
+                        laravel::task::background(posthog::laravel::with_context(async move {
+                            let context = RequestContext::current().unwrap_or_default();
+                            posthog.capture(context.event("background work"));
+                            Ok(())
+                        }))?;
+                        Ok("ok")
+                    },
+                );
+                route.get("/stream", async |posthog: Inject<Client>| {
+                    let posthog = posthog.clone();
+                    laravel::http::Streamed::channel(move |sender| async move {
+                        posthog::laravel::with_context(async {
+                            let context = RequestContext::current().unwrap_or_default();
+                            posthog.capture(context.event("streamed chunk"));
+                        })
+                        .await;
+                        sender.send("chunk").await?;
+                        Ok(())
+                    })
+                });
                 route.get(
                     "/spawn",
                     async |posthog: Inject<Client>| -> laravel::Result<&'static str> {
@@ -368,8 +396,8 @@ async fn failures_are_captured_with_the_request_context() {
     let exception = &properties["$exception_list"][0];
     assert_eq!(exception["type"], "test_laravel::PaymentFailed");
     assert_eq!(exception["value"], "the payment provider is down");
-    assert_eq!(exception["mechanism"]["type"], "generic");
-    assert_eq!(exception["mechanism"]["handled"], true);
+    assert_eq!(exception["mechanism"]["type"], "middleware");
+    assert_eq!(exception["mechanism"]["handled"], false);
     let frame = &exception["stacktrace"]["frames"][0];
     assert!(frame["filename"]
         .as_str()
@@ -434,7 +462,7 @@ async fn panics_are_captured() {
     let exception = &events[0]["properties"]["$exception_list"][0];
     assert_eq!(exception["type"], "laravel::errors::panic::Panic");
     assert_eq!(exception["mechanism"]["type"], "panic");
-    assert_eq!(exception["mechanism"]["handled"], true);
+    assert_eq!(exception["mechanism"]["handled"], false);
     let frames = exception["stacktrace"]["frames"]
         .as_array()
         .expect("the panic has a stack trace");
@@ -667,6 +695,7 @@ async fn a_job_that_fails_on_a_worker_is_captured_once_as_a_task_failure() {
     let entry = &properties["$exception_list"][0];
     assert_eq!(entry["type"], "test_laravel::PaymentFailed");
     assert_eq!(entry["mechanism"]["type"], "task");
+    assert_eq!(entry["mechanism"]["handled"], false);
 }
 
 #[laravel::test]
@@ -841,4 +870,56 @@ async fn posthog_test_sends_one_event_only_when_asked() {
         .as_str()
         .unwrap()
         .starts_with("posthog-test-"));
+}
+
+#[laravel::test]
+async fn a_reported_error_is_captured_as_handled() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server).create();
+
+    app.get("/reported")
+        .header("X-PostHog-Distinct-Id", "visitor")
+        .await
+        .assert_ok();
+    flush(&app).await;
+
+    let events = captured.events();
+    assert_eq!(events.len(), 1, "{events:#?}");
+    let exception = &events[0]["properties"]["$exception_list"][0];
+    assert_eq!(events[0]["distinct_id"], "visitor");
+    assert_eq!(exception["mechanism"]["type"], "generic");
+    assert_eq!(exception["mechanism"]["handled"], true);
+}
+
+#[laravel::test]
+async fn background_tasks_and_streamed_bodies_keep_the_request_context() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server).create();
+
+    for path in ["/background", "/stream"] {
+        app.get(path)
+            .header("X-PostHog-Distinct-Id", "visitor")
+            .header("X-PostHog-Session-Id", "session")
+            .await
+            .assert_ok();
+    }
+    app.scope(async || {}).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    flush(&app).await;
+
+    let events = captured.events();
+    for (name, path) in [
+        ("background work", "/background"),
+        ("streamed chunk", "/stream"),
+    ] {
+        let event = events
+            .iter()
+            .find(|event| event["event"] == name)
+            .unwrap_or_else(|| panic!("no {:?} event in {:#?}", name, events));
+        assert_eq!(event["distinct_id"], "visitor");
+        assert_eq!(event["session_id"], "session");
+        assert_eq!(event["properties"]["$request_path"], path);
+    }
 }

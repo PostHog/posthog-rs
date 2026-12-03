@@ -201,6 +201,8 @@ curl -H "X-PostHog-Distinct-Id: visitor" -H "X-PostHog-Session-Id: session" http
 curl http://127.0.0.1:8000/fail; curl http://127.0.0.1:8000/panic; curl http://127.0.0.1:8000/missing
 ```
 
+`GET /users/{user}` captures an event whose `$request_path` is the pattern `/users/{user}`, `GET /spawn` captures one from a spawned task in the request's context, and `GET /flag` reads the `new-checkout` flag from PostHog for the logged-in user when `FEATURE_STORE=posthog`.
+
 `POST /login/{id}` logs in a user, whose ID then wins over the header on later requests with the same cookies. Set `POSTHOG_TRACING_HEADERS`, `POSTHOG_CAPTURE_EXCEPTIONS`, or `POSTHOG_ENABLED` to `false` to turn each part off. Stop the server with Ctrl-C to flush the queued events.
 
 ### 8. Transactional Email

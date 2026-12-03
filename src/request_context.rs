@@ -227,6 +227,12 @@ impl RequestContext {
         }
     }
 
+    /// Runs `run` inside this context, for code that can't await.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn sync_scope<R>(self, run: impl FnOnce() -> R) -> R {
+        CURRENT.sync_scope(self, run)
+    }
+
     /// Context exists only while the future is polled, including error and cancellation paths.
     #[cfg(feature = "async-client")]
     pub async fn scope<F: std::future::Future>(self, future: F) -> F::Output {

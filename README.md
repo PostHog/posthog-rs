@@ -254,9 +254,10 @@ by default because the server can't see an opt-out that posthog-js keeps in loca
 storage.
 
 The middleware also keeps the context in Laravel's hidden context, which Laravel
-copies into queued jobs, `laravel::task::spawn`, and background tasks. Those run in
-a task of their own, so start their work with `posthog::laravel::with_context` to
-use the context of the request that dispatched them:
+copies into queued jobs, `laravel::task::spawn`, `laravel::task::background`,
+and the producers of `Streamed::channel` bodies. Those run in a task of their
+own, so start their work with `posthog::laravel::with_context` to use the
+context of the request that dispatched them:
 
 ```rust,ignore
 #[job]
@@ -288,10 +289,17 @@ SDK's own `capture_panics`, a panic is captured once. Errors that `with_errors` 
 `dont_report` aren't captured either. Failures reported outside the application,
 such as in a task spawned without Laravel's context, are only logged by Laravel.
 
+A failure that escapes a request's code, so Laravel renders it as the `5xx`
+response, is unhandled, as the PHP and Python integrations report a failure
+that reaches the framework's handler: its mechanism is `middleware`, or `panic`
+for a panic, with `handled: false`. A failure the code reports with
+`laravel::report` and carries on from is handled, with mechanism `generic`.
+
 A queued job that fails for good on a worker is captured once, from Laravel's
 `JobFailed` event, with the context of the request that dispatched it, mechanism
-`task`, and `$exception_source` set to `laravel.queue_job`. A job on the `sync`
-connection runs inline, so its error reaches the handler that dispatched it.
+`task`, `handled: false`, and `$exception_source` set to `laravel.queue_job`. A
+job on the `sync` connection runs inline, so its error reaches the handler that
+dispatched it.
 
 With the `laravel-opentelemetry` feature and Laravel's `opentelemetry` feature
 exporting traces, exceptions carry the active span's `$trace_id` and `$span_id`.

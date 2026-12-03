@@ -300,19 +300,106 @@ async fn flush(client: Inject<Client>) {
     client.flush().await;
 }
 
-fn capture_failure(client: &Client, error: &laravel::Error) {
+fn capture_failure(client: &Arc<Client>, error: &laravel::Error) {
     // A job that fails for good was captured from `JobFailed` just before.
     if take_job_failure(error) {
         return;
     }
-    send_failure(client, error, boundary(error, EXCEPTION_SOURCE, "generic"));
+    let Some(boundary) = boundary(error, EXCEPTION_SOURCE, "generic", true) else {
+        return;
+    };
+    let mut failure = Some(Failure {
+        client: Arc::clone(client),
+        error: error.clone(),
+        context: RequestContext::current(),
+        boundary,
+    });
+    let deferred = REQUEST_FAILURES
+        .try_with(|failures| {
+            if let Some(failure) = failure.take() {
+                failures
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(failure);
+            }
+        })
+        .is_ok();
+    if !deferred {
+        if let Some(failure) = failure {
+            failure.send();
+        }
+    }
+}
+
+/// A failure reported during a request, held until the response shows whether
+/// it escaped the request's code.
+struct Failure {
+    client: Arc<Client>,
+    error: laravel::Error,
+    context: Option<RequestContext>,
+    boundary: CaptureBoundary,
+}
+
+impl Failure {
+    fn send(self) {
+        let Self {
+            client,
+            error,
+            context,
+            boundary,
+        } = self;
+        let send = || send_failure(&client, &error, Some(boundary));
+        match context {
+            Some(context) => context.sync_scope(send),
+            None => send(),
+        }
+    }
+}
+
+type Failures = Arc<Mutex<Vec<Failure>>>;
+
+tokio::task_local! {
+    /// The failures reported during the current request, before its response.
+    static REQUEST_FAILURES: Failures;
+}
+
+/// Runs a request, then captures the failures reported during it. Laravel's
+/// error handler reports the error it renders as a `5xx` response last, so
+/// that failure escaped the application's code, as the PHP and Python
+/// integrations treat a failure that reaches the framework's handler, and is
+/// unhandled. Failures that code reported with `laravel::report` and carried
+/// on from are handled.
+async fn capture_request_failures(
+    response: impl std::future::Future<Output = Response>,
+) -> Response {
+    let failures = Failures::default();
+    let response = REQUEST_FAILURES
+        .scope(Arc::clone(&failures), response)
+        .await;
+    let mut failures = std::mem::take(
+        &mut *failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    if response.status().is_server_error() {
+        if let Some(rendered) = failures.last_mut() {
+            rendered.boundary.handled = false;
+            if rendered.boundary.mechanism_type == "generic" {
+                rendered.boundary.mechanism_type = "middleware";
+            }
+        }
+    }
+    for failure in failures {
+        failure.send();
+    }
+    response
 }
 
 /// Captures a job that failed for good, as `JobFailed` reports it, in the
 /// PostHog context the job was dispatched with.
 async fn capture_job_failure(client: Arc<Client>, failed: Event<JobFailed>) {
     let error = failed.error.clone();
-    let boundary = boundary(&error, JOB_EXCEPTION_SOURCE, "task");
+    let boundary = boundary(&error, JOB_EXCEPTION_SOURCE, "task", false);
     remember_job_failure(&error);
     context::scoped(async { send_failure(&client, &error, boundary) }).await;
 }
@@ -353,6 +440,7 @@ fn boundary(
     error: &laravel::Error,
     source: &'static str,
     mechanism_type: &'static str,
+    handled: bool,
 ) -> Option<CaptureBoundary> {
     let exception_type = error.type_name();
     if exception_type == PANIC_TYPE {
@@ -365,6 +453,7 @@ fn boundary(
         return Some(CaptureBoundary {
             exception_type: exception_type.to_string(),
             mechanism_type: "panic",
+            handled,
             source,
             stack: take_panic_stack(&error.to_string())
                 .map_or(BoundaryStack::None, BoundaryStack::Recorded),
@@ -373,6 +462,7 @@ fn boundary(
     Some(CaptureBoundary {
         exception_type: exception_type.to_string(),
         mechanism_type,
+        handled,
         source,
         stack: error.location().map_or(BoundaryStack::None, |location| {
             BoundaryStack::Location(location.file().to_string(), location.line())
@@ -550,7 +640,9 @@ impl Middleware for PostHogMiddleware {
         }
         request.extensions_mut().insert(context.clone());
         context::remember(&context);
-        Ok(context.scope(next.run(request)).await)
+        Ok(context
+            .scope(capture_request_failures(next.run(request)))
+            .await)
     }
 }
 
