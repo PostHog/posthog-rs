@@ -158,11 +158,40 @@ fn missing_or_relative_os_location_does_not_guess_a_directory() {
 
 #[test]
 fn platform_default_matches_the_os_local_data_directory_without_creating_it() {
-    let actual = Persistence::Automatic.path("scope", dirs::data_local_dir);
-    match dirs::data_local_dir().filter(|path| path.is_absolute()) {
+    let actual = Persistence::Automatic.path("scope", data_local_dir);
+    match data_local_dir().filter(|path| path.is_absolute()) {
         Some(root) => assert_eq!(actual.unwrap(), Some(root.join("posthog").join("scope"))),
         None => assert_eq!(actual.unwrap_err().kind(), io::ErrorKind::NotFound),
     }
+}
+
+#[test]
+fn unix_data_local_dir_resolvers_match_platform_conventions() {
+    let home = PathBuf::from("/home/tester");
+    assert_eq!(
+        resolve_apple_data_local_dir(Some(home.clone())),
+        Some(PathBuf::from("/home/tester/Library/Application Support"))
+    );
+    assert_eq!(resolve_apple_data_local_dir(None), None);
+
+    #[cfg(unix)]
+    assert_eq!(
+        resolve_xdg_data_local_dir(Some(std::ffi::OsString::from("/var/lib/xdg")), || {
+            panic!("home_dir should not be queried when XDG_DATA_HOME is absolute")
+        }),
+        Some(PathBuf::from("/var/lib/xdg"))
+    );
+    assert_eq!(
+        resolve_xdg_data_local_dir(Some(std::ffi::OsString::from("relative/xdg")), || {
+            Some(home.clone())
+        }),
+        Some(PathBuf::from("/home/tester/.local/share"))
+    );
+    assert_eq!(
+        resolve_xdg_data_local_dir(Some(std::ffi::OsString::new()), || Some(home)),
+        Some(PathBuf::from("/home/tester/.local/share"))
+    );
+    assert_eq!(resolve_xdg_data_local_dir(None, || None), None);
 }
 
 #[test]
