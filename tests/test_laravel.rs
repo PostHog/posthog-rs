@@ -1,6 +1,7 @@
 #![cfg(feature = "laravel")]
 
 use std::collections::VecDeque;
+use std::future::IntoFuture;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -181,7 +182,7 @@ fn with_queue(builder: ApplicationBuilder) -> ApplicationBuilder {
 }
 
 fn configure(server: &MockServer) -> ApplicationBuilder {
-    configure_with(server, PostHogServiceProvider)
+    configure_with(server, PostHogServiceProvider::new())
 }
 
 fn configure_with(server: &MockServer, provider: PostHogServiceProvider) -> ApplicationBuilder {
@@ -237,6 +238,11 @@ fn configure_with(server: &MockServer, provider: PostHogServiceProvider) -> Appl
                 route.get("/reported", async || -> &'static str {
                     laravel::report(laravel::Error::new(500, PaymentFailed));
                     "ok"
+                });
+                route.get("/report-then-hang", async || -> &'static str {
+                    laravel::report(laravel::Error::new(500, PaymentFailed));
+                    std::future::pending::<()>().await;
+                    "never"
                 });
                 route.get(
                     "/background",
@@ -833,7 +839,24 @@ async fn the_posthog_feature_store_reads_the_users_flags() {
         );
     })
     .await;
-    assert!(flags.calls() >= 1);
+    // One evaluation serves every check, and the lookup by name, in the scope.
+    assert_eq!(flags.calls(), 1);
+
+    app.scope(async || {
+        let user = User { id: 42 };
+        assert!(user.features().active(new_checkout).await.unwrap());
+        // User 7 has no mocked `/flags`, so its evaluation fails instead of
+        // reading user 42's.
+        let other = User { id: 7 };
+        assert!(other.features().active(new_checkout).await.is_err());
+    })
+    .await;
+    // A new scope evaluates again, and another user is evaluated separately.
+    assert_eq!(
+        flags.calls(),
+        2,
+        "only user 42's /flags requests match the mock"
+    );
 }
 
 #[laravel::test]
@@ -922,4 +945,26 @@ async fn background_tasks_and_streamed_bodies_keep_the_request_context() {
         assert_eq!(event["session_id"], "session");
         assert_eq!(event["properties"]["$request_path"], path);
     }
+}
+
+#[laravel::test]
+async fn a_failure_reported_before_the_request_is_cancelled_is_still_captured() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server).create();
+
+    let request = app
+        .get("/report-then-hang")
+        .header("X-PostHog-Distinct-Id", "visitor")
+        .into_future();
+    // The client gives up, so the request's future is dropped mid-flight.
+    assert!(tokio::time::timeout(Duration::from_millis(200), request)
+        .await
+        .is_err());
+    flush(&app).await;
+
+    let events = captured.events();
+    assert_eq!(events.len(), 1, "{events:#?}");
+    assert_eq!(events[0]["event"], "$exception");
+    assert_eq!(events[0]["distinct_id"], "visitor");
 }

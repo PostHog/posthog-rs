@@ -148,7 +148,7 @@ mod app {
     pub fn main() -> ExitCode {
         Application::configure()
             .with_providers(|providers| {
-                providers.add(PostHogServiceProvider);
+                providers.add(PostHogServiceProvider::new());
             })
             .with_auth(|auth, _| {
                 auth.session::<Users>();

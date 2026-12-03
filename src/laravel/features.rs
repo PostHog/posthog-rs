@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use laravel::context::Context;
+
 use laravel::feature::{FeatureStore, ScopeKey, StoredValues};
 
-use crate::{Client, EvaluateFlagsOptions, FlagValue};
+use crate::{Client, EvaluateFlagsOptions, FeatureFlagEvaluations, FlagValue};
 
 /// The `FEATURE_STORE` name that selects [`PostHogFeatureStore`].
 pub const FEATURE_STORE: &str = "posthog";
@@ -20,6 +22,9 @@ pub const FEATURE_STORE: &str = "posthog";
 /// string, which a rich value such as an enum decodes. A flag that PostHog
 /// doesn't return is resolved by its `#[flag]` function and isn't stored.
 ///
+/// A request evaluates each user's flags once, with one `/flags` request, and
+/// every check in the request reads that evaluation.
+///
 /// PostHog's flags are read-only here: updating, forgetting, or purging a
 /// feature logs a warning and changes nothing. Change flags in PostHog. Flags
 /// that only PostHog defines are available by name through
@@ -33,31 +38,44 @@ impl PostHogFeatureStore {
         Self { client }
     }
 
-    /// The flags of the scope's PostHog identity, limited to `keys` when set.
-    /// Reading a flag's value sends its `$feature_flag_called` event.
+    /// The flags of the scope's PostHog identity, evaluated once per request
+    /// and identity: Laravel checks features one at a time, and each
+    /// evaluation is a `/flags` request. Reading a flag's value sends its
+    /// `$feature_flag_called` event.
     async fn flags(
         &self,
         scope: &ScopeKey,
-        keys: Option<Vec<String>>,
-    ) -> laravel::Result<Option<crate::FeatureFlagEvaluations>> {
+    ) -> laravel::Result<Option<Arc<FeatureFlagEvaluations>>> {
         let Some(distinct_id) = distinct_id(scope) else {
             return Ok(None);
         };
-        let options = EvaluateFlagsOptions {
-            flag_keys: keys,
-            ..EvaluateFlagsOptions::default()
-        };
-        let mut context = super::context::recall().unwrap_or_default();
-        context.distinct_id = Some(distinct_id.to_string());
-        let flags = self
-            .client
-            .evaluate_flags_with_context(&context, options)
-            .await
-            .map_err(|error| {
-                laravel::Error::msg(format!("PostHog couldn't evaluate feature flags: {error}"))
-            })?;
-        Ok(Some(flags))
+        let distinct_id = distinct_id.to_string();
+        if Context::current().is_none() {
+            return evaluate(&self.client, distinct_id).await.map(Some);
+        }
+        // `once_for` closures can't capture, so the client is resolved inside.
+        laravel::once_for(distinct_id, async |distinct_id| {
+            let client = laravel::resolve::<Client>().await?;
+            evaluate(&client, distinct_id).await
+        })
+        .await
+        .map(Some)
     }
+}
+
+async fn evaluate(
+    client: &Client,
+    distinct_id: String,
+) -> laravel::Result<Arc<FeatureFlagEvaluations>> {
+    let mut context = super::context::recall().unwrap_or_default();
+    context.distinct_id = Some(distinct_id);
+    let flags = client
+        .evaluate_flags_with_context(&context, EvaluateFlagsOptions::default())
+        .await
+        .map_err(|error| {
+            laravel::Error::msg(format!("PostHog couldn't evaluate feature flags: {error}"))
+        })?;
+    Ok(Arc::new(flags))
 }
 
 /// The PostHog distinct ID in a user's scope key, `Kind|id`. Laravel's guest
@@ -88,13 +106,9 @@ impl FeatureStore for PostHogFeatureStore {
         features: &[&str],
         scopes: &[ScopeKey],
     ) -> laravel::Result<StoredValues> {
-        let keys: Vec<String> = features
-            .iter()
-            .map(|feature| (*feature).to_string())
-            .collect();
         let mut values = HashMap::new();
         for scope in scopes {
-            let Some(flags) = self.flags(scope, Some(keys.clone())).await? else {
+            let Some(flags) = self.flags(scope).await? else {
                 continue;
             };
             for feature in features {
@@ -138,7 +152,7 @@ impl FeatureStore for PostHogFeatureStore {
 
     async fn defined_for(&self, scope: &ScopeKey) -> laravel::Result<Vec<String>> {
         Ok(self
-            .flags(scope, None)
+            .flags(scope)
             .await?
             .map(|flags| flags.keys())
             .unwrap_or_default())

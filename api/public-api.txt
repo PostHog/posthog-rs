@@ -67,7 +67,6 @@ pub async fn posthog::laravel::PostHogServiceProvider::boot(&self, &laravel::con
 pub fn posthog::laravel::PostHogServiceProvider::config(&self, &mut laravel::config::Config, &laravel::config::env::Env)
 pub fn posthog::laravel::PostHogServiceProvider::register(&self, &mut laravel::container::registrar::Registrar)
 pub const posthog::laravel::FEATURE_STORE: &str
-pub const posthog::laravel::PostHogServiceProvider: posthog::laravel::PostHogServiceProvider
 pub async fn posthog::laravel::with_context<F: core::future::future::Future>(F) -> <F as core::future::future::Future>::Output
 pub type posthog::laravel::GroupResolver = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&laravel::http::request::Request) -> std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String> + core::marker::Send + core::marker::Sync)>
 pub mod posthog::mcp

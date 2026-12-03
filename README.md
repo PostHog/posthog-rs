@@ -184,7 +184,7 @@ use posthog::laravel::{IdentifyUser, PostHogServiceProvider};
 
 Application::configure()
     .with_providers(|providers| {
-        providers.add(PostHogServiceProvider);
+        providers.add(PostHogServiceProvider::new());
     })
     .with_middleware(|middleware, _| {
         middleware.web(|web| {
@@ -209,7 +209,7 @@ change through `config.section_mut::<PostHogConfig>()`:
 | `POSTHOG_TRACING_HEADERS` | `true` | Whether to read `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id`. |
 | `POSTHOG_COOKIE_FALLBACK` | `false` | Whether to read the posthog-js cookie when a request has neither tracing header. |
 | `POSTHOG_SESSION_IDLE_TIMEOUT` | `1800` | Seconds a cookie session may be idle, clamped to 60 through 36000. |
-| `POSTHOG_CAPTURE_IP` | `true` | Whether to add the request's `$ip`. |
+| `POSTHOG_CAPTURE_IP` | `true` | Whether to add the request's `$ip`. See the note below. |
 | `POSTHOG_CAPTURE_EXCEPTIONS` | `true` | Whether to capture the failures Laravel reports. |
 | `POSTHOG_CAPTURE_REQUESTS` | `false` | Whether to capture a `laravel_request` event per matched request. |
 | `POSTHOG_CAPTURE_JOBS` | `false` | Whether to capture a `laravel_job` event per finished queued job. |
@@ -244,6 +244,11 @@ async fn checkout(posthog: Inject<Client>) -> &'static str {
     "ok"
 }
 ```
+
+`POSTHOG_CAPTURE_IP=false` only stops the SDK from sending the visitor's address.
+PostHog still records the address its ingestion request came from, which is your
+server's. To keep no IP addresses, turn on **Discard client IP data** in the
+project's IP data capture settings. IP addresses can be personal data.
 
 With `POSTHOG_COOKIE_FALLBACK=true`, a request with neither tracing header takes its
 identity and live session from the project's posthog-js cookie, `ph_<token>_posthog`.
@@ -348,7 +353,7 @@ let posthog = PostHogFake::new();
 let app = Application::configure()
     .for_testing(env!("CARGO_MANIFEST_DIR"))
     .with_providers(|providers| {
-        providers.add(PostHogServiceProvider);
+        providers.add(PostHogServiceProvider::new());
     })
     .with_services({
         let posthog = posthog.clone();

@@ -4,7 +4,7 @@
 //!
 //! ```no_run
 //! laravel::Application::configure().with_providers(|providers| {
-//!     providers.add(posthog::laravel::PostHogServiceProvider);
+//!     providers.add(posthog::laravel::PostHogServiceProvider::new());
 //! });
 //! ```
 //!
@@ -170,10 +170,6 @@ impl fmt::Debug for PostHogServiceProvider {
             .finish()
     }
 }
-
-/// Keeps `providers.add(PostHogServiceProvider)` working, as for a unit struct.
-#[allow(non_upper_case_globals)]
-pub const PostHogServiceProvider: PostHogServiceProvider = PostHogServiceProvider::new();
 
 impl PostHogServiceProvider {
     pub const fn new() -> Self {
@@ -372,27 +368,46 @@ tokio::task_local! {
 async fn capture_request_failures(
     response: impl std::future::Future<Output = Response>,
 ) -> Response {
-    let failures = Failures::default();
+    let pending = PendingFailures::default();
     let response = REQUEST_FAILURES
-        .scope(Arc::clone(&failures), response)
+        .scope(Arc::clone(&pending.0), response)
         .await;
-    let mut failures = std::mem::take(
-        &mut *failures
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    );
-    if response.status().is_server_error() {
-        if let Some(rendered) = failures.last_mut() {
-            rendered.boundary.handled = false;
-            if rendered.boundary.mechanism_type == "generic" {
-                rendered.boundary.mechanism_type = "middleware";
+    pending.send(response.status().is_server_error());
+    response
+}
+
+/// The failures of a request that haven't been sent yet. A request that is
+/// dropped before its response, such as when the client disconnects, sends
+/// them when it drops: no response escaped, so they stay handled.
+#[derive(Default)]
+struct PendingFailures(Failures);
+
+impl PendingFailures {
+    fn send(&self, server_error: bool) {
+        let mut failures = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        if server_error {
+            if let Some(rendered) = failures.last_mut() {
+                rendered.boundary.handled = false;
+                if rendered.boundary.mechanism_type == "generic" {
+                    rendered.boundary.mechanism_type = "middleware";
+                }
             }
         }
+        for failure in failures {
+            failure.send();
+        }
     }
-    for failure in failures {
-        failure.send();
+}
+
+impl Drop for PendingFailures {
+    fn drop(&mut self) {
+        self.send(false);
     }
-    response
 }
 
 /// Captures a job that failed for good, as `JobFailed` reports it, in the
@@ -405,11 +420,18 @@ async fn capture_job_failure(client: Arc<Client>, failed: Event<JobFailed>) {
 }
 
 /// The failures `JobFailed` captured, which the error handler reports again
-/// right after, in the same task.
-static JOB_FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// right after. Each is kept alive here, so its address identifies it until
+/// it's taken.
+static JOB_FAILURES: Mutex<Vec<laravel::Error>> = Mutex::new(Vec::new());
 
-fn failure_key(error: &laravel::Error) -> String {
-    format!("{}|{error}", error.type_name())
+/// Whether `a` and `b` are clones of one error: clones share the error they
+/// wrap, so its root cause is at the same address. Two errors with the same
+/// type and message are still different failures.
+fn same_failure(a: &laravel::Error, b: &laravel::Error) -> bool {
+    match (a.chain().last(), b.chain().last()) {
+        (Some(a), Some(b)) => std::ptr::addr_eq(a, b),
+        _ => false,
+    }
 }
 
 fn remember_job_failure(error: &laravel::Error) {
@@ -417,19 +439,21 @@ fn remember_job_failure(error: &laravel::Error) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if failures.len() >= MAX_PANIC_STACKS {
-        failures.remove(0);
+        drop(failures.remove(0));
     }
-    failures.push(failure_key(error));
+    failures.push(error.clone());
 }
 
 fn take_job_failure(error: &laravel::Error) -> bool {
-    let key = failure_key(error);
     let mut failures = JOB_FAILURES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match failures.iter().position(|failure| *failure == key) {
+    match failures
+        .iter()
+        .position(|failure| same_failure(failure, error))
+    {
         Some(index) => {
-            failures.remove(index);
+            drop(failures.remove(index));
             true
         }
         None => false,
@@ -778,6 +802,33 @@ mod tests {
             location: location.map(|(file, line, column)| (file.to_string(), line, column)),
             stack: RecordedStack::empty(),
         }
+    }
+
+    #[test]
+    fn only_clones_of_one_job_failure_are_the_same_failure() {
+        #[derive(Debug)]
+        struct Failed;
+        impl fmt::Display for Failed {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("the job failed")
+            }
+        }
+        impl StdError for Failed {}
+
+        let failed = laravel::Error::new(500, Failed);
+        let same = failed.clone().context("while shipping");
+        let other = laravel::Error::new(500, Failed);
+
+        remember_job_failure(&failed);
+        assert!(
+            !take_job_failure(&other),
+            "an equal error isn't the same failure"
+        );
+        assert!(
+            take_job_failure(&same),
+            "a clone with context is the same failure"
+        );
+        assert!(!take_job_failure(&same), "a failure is taken once");
     }
 
     #[test]

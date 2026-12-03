@@ -22,7 +22,7 @@ use crate::Client;
 /// let app = Application::configure()
 ///     .for_testing(env!("CARGO_MANIFEST_DIR"))
 ///     .with_providers(|providers| {
-///         providers.add(PostHogServiceProvider);
+///         providers.add(PostHogServiceProvider::new());
 ///     })
 ///     .with_services({
 ///         let posthog = posthog.clone();

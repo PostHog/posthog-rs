@@ -358,6 +358,13 @@ jobs:
             command: >-
               cargo test --locked --features laravel-opentelemetry --test test_laravel
               && cargo test --locked --features laravel-opentelemetry --lib laravel::
+          # The laravel-rust requirement accepts every 0.1 beta, so test the newest one too.
+          - name: Unit test (laravel, newest 0.1)
+            cache-key: laravel-newest
+            command: >-
+              cargo update --package laravel-rust
+              && cargo test --features laravel-opentelemetry --test test_laravel
+              && cargo test --features laravel-opentelemetry --lib laravel::
           - name: E2E test
             cache-key: e2e
             command: cargo test --verbose --features e2e-test,tls --no-default-features
