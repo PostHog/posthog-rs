@@ -37,7 +37,6 @@ tokio = { version = "1", features = [
     "macros",
 ], optional = true }
 fs2 = { version = "0.4.3", optional = true }
-dirs = { version = "5", optional = true }
 flate2 = "1.0"
 brotli = "9.0"
 zstd = "0.14"
@@ -49,6 +48,15 @@ base64 = { version = "0.23", optional = true }
 jpeg-encoder = { version = "0.6.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = [
     "std",
+], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Com",
+    "Win32_UI_Shell",
 ], optional = true }
 
 [dev-dependencies]
@@ -85,7 +93,12 @@ default = ["async-client", "error-tracking", "tls"]
 e2e-test = []
 async-client = ["tokio"]
 test-harness = []
-stateful = ["dep:fs2", "dep:dirs", "serde_json/float_roundtrip"]
+stateful = [
+    "dep:fs2",
+    "dep:libc",
+    "dep:windows-sys",
+    "serde_json/float_roundtrip",
+]
 session-replay = ["stateful", "dep:jpeg-encoder", "dep:base64"]
 error-tracking = ["dep:backtrace", "dep:findshlibs"]
 tls = ["reqwest/rustls"]
