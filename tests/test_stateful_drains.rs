@@ -14,7 +14,7 @@ mod stateful_support;
 use posthog::stateful::{
     CaptureOutcome, Client, Config, DeliveryOutcome, Persistence, PersistenceOutcome,
 };
-use stateful_support::accept_all;
+use stateful_support::{accept_all, batch_has_event};
 
 fn config(server: &MockServer) -> Config {
     let mut config = Config::new("phc_test");
@@ -29,7 +29,7 @@ fn config(server: &MockServer) -> Config {
 fn blocking_shutdown_override_can_extend_the_configured_drain_budget() {
     let server = MockServer::start();
     let batch = server.mock(|when, then| {
-        when.method(POST);
+        when.method(POST).is_true(batch_has_event(&["queued"]));
         then.respond_with(accept_all);
     });
     let mut config = config(&server);
@@ -59,7 +59,7 @@ fn zero_shutdown_override_preserves_persisted_events_for_restart() {
         Directory(std::env::temp_dir().join(format!("posthog-drains-{}", uuid::Uuid::now_v7())));
     let server = MockServer::start();
     let mut rejected = server.mock(|when, then| {
-        when.method(POST);
+        when.method(POST).is_true(batch_has_event(&["persisted"]));
         then.status(400);
     });
     let (entered, waiting) = std::sync::mpsc::channel();
@@ -116,7 +116,7 @@ fn zero_shutdown_override_preserves_persisted_events_for_restart() {
     }
     fs2::FileExt::unlock(&lease).unwrap();
     let batch = server.mock(|when, then| {
-        when.method(POST);
+        when.method(POST).is_true(batch_has_event(&["persisted"]));
         then.respond_with(accept_all);
     });
     let records = || {
@@ -143,7 +143,8 @@ fn async_drains_are_runtime_independent_and_match_blocking_reports() {
     futures::executor::block_on(async {
         let server = MockServer::start();
         let batch = server.mock(|when, then| {
-            when.method(POST);
+            when.method(POST)
+                .is_true(batch_has_event(&["flushed", "shutdown"]));
             then.respond_with(accept_all);
         });
         let mut setup = config(&server);
@@ -186,7 +187,7 @@ fn async_drains_from_delivery_callback_defer_without_waiting() {
     use std::sync::{Mutex, Weak};
     let server = MockServer::start();
     let rejected = server.mock(|when, then| {
-        when.method(POST);
+        when.method(POST).is_true(batch_has_event(&["rejected"]));
         then.status(400);
     });
     let slot = Arc::new(Mutex::new(Weak::<Client>::new()));
@@ -250,7 +251,7 @@ fn cancelled_and_concurrent_shutdown_waiters_await_delivery_body_without_blockin
     use std::task::{Context, Poll};
     let server = MockServer::start();
     let rejected = server.mock(|when, then| {
-        when.method(POST);
+        when.method(POST).is_true(batch_has_event(&["rejected"]));
         then.status(400);
     });
     let (entered_tx, entered_rx) = mpsc::channel();
