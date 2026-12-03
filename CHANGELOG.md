@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.15.2 — 2026-12-03
+
+### Patch changes
+
+- [c13c163](https://github.com/posthog/posthog-rs/commit/c13c1633a391302867096eb13c69d6923b11b406) Deprecate `FeatureFlagsUpdate::error`, `FeatureFlagsUpdate::invalid_payloads`, and `FeatureFlagLoadError` in the `stateful` feature. Use `FeatureFlagsUpdate::errors_loading` to detect feature flag load errors (including partial results and malformed payloads), and `Config::on_error` for transport and payload error diagnostics. These items remain public and populated on 1.x for backwards compatibility. A crate that denies deprecation warnings (such as with `#![deny(deprecated)]`) fails to build while it still references these items; switch to `errors_loading` and `Config::on_error` instead. — Thanks @dustinbyrne!
+
 ## 1.15.1 — 2026-12-02
 
 ### Patch changes
