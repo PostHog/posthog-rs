@@ -40,9 +40,11 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             container: quay.io/pypa/manylinux_2_28_x86_64@sha256:13fcfc34ebda190dc5781b8abef30bb4ebd41b947cc9e48af93a21ce73492fd4
+            rustup_sha256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             container: quay.io/pypa/manylinux_2_28_aarch64@sha256:05d90f7f4d0ebc1992532a5da93eaf1e513356ce6c43eed885faf773e41583d5
+            rustup_sha256: 9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
     defaults:
       run:
         shell: bash
@@ -90,11 +92,18 @@ jobs:
       - name: Set up Rust, CMake, pkg-config, and Python
         env:
           TARGET: ${{ matrix.target }}
+          RUSTUP_SHA256: ${{ matrix.rustup_sha256 }}
         run: |
           set -euo pipefail
           dnf install -y cmake pkgconf-pkg-config
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-            sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          rustup_init="$RUNNER_TEMP/rustup-init"
+          curl --proto '=https' --tlsv1.2 -sSfL \
+            "https://static.rust-lang.org/rustup/archive/1.29.3/$TARGET/rustup-init" \
+            -o "$rustup_init"
+          printf '%s  %s\n' "$RUSTUP_SHA256" "$rustup_init" | sha256sum -c -
+          chmod +x "$rustup_init"
+          "$rustup_init" -y --profile minimal --default-toolchain stable --no-modify-path
+          rm -f "$rustup_init"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           pybin=$(ls -d /opt/python/cp3*[0-9]-cp3*[0-9]/bin | sort -V | tail -1)
           test -x "$pybin/python3"
