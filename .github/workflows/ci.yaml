@@ -60,7 +60,7 @@ jobs:
         run: cargo clippy --tests --features mcp,tower -- -D warnings
 
       - name: Clippy (laravel)
-        run: cargo clippy --tests --features laravel -- -D warnings
+        run: cargo clippy --tests --examples --features laravel-opentelemetry -- -D warnings
 
       - name: Clippy (stateful)
         run: cargo clippy --tests --features stateful -- -D warnings
@@ -112,7 +112,7 @@ jobs:
           - name: MSRV of the laravel feature
             toolchain: "1.99.0"
             cache-key: msrv-laravel
-            command: cargo check --locked --package posthog --lib --features laravel
+            command: cargo check --locked --package posthog --lib --features laravel-opentelemetry
           - name: MSRV (async client)
             toolchain: "1.78.0"
             cache-key: msrv-async-client
@@ -355,7 +355,9 @@ jobs:
             command: cargo test --verbose --features mcp,tower
           - name: Unit test (laravel)
             cache-key: laravel
-            command: cargo test --locked --features laravel --test test_laravel
+            command: >-
+              cargo test --locked --features laravel-opentelemetry --test test_laravel
+              && cargo test --locked --features laravel-opentelemetry --lib laravel::
           - name: E2E test
             cache-key: e2e
             command: cargo test --verbose --features e2e-test,tls --no-default-features

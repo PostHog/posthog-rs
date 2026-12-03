@@ -328,6 +328,36 @@ pub(crate) fn from_http_request(
     context
 }
 
+/// A context's identity, properties, and options as JSON, for a framework that
+/// carries values to its jobs and tasks, such as Laravel's hidden context.
+#[cfg(feature = "laravel")]
+pub(crate) fn to_json(context: &RequestContext) -> Value {
+    serde_json::json!({
+        "distinct_id": context.distinct_id,
+        "properties": context.properties,
+        "options": context.options,
+    })
+}
+
+#[cfg(feature = "laravel")]
+pub(crate) fn from_json(value: Value) -> Option<RequestContext> {
+    let Value::Object(mut object) = value else {
+        return None;
+    };
+    let map = |value: Option<Value>| match value {
+        Some(Value::Object(map)) => map.into_iter().collect(),
+        _ => HashMap::new(),
+    };
+    Some(RequestContext {
+        distinct_id: object
+            .remove("distinct_id")
+            .and_then(|value| value.as_str().map(str::to_string)),
+        properties: map(object.remove("properties")),
+        options: map(object.remove("options")),
+        ..RequestContext::default()
+    })
+}
+
 #[cfg(any(feature = "tower", feature = "laravel"))]
 fn header_value(headers: &http::HeaderMap, name: &str) -> Option<String> {
     headers.get_all(name).iter().find_map(|header| {

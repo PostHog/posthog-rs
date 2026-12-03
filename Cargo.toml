@@ -52,6 +52,7 @@ futures-util = { version = "0.3", default-features = false, features = [
 ], optional = true }
 # Needs Rust 1.99; see the `laravel` feature.
 laravel-rust = { version = "0.1.4", default-features = false, optional = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
 
 [dev-dependencies]
 thiserror = "2"
@@ -95,6 +96,7 @@ tls = ["reqwest/rustls"]
 tls-no-provider = ["reqwest/rustls-no-provider"]
 tower = ["async-client", "dep:http", "dep:tower-layer", "dep:tower-service"]
 laravel = ["async-client", "error-tracking", "dep:http", "dep:laravel-rust"]
+laravel-opentelemetry = ["laravel", "laravel-rust/opentelemetry", "dep:opentelemetry"]
 mcp = [
     "async-client",
     "dep:rmcp",

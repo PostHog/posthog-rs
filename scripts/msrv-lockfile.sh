@@ -16,14 +16,20 @@ sed -i.bak \
     -e '/^# Needs Rust 1\.99; see the `laravel` feature\.$/d' \
     -e '/^laravel-rust = /d' \
     -e '/^laravel = \[/d' \
+    -e '/^laravel-opentelemetry = \[/d' \
+    -e '/^opentelemetry = /d' \
     Cargo.toml
-sed -i.bak -e '/^laravel = \["posthog\/laravel"\]$/d' crates/posthog-rs/Cargo.toml
+sed -i.bak -e '/^laravel = \["posthog\/laravel"\]$/d' -e '/^laravel-opentelemetry = \["posthog\/laravel-opentelemetry"\]$/d' crates/posthog-rs/Cargo.toml
 rm -f Cargo.toml.bak crates/posthog-rs/Cargo.toml.bak
 
-if grep -n 'laravel' Cargo.toml crates/posthog-rs/Cargo.toml; then
+if grep -n 'laravel\|opentelemetry' Cargo.toml crates/posthog-rs/Cargo.toml; then
     echo "error: Cargo.toml still mentions laravel; update scripts/msrv-lockfile.sh" >&2
     exit 1
 fi
 
 cargo update --workspace --quiet
 cargo update --quiet --package zeroize --precise 1.8.2
+# `posthog` allows sha1 0.11, whose dependencies need a newer Cargo than 1.78.
+if grep -q '^version = "0\.11\.' <(grep -A1 '^name = "sha1"$' Cargo.lock); then
+    cargo update --quiet --package sha1@0.11.0 --precise 0.10.7
+fi

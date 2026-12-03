@@ -19,18 +19,57 @@ pub fn posthog::laravel::IdentifyUser<U>::fmt(&self, &mut core::fmt::Formatter<'
 impl<U> core::marker::Copy for posthog::laravel::IdentifyUser<U>
 #[non_exhaustive] pub struct posthog::laravel::PostHogConfig
 pub posthog::laravel::PostHogConfig::capture_exceptions: bool
+pub posthog::laravel::PostHogConfig::capture_ip: bool
+pub posthog::laravel::PostHogConfig::capture_jobs: bool
+pub posthog::laravel::PostHogConfig::capture_requests: bool
+pub posthog::laravel::PostHogConfig::cookie_fallback: bool
 pub posthog::laravel::PostHogConfig::enabled: bool
 pub posthog::laravel::PostHogConfig::host: core::option::Option<alloc::string::String>
 pub posthog::laravel::PostHogConfig::project_token: core::option::Option<alloc::string::String>
+pub posthog::laravel::PostHogConfig::session_idle_timeout: u64
 pub posthog::laravel::PostHogConfig::tracing_headers: bool
+pub struct posthog::laravel::PostHogFake
+impl posthog::laravel::PostHogFake
+pub fn posthog::laravel::PostHogFake::assert_captured(&self, &str)
+pub fn posthog::laravel::PostHogFake::assert_not_captured(&self, &str)
+pub fn posthog::laravel::PostHogFake::assert_nothing_captured(&self)
+pub fn posthog::laravel::PostHogFake::captured(&self, &str) -> alloc::vec::Vec<serde_json::value::Value>
+pub fn posthog::laravel::PostHogFake::events(&self) -> alloc::vec::Vec<serde_json::value::Value>
+pub fn posthog::laravel::PostHogFake::install(&self, &mut laravel::container::registrar::Registrar)
+pub fn posthog::laravel::PostHogFake::new() -> Self
+impl core::fmt::Debug for posthog::laravel::PostHogFake
+pub fn posthog::laravel::PostHogFake::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct posthog::laravel::PostHogFeatureStore
+impl laravel::feature::store::FeatureStore for posthog::laravel::PostHogFeatureStore
+pub async fn posthog::laravel::PostHogFeatureStore::add(&self, &str, &laravel::feature::ScopeKey, &str) -> laravel::error::Result<core::option::Option<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::defined_for(&self, &laravel::feature::ScopeKey) -> laravel::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::forget(&self, &str, &laravel::feature::ScopeKey) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::get_many(&self, &[&str], &[laravel::feature::ScopeKey]) -> laravel::error::Result<laravel::feature::store::StoredValues>
+pub async fn posthog::laravel::PostHogFeatureStore::purge(&self, &[&str]) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::set(&self, &str, &laravel::feature::ScopeKey, &str) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::stored_names(&self) -> laravel::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::update_all(&self, &str, &str) -> laravel::error::Result<()>
 pub struct posthog::laravel::PostHogMiddleware
+impl core::fmt::Debug for posthog::laravel::PostHogMiddleware
+pub fn posthog::laravel::PostHogMiddleware::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl laravel::http::middleware::pipeline::Middleware for posthog::laravel::PostHogMiddleware
 pub async fn posthog::laravel::PostHogMiddleware::handle(&self, laravel::http::request::Request, laravel::http::middleware::pipeline::Next) -> laravel::error::Result<laravel::http::response::Response>
 pub struct posthog::laravel::PostHogServiceProvider
+impl posthog::laravel::PostHogServiceProvider
+pub const fn posthog::laravel::PostHogServiceProvider::new() -> Self
+pub fn posthog::laravel::PostHogServiceProvider::with_groups(self, impl core::ops::function::Fn(&laravel::http::request::Request) -> std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String> + core::marker::Send + core::marker::Sync + 'static) -> Self
+impl core::default::Default for posthog::laravel::PostHogServiceProvider
+pub fn posthog::laravel::PostHogServiceProvider::default() -> Self
+impl core::fmt::Debug for posthog::laravel::PostHogServiceProvider
+pub fn posthog::laravel::PostHogServiceProvider::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl laravel::foundation::provider::ServiceProvider for posthog::laravel::PostHogServiceProvider
 pub async fn posthog::laravel::PostHogServiceProvider::boot(&self, &laravel::container::services::Container) -> laravel::error::Result<()>
 pub fn posthog::laravel::PostHogServiceProvider::config(&self, &mut laravel::config::Config, &laravel::config::env::Env)
 pub fn posthog::laravel::PostHogServiceProvider::register(&self, &mut laravel::container::registrar::Registrar)
+pub const posthog::laravel::FEATURE_STORE: &str
+pub const posthog::laravel::PostHogServiceProvider: posthog::laravel::PostHogServiceProvider
+pub async fn posthog::laravel::with_context<F: core::future::future::Future>(F) -> <F as core::future::future::Future>::Output
+pub type posthog::laravel::GroupResolver = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&laravel::http::request::Request) -> std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String> + core::marker::Send + core::marker::Sync)>
 pub mod posthog::mcp
 #[non_exhaustive] pub enum posthog::mcp::McpOptionsBuilderError
 pub posthog::mcp::McpOptionsBuilderError::UninitializedField(&'static str)

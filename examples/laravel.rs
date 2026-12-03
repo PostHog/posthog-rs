@@ -15,6 +15,10 @@
 //! - `GET /fail` returns a 500, which is captured as an `$exception`.
 //! - `GET /panic` panics, which is captured as an `$exception` too.
 //! - `GET /missing` returns a 404, which isn't captured.
+//! - `GET /users/{user}` captures an event whose `$request_path` is `/users/{user}`.
+//! - `GET /spawn` captures an event from a spawned task, in the request's context.
+//! - `GET /flag` reads the `new-checkout` PostHog flag for the logged-in user, with
+//!   `FEATURE_STORE=posthog`.
 //!
 //! Send `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id` to set the request's
 //! identity and session, as a frontend SDK with tracing headers does. Stop the
@@ -113,6 +117,34 @@ mod app {
         laravel::abort!(404)
     }
 
+    async fn profile(posthog: Inject<Client>) -> &'static str {
+        let context = RequestContext::current().unwrap_or_default();
+        posthog.capture(context.event("profile viewed"));
+        "profile viewed\n"
+    }
+
+    async fn spawn(posthog: Inject<Client>) -> laravel::Result<&'static str> {
+        laravel::task::spawn(posthog::laravel::with_context(async move {
+            let context = RequestContext::current().unwrap_or_default();
+            posthog.capture(context.event("spawned work"));
+        }))
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        Ok("spawned work\n")
+    }
+
+    #[laravel::feature::flag(name = "new-checkout")]
+    fn new_checkout(_: &User) -> bool {
+        false
+    }
+
+    async fn flag(auth: Auth<User>) -> laravel::Result<String> {
+        use laravel::feature::OptionalFeatures as _;
+        let user = auth.user().await?;
+        let active = user.as_ref().features().active(new_checkout).await?;
+        Ok(format!("new-checkout: {active}\n"))
+    }
+
     pub fn main() -> ExitCode {
         Application::configure()
             .with_providers(|providers| {
@@ -136,6 +168,9 @@ mod app {
                     route.get("/fail", fail);
                     route.get("/panic", panics);
                     route.get("/missing", missing);
+                    route.get("/users/{user}", profile);
+                    route.get("/spawn", spawn);
+                    route.get("/flag", flag);
                 });
             })
             .run()

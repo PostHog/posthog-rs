@@ -168,7 +168,8 @@ to application-owned tracing or OpenTelemetry spans or install a trace provider.
 
 The optional `laravel` feature integrates with [Laravel Rust](https://laravel.com/rust)
 0.1, which is in beta. It needs Rust 1.99 or later, as Laravel Rust does; the rest of
-the SDK keeps its own minimum.
+the SDK keeps its own minimum. The `laravel-opentelemetry` feature adds trace IDs
+to exceptions too.
 
 ```toml
 [dependencies]
@@ -192,6 +193,11 @@ Application::configure()
     })
 ```
 
+Run `posthog:doctor` to check the configuration without a network request, and
+`posthog:test --send` to send one test event.
+
+### Configuration
+
 The provider reads these variables into `PostHogConfig`, which `with_config` may
 change through `config.section_mut::<PostHogConfig>()`:
 
@@ -201,13 +207,30 @@ change through `config.section_mut::<PostHogConfig>()`:
 | `POSTHOG_HOST` | US Cloud | The ingestion host. |
 | `POSTHOG_ENABLED` | `true` | `false` disables the client. |
 | `POSTHOG_TRACING_HEADERS` | `true` | Whether to read `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id`. |
+| `POSTHOG_COOKIE_FALLBACK` | `false` | Whether to read the posthog-js cookie when a request has neither tracing header. |
+| `POSTHOG_SESSION_IDLE_TIMEOUT` | `1800` | Seconds a cookie session may be idle, clamped to 60 through 36000. |
+| `POSTHOG_CAPTURE_IP` | `true` | Whether to add the request's `$ip`. |
 | `POSTHOG_CAPTURE_EXCEPTIONS` | `true` | Whether to capture the failures Laravel reports. |
+| `POSTHOG_CAPTURE_REQUESTS` | `false` | Whether to capture a `laravel_request` event per matched request. |
+| `POSTHOG_CAPTURE_JOBS` | `false` | Whether to capture a `laravel_job` event per finished queued job. |
+
+### Request context
 
 The provider registers one `posthog::Client`, which handlers, jobs, and services
 take as `Inject<posthog::Client>`. It adds `PostHogMiddleware` before the other
-global middleware, so every request runs inside a `RequestContext` with its
-`$request_method`, `$request_path`, and tracing headers, as `PostHogLayer` does. Global
-middleware run before the session starts, so the logged-in user is known only
+global middleware, so every request runs inside a `RequestContext`, as
+`PostHogLayer` does. The context has:
+
+- the identity and session of the tracing headers, which are analytics context and
+  never proof of who the user is;
+- `$request_method`, and `$request_path` set to the matched route's pattern, such
+  as `/users/{user}`, so paths don't carry IDs; unmatched requests keep their path
+  without the query string;
+- `$ip`, from Laravel's `request.ip()`, which follows the application's trusted
+  proxies, and `$user_agent` and `$raw_user_agent`;
+- the groups that `PostHogServiceProvider::new().with_groups(|request| ...)` returns.
+
+Global middleware run before the session starts, so the logged-in user is known only
 to route middleware: `IdentifyUser` makes that user's `auth_id` the distinct ID
 for the rest of the request, in place of the header. A guest keeps the header
 identity, or the personless default without one.
@@ -221,6 +244,35 @@ async fn checkout(posthog: Inject<Client>) -> &'static str {
     "ok"
 }
 ```
+
+With `POSTHOG_COOKIE_FALLBACK=true`, a request with neither tracing header takes its
+identity and live session from the project's posthog-js cookie, `ph_<token>_posthog`.
+The fallback skips a visitor whose `__ph_opt_in_out_<token>` consent cookie is
+no-like, ignores sessions idle longer than the timeout or older than 24 hours, and
+sends an anonymous visitor's events with `process_person_profile: false`. It's off
+by default because the server can't see an opt-out that posthog-js keeps in local
+storage.
+
+The middleware also keeps the context in Laravel's hidden context, which Laravel
+copies into queued jobs, `laravel::task::spawn`, and background tasks. Those run in
+a task of their own, so start their work with `posthog::laravel::with_context` to
+use the context of the request that dispatched them:
+
+```rust,ignore
+#[job]
+impl ShipOrder {
+    async fn handle(self, posthog: Inject<posthog::Client>) -> laravel::Result<()> {
+        posthog::laravel::with_context(async {
+            let context = posthog::RequestContext::current().unwrap_or_default();
+            posthog.capture(context.event("order shipped"));
+        })
+        .await;
+        Ok(())
+    }
+}
+```
+
+### Exceptions
 
 Laravel reports failures, the errors and panics with a `5xx` status, and passes
 them to its reporters. The provider registers one that captures each failure as
@@ -236,11 +288,69 @@ SDK's own `capture_panics`, a panic is captured once. Errors that `with_errors` 
 `dont_report` aren't captured either. Failures reported outside the application,
 such as in a task spawned without Laravel's context, are only logged by Laravel.
 
+A queued job that fails for good on a worker is captured once, from Laravel's
+`JobFailed` event, with the context of the request that dispatched it, mechanism
+`task`, and `$exception_source` set to `laravel.queue_job`. A job on the `sync`
+connection runs inline, so its error reaches the handler that dispatched it.
+
+With the `laravel-opentelemetry` feature and Laravel's `opentelemetry` feature
+exporting traces, exceptions carry the active span's `$trace_id` and `$span_id`.
+
+### Feature flags
+
+With `FEATURE_STORE=posthog`, Laravel's `#[flag]` features read PostHog's feature
+flags for each user's `auth_id`. A boolean flag is the feature's `bool`, and a
+multivariate flag's variant is a JSON string, which a rich value such as an enum
+decodes. A flag that PostHog doesn't return, and every guest or application-wide
+feature, falls back to its `#[flag]` function, and nothing is stored. Flags that
+only PostHog defines are available through `user.features().find(name)`. PostHog's
+flags are read-only here: activating, forgetting, or purging a feature logs a
+warning and changes nothing.
+
+### Server events
+
+`POSTHOG_CAPTURE_REQUESTS` and `POSTHOG_CAPTURE_JOBS` turn on the server events of
+the PHP integration, with the same names and properties:
+
+| Event | Properties |
+| --- | --- |
+| `laravel_request` | `route` (the matched pattern), `method`, `status_code`, `duration_ms` |
+| `laravel_job` | `name`, `outcome` (`success` or `failed`), `attempts`, `duration_ms` |
+
+Only matched routes are captured. Laravel Rust 0.1 dispatches no login or logout
+events, so there are no auth events.
+
+### Delivery
+
 The client sends queued events every 5 seconds or once 100 are queued, as the
 SDK does by default. The provider also flushes them every 5 seconds and when the
 server or a queue worker stops, after the requests or jobs in progress finish.
-Console commands don't run ticks, so a command that captures events should call
+Console commands don't run ticks or carry a request's context, so a command that
+captures events should scope a `RequestContext` itself and call
 `posthog.flush().await` before it returns.
+
+### Testing
+
+`PostHogFake` records the events an application captures instead of sending them:
+
+```rust,ignore
+use posthog::laravel::{PostHogFake, PostHogServiceProvider};
+
+let posthog = PostHogFake::new();
+let app = Application::configure()
+    .for_testing(env!("CARGO_MANIFEST_DIR"))
+    .with_providers(|providers| {
+        providers.add(PostHogServiceProvider);
+    })
+    .with_services({
+        let posthog = posthog.clone();
+        move |app| posthog.install(app)
+    })
+    .create();
+
+app.get("/checkout").await.assert_ok();
+posthog.assert_captured("checkout completed");
+```
 
 ## Transactional email
 

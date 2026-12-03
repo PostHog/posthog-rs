@@ -54,7 +54,15 @@ pub struct Client {
     email_tracker: EmailTracker,
     /// The client that uploads email attachments, built on the first upload.
     email_upload_client: OnceLock<HttpClient>,
+    /// Receives captured events in place of the transport, for a test fake.
+    #[cfg(feature = "laravel")]
+    recorder: Option<Recorder>,
 }
+
+/// Receives each captured event, with its context applied, in place of the
+/// transport.
+#[cfg(feature = "laravel")]
+pub(crate) type Recorder = Arc<dyn Fn(Event) + Send + Sync>;
 
 struct BlockingHttpClient(Option<reqwest::blocking::Client>);
 
@@ -175,7 +183,22 @@ pub async fn client<C: Into<ClientOptions>>(options: C) -> Client {
         ai_transport: OnceLock::new(),
         email_tracker: EmailTracker::default(),
         email_upload_client: OnceLock::new(),
+        #[cfg(feature = "laravel")]
+        recorder: None,
     }
+}
+
+/// A disabled client whose captured events go to `recorder`, for a test fake.
+#[cfg(feature = "laravel")]
+pub(crate) async fn recording_client(recorder: Recorder) -> Client {
+    let options = super::ClientOptionsBuilder::default()
+        .api_key("phc_test_fake".to_string())
+        .disabled(true)
+        .build()
+        .expect("every required option is set");
+    let mut client = client(options).await;
+    client.recorder = Some(recorder);
+    client
 }
 
 impl Client {
@@ -212,11 +235,37 @@ impl Client {
     /// endpoint still accepts AI events for now, but large ones need `capture_ai`.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture(&self, event: Event) {
+        #[cfg(feature = "laravel")]
+        if self.record(event.clone()) {
+            return;
+        }
         if let Some(transport) = &self.transport {
             if let Some(event) = crate::request_context::hold_in_current(event, transport) {
                 transport.enqueue(event);
             }
         }
+    }
+
+    /// Whether captured events go anywhere: to the transport, or to a test
+    /// fake's recorder.
+    fn builds_events(&self) -> bool {
+        #[cfg(feature = "laravel")]
+        if self.recorder.is_some() {
+            return true;
+        }
+        !self.options.is_disabled()
+    }
+
+    /// Hands the event, with the current context applied, to the recorder, if
+    /// the client has one.
+    #[cfg(feature = "laravel")]
+    fn record(&self, mut event: Event) -> bool {
+        let Some(recorder) = &self.recorder else {
+            return false;
+        };
+        crate::request_context::apply_current_context(&mut event);
+        recorder(event);
+        true
     }
 
     /// Captures an event the SDK already finalized, such as an MCP event after
@@ -672,7 +721,7 @@ impl Client {
     where
         E: StdError + ?Sized,
     {
-        if self.options.is_disabled() {
+        if !self.builds_events() {
             trace!("Client is disabled, skipping exception capture");
             return Ok(());
         }
@@ -696,7 +745,7 @@ impl Client {
     where
         E: StdError + ?Sized,
     {
-        if self.options.is_disabled() {
+        if !self.builds_events() {
             return Ok(());
         }
         self.capture(crate::error_tracking::build_exception_event_at(
@@ -727,6 +776,13 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_batch(&self, events: Vec<Event>, historical_migration: bool) {
+        #[cfg(feature = "laravel")]
+        if self.recorder.is_some() {
+            for event in events {
+                self.record(event);
+            }
+            return;
+        }
         if let Some(transport) = &self.transport {
             let events = if historical_migration {
                 events
@@ -1630,6 +1686,8 @@ mod minimal_gate_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
+            #[cfg(feature = "laravel")]
+            recorder: None,
         };
         client
             .flag_event_host
@@ -1713,6 +1771,8 @@ mod local_payload_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
+            #[cfg(feature = "laravel")]
+            recorder: None,
         };
         client
             .flag_event_host
