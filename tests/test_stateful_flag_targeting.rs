@@ -510,16 +510,16 @@ fn flags_request_uses_the_configured_request_timeout() {
     let client = Client::init_blocking(settings);
     let (tx, rx) = std::sync::mpsc::channel();
     let subscription = client.on_feature_flags(move |update| {
-        let _ = tx.send(update.error);
+        let _ = tx.send(update.errors_loading);
     });
     client.reload_feature_flags();
-    let error = rx
+    let errors_loading = rx
         .recv_timeout(Duration::from_secs(20))
         .expect("flags completion");
     subscription.unsubscribe();
     client.shutdown_blocking(None);
-    assert_eq!(
-        error, None,
+    assert!(
+        !errors_loading,
         "a 4.5 s response failed within a 10 s request_timeout"
     );
 }

@@ -17,7 +17,14 @@ use crate::feature_flag_evaluations::EvaluatedFlagRecord;
 use crate::feature_flags::FeatureFlagsResponse;
 use crate::Error;
 
-/// Sanitized stateful flags-load failure; cached values may remain usable.
+/// Deprecated: sanitized stateful flags-load failure; cached values may remain usable.
+///
+/// Use [`FeatureFlagsUpdate::errors_loading`](crate::stateful::FeatureFlagsUpdate::errors_loading)
+/// to detect load errors, and [`Config::on_error`](crate::stateful::Config::on_error) for
+/// error diagnostics.
+#[deprecated(
+    note = "Use `FeatureFlagsUpdate::errors_loading` to detect load errors, and `Config::on_error` for error diagnostics."
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoadError {
@@ -38,12 +45,14 @@ pub(crate) struct LoadedFlags {
     pub(crate) failed: HashSet<String>,
 }
 
+#[allow(deprecated)]
 pub(crate) struct Task {
     body: Vec<u8>,
     distinct_id: Option<String>,
     complete: Box<dyn FnOnce(Result<LoadedFlags, LoadError>) -> Option<Task> + Send>,
 }
 
+#[allow(deprecated)]
 impl Task {
     #[cfg(test)]
     pub(crate) fn new(
@@ -209,6 +218,7 @@ impl Slot {
     }
 }
 
+#[allow(deprecated)]
 pub(crate) fn report(options: &ClientOptions, endpoint: &str, id: Option<&str>, error: LoadError) {
     let message = match error {
         LoadError::Network => "Feature flags request failed",
@@ -239,6 +249,7 @@ fn backoff(delay: Duration, closed: &dyn Fn() -> bool) -> bool {
 }
 
 /// The load result, or None when shutdown abandoned the request before a retry.
+#[allow(deprecated)]
 fn fetch(
     http: &reqwest::blocking::Client,
     options: &ClientOptions,
@@ -314,6 +325,7 @@ struct Envelope {
     minimal: bool,
 }
 
+#[allow(deprecated)]
 fn decode(bytes: &[u8]) -> Result<LoadedFlags, LoadError> {
     let mut value: Value = serde_json::from_slice(bytes).map_err(|_| LoadError::InvalidResponse)?;
     // Client v2 responses use product names; retain compatibility with the

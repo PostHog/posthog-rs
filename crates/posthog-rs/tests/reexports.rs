@@ -55,6 +55,7 @@ fn reexports_stateful_client_and_its_public_entry_points() {
         posthog_rs::stateful::FeatureFlagsUpdate,
         posthog::stateful::FeatureFlagsUpdate,
     >();
+    #[allow(deprecated)]
     assert_same_type::<
         posthog_rs::stateful::FeatureFlagLoadError,
         posthog::stateful::FeatureFlagLoadError,

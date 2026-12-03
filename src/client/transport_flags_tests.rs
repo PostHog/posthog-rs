@@ -165,6 +165,7 @@ fn legacy_envelope_preserves_partial_request_and_reporting_metadata() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn decoder_validates_envelope_and_failed_markers_before_filtering() {
     for base in [json!({"flags":{}}), json!({"featureFlags":{}})] {
         for (key, bad) in [
@@ -208,6 +209,7 @@ fn decoder_accepts_large_flag_sets() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn decoder_failure_classification() {
     for bytes in [b"{}".as_slice(), b"not json", b"{\"flags\":false}"] {
         assert!(matches!(decode(bytes), Err(LoadError::InvalidResponse)));
@@ -406,6 +408,7 @@ fn callback_panic_does_not_stop_worker_and_server_lane_has_no_flag_slot() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn request_wire_is_exact_and_diagnostics_omit_response_bodies() {
     let server = MockServer::start();
     let payload = json!({"api_key":"phc_test","distinct_id":"person", "$anon_distinct_id":"device", "$device_id":"device",
@@ -438,6 +441,7 @@ fn request_wire_is_exact_and_diagnostics_omit_response_bodies() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn flags_retry_policy_reuses_existing_status_rules_and_same_request_body() {
     for (status, attempts) in [(502, 2), (504, 2), (503, 1)] {
         let server = MockServer::start();
