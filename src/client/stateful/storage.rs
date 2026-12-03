@@ -102,7 +102,7 @@ impl RestoredStorage {
         event_limits: StoreLimits,
         hooks: &[OnErrorHook],
     ) -> Self {
-        let path = match persistence.path(namespace, dirs::data_local_dir) {
+        let path = match persistence.path(namespace, data_local_dir) {
             Ok(Some(path)) => path,
             Ok(None) => return Self::default(),
             Err(error) => {
@@ -378,6 +378,65 @@ fn remove_temporary(path: &Path) -> io::Result<()> {
 fn invalid_state() -> io::Error {
     // Decoder diagnostics can include identity/property values.
     io::Error::new(io::ErrorKind::InvalidData, "Invalid persisted client state")
+}
+
+#[cfg(any(test, unix, windows))]
+fn non_empty_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn resolve_apple_data_local_dir(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    non_empty_path(home).map(|path| path.join("Library/Application Support"))
+}
+
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios")))))]
+fn resolve_xdg_data_local_dir(
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = non_empty_path(xdg_data_home) {
+        if xdg.is_absolute() {
+            return Some(xdg);
+        }
+    }
+    non_empty_path(home).map(|path| path.join(".local/share"))
+}
+
+#[cfg(any(test, windows))]
+fn resolve_windows_data_local_dir(
+    local_app_data: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(local) = non_empty_path(local_app_data) {
+        if local.is_absolute() {
+            return Some(local);
+        }
+    }
+    non_empty_path(user_profile).map(|path| path.join("AppData").join("Local"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn data_local_dir() -> Option<PathBuf> {
+    resolve_apple_data_local_dir(std::env::var_os("HOME"))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+fn data_local_dir() -> Option<PathBuf> {
+    resolve_xdg_data_local_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+#[cfg(windows)]
+fn data_local_dir() -> Option<PathBuf> {
+    resolve_windows_data_local_dir(
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn data_local_dir() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]

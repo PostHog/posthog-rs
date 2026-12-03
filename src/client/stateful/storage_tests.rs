@@ -158,11 +158,116 @@ fn missing_or_relative_os_location_does_not_guess_a_directory() {
 
 #[test]
 fn platform_default_matches_the_os_local_data_directory_without_creating_it() {
-    let actual = Persistence::Automatic.path("scope", dirs::data_local_dir);
-    match dirs::data_local_dir().filter(|path| path.is_absolute()) {
-        Some(root) => assert_eq!(actual.unwrap(), Some(root.join("posthog").join("scope"))),
+    let actual = Persistence::Automatic.path("scope", data_local_dir);
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let expected = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|home| home.join("Library/Application Support"));
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+    let expected = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".local/share"))
+        });
+
+    #[cfg(windows)]
+    let expected = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|profile| profile.join("AppData").join("Local"))
+        });
+
+    #[cfg(not(any(unix, windows)))]
+    let expected: Option<PathBuf> = None;
+
+    match expected {
+        Some(root) => {
+            assert_eq!(data_local_dir(), Some(root.clone()));
+            assert_eq!(actual.unwrap(), Some(root.join("posthog").join("scope")));
+        }
         None => assert_eq!(actual.unwrap_err().kind(), io::ErrorKind::NotFound),
     }
+}
+
+#[test]
+fn platform_data_local_dir_resolvers_match_conventions() {
+    use std::ffi::OsString;
+
+    let home = OsString::from("/home/tester");
+    assert_eq!(
+        resolve_apple_data_local_dir(Some(home.clone())),
+        Some(PathBuf::from("/home/tester/Library/Application Support"))
+    );
+    assert_eq!(resolve_apple_data_local_dir(Some(OsString::new())), None);
+    assert_eq!(resolve_apple_data_local_dir(None), None);
+
+    #[cfg(unix)]
+    let abs_dir = OsString::from("/var/lib/xdg");
+    #[cfg(windows)]
+    let abs_dir = OsString::from(r"C:\Users\tester\AppData\Local");
+
+    #[cfg(any(unix, windows))]
+    assert_eq!(
+        resolve_xdg_data_local_dir(Some(abs_dir.clone()), Some(home.clone())),
+        Some(PathBuf::from(&abs_dir))
+    );
+    assert_eq!(
+        resolve_xdg_data_local_dir(Some(OsString::from("relative/xdg")), Some(home.clone())),
+        Some(PathBuf::from("/home/tester/.local/share"))
+    );
+    assert_eq!(
+        resolve_xdg_data_local_dir(Some(OsString::new()), Some(home)),
+        Some(PathBuf::from("/home/tester/.local/share"))
+    );
+    assert_eq!(
+        resolve_xdg_data_local_dir(None, Some(OsString::new())),
+        None
+    );
+    assert_eq!(resolve_xdg_data_local_dir(None, None), None);
+
+    let profile = OsString::from(r"C:\Users\tester");
+    #[cfg(any(unix, windows))]
+    assert_eq!(
+        resolve_windows_data_local_dir(Some(abs_dir.clone()), Some(profile.clone())),
+        Some(PathBuf::from(&abs_dir))
+    );
+    assert_eq!(
+        resolve_windows_data_local_dir(Some(OsString::from("relative")), Some(profile.clone())),
+        Some(
+            PathBuf::from(r"C:\Users\tester")
+                .join("AppData")
+                .join("Local")
+        )
+    );
+    assert_eq!(
+        resolve_windows_data_local_dir(Some(OsString::new()), Some(profile)),
+        Some(
+            PathBuf::from(r"C:\Users\tester")
+                .join("AppData")
+                .join("Local")
+        )
+    );
+    assert_eq!(
+        resolve_windows_data_local_dir(None, Some(OsString::new())),
+        None
+    );
+    assert_eq!(resolve_windows_data_local_dir(None, None), None);
 }
 
 #[test]
