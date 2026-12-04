@@ -102,6 +102,10 @@ pub struct McpOptions {
     /// (default: `true`). Without it, a round still says what kind of input it
     /// asks for.
     pub(crate) capture_responses: bool,
+    /// Send the failure's message as `$mcp_error_message` and the
+    /// `$exception` value (default: `true`). Without it both read `Tool
+    /// <name> returned an error`; the error type and status are still sent.
+    pub(crate) capture_error_messages: bool,
     /// Modifies or drops each MCP event after redaction and size bounds.
     /// Dropping a `$mcp_tool_call` also drops its `$exception`. A panic drops
     /// the event.
@@ -164,6 +168,7 @@ impl Default for McpOptions {
             exception_autocapture: true,
             capture_parameters: true,
             capture_responses: true,
+            capture_error_messages: true,
             before_send: None,
             missing_capability_tool: None,
             feedback_tool: None,
@@ -185,6 +190,7 @@ impl std::fmt::Debug for McpOptions {
             .field("exception_autocapture", &self.exception_autocapture)
             .field("capture_parameters", &self.capture_parameters)
             .field("capture_responses", &self.capture_responses)
+            .field("capture_error_messages", &self.capture_error_messages)
             .field("missing_capability_tool", &self.missing_capability_tool)
             .field("feedback_tool", &self.feedback_tool)
             .field("feedback_description", &self.feedback_description)
@@ -438,7 +444,7 @@ mod tests {
         let options = McpOptionsBuilder::default().build().expect("valid");
         assert!(options.context && options.capture_model && options.conversation_id);
         assert!(options.exception_autocapture && options.capture_parameters);
-        assert!(options.capture_responses);
+        assert!(options.capture_responses && options.capture_error_messages);
         assert!(options.missing_capability_tool.is_none());
     }
 }

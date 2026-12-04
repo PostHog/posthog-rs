@@ -17,6 +17,9 @@ const POINTER_TYPES: [&str; 3] = ["Box", "Arc", "Rc"];
 pub(crate) struct Failure {
     exception_type: String,
     message: String,
+    /// Sent whole in place of the message, which it never passes through
+    /// redaction, as it holds nothing the server did not write.
+    withheld: Option<String>,
     explicit_type: Option<String>,
     synthetic: bool,
     handled: bool,
@@ -30,6 +33,7 @@ impl Failure {
         Self {
             exception_type: short_type_name(type_name),
             message,
+            withheld: None,
             explicit_type: None,
             synthetic: false,
             handled: true,
@@ -58,11 +62,19 @@ impl Failure {
         Self {
             exception_type: DEFAULT_ERROR_TYPE.to_string(),
             message,
+            withheld: None,
             explicit_type: None,
             synthetic: true,
             handled: true,
             exception_captured: false,
         }
+    }
+
+    /// Sends `placeholder` as the message, for a call whose message is not
+    /// captured.
+    pub(crate) fn withhold_message(mut self, placeholder: String) -> Self {
+        self.withheld = Some(placeholder);
+        self
     }
 
     pub(crate) fn with_explicit_type(mut self, explicit_type: Option<String>) -> Self {
@@ -111,6 +123,9 @@ impl Failure {
     }
 
     fn bounded_message(&self) -> String {
+        if let Some(placeholder) = &self.withheld {
+            return placeholder.clone();
+        }
         let message = self.message.trim();
         let message = if message.is_empty() {
             EMPTY_MESSAGE
@@ -193,6 +208,16 @@ mod tests {
     #[test]
     fn generic_types_keep_their_name() {
         assert_eq!(short_type_name("my_crate::FetchError<u8>"), "FetchError");
+    }
+
+    #[test]
+    fn a_withheld_message_is_sent_as_given() {
+        let placeholder = "Tool Get_Organization_Memberships returned an error";
+        let failure = upstream_timeout().withhold_message(placeholder.to_string());
+        assert_eq!(failure.call_properties()[key::ERROR_MESSAGE], placeholder);
+        let exception = failure.exception_properties();
+        assert_eq!(exception[key::EXCEPTION_LIST][0]["value"], placeholder);
+        assert_eq!(exception[key::EXCEPTION_LIST][0]["type"], "UpstreamTimeout");
     }
 
     #[test]
