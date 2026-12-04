@@ -96,6 +96,14 @@ pub(super) fn redact_known_secrets(text: &str) -> String {
     redact_words(text, is_known_secret)
 }
 
+/// Like [`redact_known_secrets`], for text whose length is already bounded, so
+/// a word of any length is checked.
+pub(super) fn redact_known_secrets_in_any_word(text: &str) -> String {
+    redact_words(text, |word| {
+        is_known_secret(word) || KNOWN_FORMAT.is_match(word)
+    })
+}
+
 fn redact_words(text: &str, is_secret: impl Fn(&str) -> bool) -> String {
     let mut changed = false;
     let words: Vec<&str> = text

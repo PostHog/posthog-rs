@@ -85,6 +85,65 @@
 //! # let _ = (options, call);
 //! # Ok::<(), posthog::Error>(())
 //! ```
+//!
+//! # Tools that ask for more input
+//!
+//! On the 2026-07-28 revision, a tool can answer a call with an
+//! `InputRequiredResult`, such as a form asking the user to confirm. The client
+//! asks the user, then retries the call with the answers. The round that asks
+//! is not a tool call, so tool-call counts stay the same whether or not a tool
+//! asks first:
+//!
+//! | Event | Sent for | Adds |
+//! | --- | --- | --- |
+//! | `$mcp_input_required` | Each round the client receives | `$mcp_input_requests`, what the round asks for, and `$mcp_input_request_methods` |
+//! | `$mcp_tool_call` | The retry that completes or fails the call | `$mcp_input_responses`, what the user chose, such as `{"confirm": {"action": "accept"}}` |
+//!
+//! A retry that asks again is another `$mcp_input_required`, with both the new
+//! requests and the choices made in the round before it. Both events carry the
+//! call's arguments as `$mcp_parameters`.
+//!
+//! Only a question to the user keeps what it asks. Any other request, such as
+//! sampling, keeps only its `method`, because it is a prompt built from the
+//! conversation.
+//!
+//! Questions are redacted like `$mcp_response`. A question's `message` also has
+//! emails, phone numbers, card numbers, IP addresses and social security numbers
+//! removed, because servers often write the user's details into the question,
+//! and is cut to 2,048 characters. Values a form comes pre-filled with (`default`
+//! in `requestedSchema`) are dropped. An answer keeps only its `action`
+//! (`accept`, `decline` or `cancel`), never what the user typed, and
+//! `requestState` is never read. With [`McpOptionsBuilder::capture_responses`]
+//! off, a question keeps only its `method` and `mode`.
+//!
+//! A client on an earlier revision cannot receive a round, so its call is a
+//! failed `$mcp_tool_call` with `$mcp_error_type: "input_required"`.
+//!
+//! With the manual API, pass each request's `inputResponses` as received, and
+//! finish a round with [`StartedToolCall::input_required`]. A round is not a
+//! result to [`StartedToolCall::complete`] a call with:
+//!
+//! ```no_run
+//! # use posthog::mcp::{McpAnalytics, ToolCallRequest};
+//! # use rmcp::model::{CallToolRequestParams, CallToolResponse};
+//! # fn run(
+//! #     analytics: McpAnalytics,
+//! #     params: CallToolRequestParams,
+//! #     dispatch: impl Fn(&CallToolRequestParams) -> CallToolResponse,
+//! # ) -> CallToolResponse {
+//! let request = ToolCallRequest::new(params.name.clone(), params.arguments.clone())
+//!     .input_responses(&params.input_responses);
+//! let call = analytics.start_tool_call(request);
+//! match dispatch(&params) {
+//!     CallToolResponse::InputRequired(round) => {
+//!         call.input_required(&round);
+//!         round.into()
+//!     }
+//!     CallToolResponse::Complete(result) => call.complete(result).into(),
+//!     task => task,
+//! }
+//! # }
+//! ```
 
 mod analytics;
 mod bounds;

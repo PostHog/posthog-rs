@@ -12,7 +12,7 @@ use super::model::{self, Model};
 use super::scope::RequestScope;
 use super::tool_scope::ToolScope;
 use crate::mcp::analytics::Core;
-use crate::mcp::capture::EventContext;
+use crate::mcp::capture::{EventContext, InputChoices};
 use crate::mcp::contract::arguments::{CONTEXT, CONVERSATION_ID};
 use crate::mcp::request_info::RequestInfo;
 use crate::mcp::session::{
@@ -39,6 +39,8 @@ pub(crate) struct CallRequest<'a> {
     /// The tool as the server registered it, before injection.
     pub(crate) registered: Option<ToolFacts>,
     pub(crate) existence: ToolExistence,
+    /// On a retry, what the user chose in the round it answers.
+    pub(crate) input_choices: Option<InputChoices>,
 }
 
 pub(crate) struct PreparedCall {
@@ -52,6 +54,7 @@ pub(crate) struct PreparedCall {
     pub(crate) intent: Option<Intent>,
     pub(crate) model: Option<Model>,
     pub(crate) parameters: Option<Value>,
+    pub(crate) input_choices: Option<InputChoices>,
     pub(crate) started: Instant,
     /// Ends the call on a one-client connection when dropped.
     pub(crate) on_connection: Option<CallOnConnection>,
@@ -79,6 +82,7 @@ pub(crate) fn prepare_call(
         arguments: sent,
         registered,
         existence,
+        input_choices,
     } = request;
     let facts = merge_facts(registered, core.catalog.get(name));
     let access = argument_access(core, facts.as_ref());
@@ -119,6 +123,7 @@ pub(crate) fn prepare_call(
         context,
         conversation,
         parameters,
+        input_choices,
         started: scope.started,
         on_connection,
         handle_free,
@@ -222,10 +227,10 @@ fn fallback_intent(core: &Core, info: &RequestInfo<'_>) -> Option<Intent> {
     }
 }
 
-/// The JSON-RPC request with only `name` and `arguments`: a retry's answers
-/// and state are never captured. When analytics cannot tell who owns
-/// `context`, it is left out, because only the intent gets personal data
-/// redacted.
+/// The JSON-RPC request with only `name` and `arguments`: a retry's state is
+/// never captured, and its answers only as `$mcp_input_responses`. When
+/// analytics cannot tell who owns `context`, it is left out, because only the
+/// intent gets personal data redacted.
 fn captured_parameters(
     name: &str,
     dispatch_arguments: Option<&Map<String, Value>>,

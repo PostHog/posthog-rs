@@ -29,6 +29,24 @@ pub(crate) fn bounded_payload(value: &Value, pass: TextPass) -> Value {
     bound(value, MAX_PAYLOAD_DEPTH, pass, &mut budget)
 }
 
+/// The values of an object whose keys are names, already bounded, such as a
+/// round's requests. A name says nothing about its value, so one called
+/// `password` does not redact it. `finish` gets each bounded value and the one
+/// it came from.
+pub(crate) fn bounded_values(
+    values: &Map<String, Value>,
+    pass: TextPass,
+    finish: impl Fn(&mut Value, &Value),
+) -> Value {
+    let mut budget = MAX_EVENT_BYTES;
+    let bounded = values.iter().map(|(name, value)| {
+        let mut bounded = bound(value, MAX_PAYLOAD_DEPTH - 1, pass, &mut budget);
+        finish(&mut bounded, value);
+        (name.clone(), bounded)
+    });
+    Value::Object(bounded.collect())
+}
+
 /// Borrowed object entries, each bounded as `bounded_payload` bounds an
 /// object's entry, so the caller copies only what the bounds keep. There is no
 /// entry limit, but the entries stop where they would overflow an event, since

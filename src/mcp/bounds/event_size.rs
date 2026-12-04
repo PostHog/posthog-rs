@@ -1,10 +1,11 @@
 //! Keeps an event's properties within the byte bound without dropping a
 //! required property. Payloads shrink first, then the other optional
-//! properties, largest first. The error message is cut, never dropped, and a
-//! required list, such as a listing's tool names, loses entries from its end
-//! only as a last resort. Each entry's size is measured once and updated as it
-//! shrinks. Filler, such as the host's request context, comes last: it takes
-//! only the room the event's own properties leave.
+//! properties, largest first. A round's requests shrink with its parameters but
+//! are never dropped: each keeps at least its method. The error message is cut,
+//! never dropped, and a required list, such as a listing's tool names, loses
+//! entries from its end only as a last resort. Each entry's size is measured
+//! once and updated as it shrinks. Filler, such as the host's request context,
+//! comes last: it takes only the room the event's own properties leave.
 
 use std::collections::HashMap;
 
@@ -12,9 +13,16 @@ use serde_json::{Map, Value};
 
 use super::text::truncate;
 use crate::mcp::contract::limits::{HOST_PROPERTIES_HEADROOM, MAX_EVENT_BYTES};
-use crate::mcp::contract::properties::{ERROR_MESSAGE, PARAMETERS, RESPONSE};
+use crate::mcp::contract::properties::{
+    ERROR_MESSAGE, INPUT_REQUESTS, INPUT_RESPONSES, PARAMETERS, RESPONSE,
+};
 
-const PAYLOADS: [&str; 2] = [RESPONSE, PARAMETERS];
+/// Each group shrinks together.
+const PAYLOADS: [&[&str]; 2] = [&[RESPONSE], &[PARAMETERS, INPUT_REQUESTS]];
+/// Objects with one entry per request of a round, under the request's name.
+const BY_REQUEST: [&str; 2] = [INPUT_REQUESTS, INPUT_RESPONSES];
+const REQUEST_METHOD: &str = "method";
+const SHORT_REQUEST_NAME: usize = 64;
 const SHRINK_CAPS: [usize; 4] = [4_096, 1_024, 256, 64];
 const LAST_RESORT_CAP: usize = 256;
 const BUDGET: usize = MAX_EVENT_BYTES - HOST_PROPERTIES_HEADROOM;
@@ -53,13 +61,13 @@ impl<'a> SizedProperties<'a> {
         if self.fits() {
             return;
         }
-        for key in PAYLOADS {
-            if self.shrink_or_drop(key) {
+        for group in PAYLOADS {
+            if self.shrink_or_drop(group) {
                 return;
             }
         }
         for key in self.optional_keys_largest_first(required) {
-            if self.shrink_or_drop(&key) {
+            if self.shrink_or_drop(&[key.as_str()]) {
                 return;
             }
         }
@@ -88,18 +96,30 @@ impl<'a> SizedProperties<'a> {
         self.total <= BUDGET
     }
 
-    /// Whether the event fits once `key` is shrunk or, failing that, dropped.
-    fn shrink_or_drop(&mut self, key: &str) -> bool {
-        if !self.properties.contains_key(key) {
-            return false;
-        }
+    /// Whether the event fits once `keys` are shrunk together or, failing that,
+    /// reduced or dropped one after the other.
+    fn shrink_or_drop(&mut self, keys: &[&str]) -> bool {
         for cap in SHRINK_CAPS {
-            self.replace_strings(key, cap);
+            keys.iter().for_each(|key| self.replace_strings(key, cap));
             if self.fits() {
                 return true;
             }
         }
-        self.drop(key);
+        keys.iter().any(|key| self.reduce_or_drop(key))
+    }
+
+    /// Whether the event fits once `key` is reduced to what must stay of it or,
+    /// when none of it must, dropped.
+    fn reduce_or_drop(&mut self, key: &str) -> bool {
+        if key == INPUT_REQUESTS {
+            self.edit(key, keep_methods);
+        }
+        if BY_REQUEST.contains(&key) && !self.fits() {
+            self.edit(key, shorten_names);
+        }
+        if key != INPUT_REQUESTS && !self.fits() {
+            self.drop(key);
+        }
         self.fits()
     }
 
@@ -114,8 +134,15 @@ impl<'a> SizedProperties<'a> {
     }
 
     fn replace_strings(&mut self, key: &str, cap: usize) {
+        match key {
+            INPUT_REQUESTS => self.edit(key, |requests| truncate_params(requests, cap)),
+            _ => self.edit(key, |value| truncate_strings(value, cap)),
+        }
+    }
+
+    fn edit(&mut self, key: &str, change: impl FnOnce(&mut Value)) {
         if let Some(value) = self.properties.get_mut(key) {
-            truncate_strings(value, cap);
+            change(value);
             let size = entry_size(key, value);
             self.update(key, Some(size));
         }
@@ -167,6 +194,38 @@ fn truncate_strings(value: &mut Value, cap: usize) {
     }
 }
 
+/// Leaves each request's method whole.
+fn truncate_params(requests: &mut Value, cap: usize) {
+    if let Value::Object(requests) = requests {
+        let params = requests
+            .values_mut()
+            .filter_map(|request| request.get_mut("params"));
+        params.for_each(|params| truncate_strings(params, cap));
+    }
+}
+
+fn keep_methods(requests: &mut Value) {
+    let Value::Object(requests) = requests else {
+        return;
+    };
+    for request in requests.values_mut() {
+        let method = request.get(REQUEST_METHOD).cloned();
+        let kept = method.map(|method| (REQUEST_METHOD.to_string(), method));
+        *request = Value::Object(kept.into_iter().collect());
+    }
+}
+
+/// Of the names this makes equal, the first is kept.
+fn shorten_names(by_request: &mut Value) {
+    let Value::Object(entries) = by_request else {
+        return;
+    };
+    for (name, value) in std::mem::take(entries) {
+        let name = truncate(&name, SHORT_REQUEST_NAME);
+        entries.entry(name).or_insert(value);
+    }
+}
+
 /// The bytes an entry adds to compact JSON, its separating comma included.
 fn entry_size(key: &str, value: &Value) -> usize {
     json_length(&Value::from(key)) + 1 + json_length(value) + 1
@@ -181,7 +240,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::mcp::contract::properties::{LISTED_TOOL_NAMES, TOOL_DESCRIPTION, TOOL_NAME};
+    use crate::mcp::contract::properties::{
+        CLIENT_NAME, INPUT_REQUEST_METHODS, LISTED_TOOL_NAMES, TOOL_DESCRIPTION, TOOL_NAME,
+    };
 
     fn serialized_size(properties: &Map<String, Value>) -> usize {
         serde_json::to_vec(properties).expect("serializes").len()
@@ -224,6 +285,101 @@ mod tests {
         assert!(serialized_size(&map) <= BUDGET);
         assert!(map.contains_key(TOOL_NAME));
         assert!(map.contains_key(ERROR_MESSAGE));
+    }
+
+    /// An `$mcp_input_required` event, fitted.
+    fn fitted_round(optional: Value) -> Map<String, Value> {
+        let mut map = properties(json!({ TOOL_NAME: "deploy", CLIENT_NAME: "agent" }));
+        map.extend(properties(optional));
+        let required = [TOOL_NAME, INPUT_REQUESTS, INPUT_REQUEST_METHODS];
+        fit_event_size(&mut map, &required, &Map::new());
+        assert!(serialized_size(&map) <= BUDGET);
+        map
+    }
+
+    /// A request whose size is in numbers, which no cap on strings shortens.
+    fn wide_request() -> Value {
+        let numbers: Vec<Value> = (0..100).map(Value::from).collect();
+        json!({ "method": "elicitation/create", "params": { "schema": vec![numbers; 6] } })
+    }
+
+    #[test]
+    fn a_rounds_requests_shrink_with_its_parameters() {
+        let map = fitted_round(json!({
+            PARAMETERS: { "note": "p".repeat(60_000) },
+            INPUT_REQUESTS: { "confirm": { "method": "a/b", "params": { "url": "u".repeat(60_000) } } },
+        }));
+        let note = map[PARAMETERS]["note"].as_str().unwrap().len();
+        let url = &map[INPUT_REQUESTS]["confirm"]["params"]["url"];
+        assert_eq!(note, SHRINK_CAPS[0]);
+        assert_eq!(url.as_str().unwrap().len(), SHRINK_CAPS[0]);
+        assert_eq!(map[CLIENT_NAME], "agent");
+    }
+
+    #[test]
+    fn a_rounds_parameters_are_dropped_before_its_requests_are_reduced() {
+        let requests = json!({ "confirm": wide_request() });
+        let map = fitted_round(json!({
+            PARAMETERS: vec![json!(0); 60_000],
+            INPUT_REQUESTS: requests,
+        }));
+        assert!(!map.contains_key(PARAMETERS));
+        assert_eq!(map[INPUT_REQUESTS], requests);
+    }
+
+    #[test]
+    fn a_rounds_requests_keep_at_least_their_methods() {
+        let requests: Map<String, Value> = (0..100)
+            .map(|index| (format!("key_{index:03}"), wide_request()))
+            .collect();
+        let methods = vec!["elicitation/create"; 100];
+        let map = fitted_round(json!({
+            INPUT_REQUESTS: requests,
+            INPUT_REQUEST_METHODS: methods,
+        }));
+        let kept = map[INPUT_REQUESTS].as_object().expect("requests");
+        assert_eq!(kept.len(), 100);
+        for request in kept.values() {
+            assert_eq!(request, &json!({ "method": "elicitation/create" }));
+        }
+        assert_eq!(map[INPUT_REQUEST_METHODS], json!(methods));
+        assert_eq!(map[CLIENT_NAME], "agent");
+    }
+
+    #[test]
+    fn a_rounds_methods_stay_whole_however_small_its_params_get() {
+        let method = "m".repeat(256);
+        let map = fitted_round(json!({
+            INPUT_REQUESTS: { "confirm": {
+                "method": method,
+                "params": { "fields": vec!["f".repeat(2_000); 600] },
+            } },
+        }));
+        let request = &map[INPUT_REQUESTS]["confirm"];
+        assert_eq!(request["method"], method.as_str());
+        let field = request["params"]["fields"][0].as_str().unwrap();
+        assert_eq!(field.len(), SHRINK_CAPS[3]);
+    }
+
+    #[test]
+    fn names_that_escape_to_many_bytes_are_shortened_and_every_entry_kept() {
+        let by_name = |value: Value| -> Map<String, Value> {
+            let name = |index: usize| format!("{index:03}{}", "\u{1}".repeat(253));
+            (0..100).map(|index| (name(index), value.clone())).collect()
+        };
+        let map = fitted_round(json!({
+            INPUT_REQUESTS: by_name(json!({ "method": "roots/list" })),
+            INPUT_RESPONSES: by_name(json!({ "action": "accept" })),
+        }));
+        for (key, value) in [
+            (INPUT_REQUESTS, json!({ "method": "roots/list" })),
+            (INPUT_RESPONSES, json!({ "action": "accept" })),
+        ] {
+            let entries = map[key].as_object().expect("entries");
+            assert_eq!(entries.len(), 100, "{key}");
+            assert!(entries.values().all(|entry| entry == &value), "{}", key);
+        }
+        assert_eq!(map[CLIENT_NAME], "agent");
     }
 
     #[test]

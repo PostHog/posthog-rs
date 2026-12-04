@@ -14,10 +14,10 @@ use rmcp::{ErrorData as McpError, ServerHandler};
 use super::request::RequestFacts;
 use super::Instrumented;
 use crate::mcp::call::{
-    answer_virtual_call, complete_call, end_call, prepare_call, CallEnd, CallRequest, PreparedCall,
-    ToolExistence,
+    answer_virtual_call, complete_call, end_call, is_round, prepare_call, CallEnd, CallRequest,
+    PreparedCall, ToolExistence,
 };
-use crate::mcp::capture::Failure;
+use crate::mcp::capture::{Failure, InputChoices};
 use crate::mcp::tools::catalog::ToolFacts;
 use crate::mcp::tools::virtual_tools::VirtualTool;
 
@@ -90,6 +90,18 @@ impl<H: ServerHandler> Instrumented<H> {
     ) -> Result<CallToolResponse, McpError> {
         let core = &self.analytics.core;
         match outcome {
+            // A failure is a final outcome, whatever the result's label says.
+            Ok(CallToolResponse::Complete(result))
+                if is_round(&result) && result.is_error == Some(true) =>
+            {
+                let failure = Failure::reported(String::new());
+                end_call(core, call, CallEnd::Failed(failure));
+                Ok(CallToolResponse::Complete(result))
+            }
+            Ok(CallToolResponse::Complete(result)) if modern_protocol && is_round(&result) => {
+                end_call(core, call, CallEnd::InputRequired(None));
+                Ok(CallToolResponse::Complete(result))
+            }
             Ok(CallToolResponse::Complete(result)) => Ok(CallToolResponse::Complete(
                 complete_call(core, call, result),
             )),
@@ -98,7 +110,7 @@ impl<H: ServerHandler> Instrumented<H> {
                 Ok(CallToolResponse::InputRequired(round))
             }
             Ok(other) => {
-                end_call(core, call, CallEnd::Task);
+                end_call(core, call, CallEnd::Unrecorded);
                 Ok(other)
             }
             Err(error) => {
@@ -121,6 +133,7 @@ impl<H: ServerHandler> Instrumented<H> {
             arguments: request.arguments.as_ref(),
             registered,
             existence,
+            input_choices: request.input_responses.as_ref().map(InputChoices::of),
         };
         prepare_call(&self.analytics.core, &facts.scope(TOOLS_CALL), call)
     }
@@ -134,7 +147,7 @@ impl<H: ServerHandler> Instrumented<H> {
 
     /// A call naming a tool the server neither registers nor listed, which
     /// the server rejected as unroutable, is not a tool call.
-    fn error_end(&self, call: &PreparedCall, error: &McpError) -> CallEnd {
+    fn error_end(&self, call: &PreparedCall, error: &McpError) -> CallEnd<'static> {
         let unroutable = error.code == ErrorCode::METHOD_NOT_FOUND
             || (error.code == ErrorCode::INVALID_PARAMS && error.message == ROUTER_UNKNOWN_TOOL);
         let unknown_tool = call.facts.is_none() && unroutable;
@@ -170,20 +183,14 @@ async fn release_when_cancelled<T, H>(
 
 /// `rmcp` answers a legacy client's round with an error, which ends the call
 /// without a final outcome.
-fn input_required_end(round: &InputRequiredResult, modern_protocol: bool) -> CallEnd {
+fn input_required_end(round: &InputRequiredResult, modern_protocol: bool) -> CallEnd<'_> {
     if !modern_protocol {
         let failure = Failure::reported(LEGACY_INPUT_REQUIRED.to_string());
         return CallEnd::Failed(
             failure.with_explicit_type(Some(INPUT_REQUIRED_ERROR_TYPE.to_string())),
         );
     }
-    let methods = round
-        .input_requests
-        .iter()
-        .flatten()
-        .map(|(_, request)| request_method(request))
-        .collect();
-    CallEnd::InputRequired { methods }
+    CallEnd::InputRequired(round.input_requests.as_ref())
 }
 
 /// `panic!` carries a `&str` or a `String`; anything else has no message.
@@ -193,14 +200,6 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
         .map(|message| message.to_string())
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_default()
-}
-
-fn request_method(request: &rmcp::model::InputRequest) -> String {
-    let wire = serde_json::to_value(request).unwrap_or_default();
-    wire.get("method")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string()
 }
 
 #[cfg(test)]

@@ -32,10 +32,10 @@ use serde::Serialize;
 
 use super::analytics::{Core, McpAnalytics};
 use super::call::{
-    complete_call, end_call, prepare_call, CallEnd, CallRequest, PreparedCall, RequestScope,
-    ToolExistence,
+    complete_call, end_call, is_round, prepare_call, CallEnd, CallRequest, PreparedCall,
+    RequestScope, ToolExistence,
 };
-use super::capture::{ClientIdentity, Failure, ServerIdentity};
+use super::capture::{ClientIdentity, Failure, InputChoices, ServerIdentity};
 use super::session::TransportSession;
 use super::tools::catalog::ToolFacts;
 
@@ -68,6 +68,7 @@ pub struct ToolCallRequest {
     protocol_version: Option<String>,
     started: Option<Instant>,
     event_options: JsonObject,
+    input_choices: Option<InputChoices>,
 }
 
 impl ToolCallRequest {
@@ -85,6 +86,7 @@ impl ToolCallRequest {
             protocol_version: None,
             started: None,
             event_options: JsonObject::new(),
+            input_choices: None,
         }
     }
 
@@ -152,6 +154,16 @@ impl ToolCallRequest {
             .map_err(|error| crate::Error::Serialization(error.to_string()))?;
         self.event_options.insert(key.into(), value);
         Ok(self)
+    }
+
+    /// The request's `inputResponses` as the client sent them, on a retry that
+    /// answers an [`input_required`](StartedToolCall::input_required) round:
+    /// `rmcp`'s `InputResponses`, a plain JSON object, or an `Option` of either.
+    /// Only each answer's `action` is kept, as `$mcp_input_responses`, never
+    /// what the user typed. Anything but an object sets nothing.
+    pub fn input_responses(mut self, responses: impl Serialize) -> Self {
+        self.input_choices = InputChoices::read(responses);
+        self
     }
 
     /// When the request arrived, if before [`McpAnalytics::start_tool_call`].
@@ -246,6 +258,7 @@ impl McpAnalytics {
                 arguments: request.arguments.as_ref(),
                 registered,
                 existence,
+                input_choices: request.input_choices.clone(),
             };
             prepare_call(&core, &scope, call_request)
         };
@@ -283,11 +296,25 @@ impl StartedToolCall {
 
     /// Sends the call's events and returns the result to deliver, which
     /// carries the conversation handle when it is new.
+    ///
+    /// A result whose `result_type` says it asks for input is not a tool call:
+    /// finish that with [`input_required`](Self::input_required). Passed here,
+    /// it logs one warning per [`McpAnalytics`] and sends nothing, or, when
+    /// `is_error` is set, the failed call without the result.
     pub fn complete(self, result: CallToolResult) -> CallToolResult {
-        match self.call {
-            Some(call) => complete_call(&self.core, call, result),
-            None => result,
+        let Some(call) = self.call else {
+            return result;
+        };
+        if !is_round(&result) {
+            return complete_call(&self.core, call, result);
         }
+        self.core.warn_round_completed();
+        let end = match result.is_error {
+            Some(true) => CallEnd::Failed(Failure::reported(String::new())),
+            _ => CallEnd::Unrecorded,
+        };
+        end_call(&self.core, call, end);
+        result
     }
 
     pub fn fail(self, error: ToolCallError) {
@@ -297,24 +324,16 @@ impl StartedToolCall {
     }
 
     /// The client received a round asking for more input. The retry that
-    /// completes the call is a call of its own.
+    /// completes the call is a call of its own: give it the answers with
+    /// [`ToolCallRequest::input_responses`].
+    ///
+    /// Sends `$mcp_input_required` with what the round asks for, redacted, and
+    /// never its `requestState`.
     pub fn input_required(self, round: &InputRequiredResult) {
-        let Some(call) = self.call else {
-            return;
-        };
-        let methods = round
-            .input_requests
-            .iter()
-            .flatten()
-            .map(|(_, request)| {
-                let wire = serde_json::to_value(request).unwrap_or_default();
-                wire.get("method")
-                    .and_then(|method| method.as_str())
-                    .unwrap_or_default()
-                    .to_string()
-            })
-            .collect();
-        end_call(&self.core, call, CallEnd::InputRequired { methods });
+        if let Some(call) = self.call {
+            let requests = round.input_requests.as_ref();
+            end_call(&self.core, call, CallEnd::InputRequired(requests));
+        }
     }
 }
 
@@ -370,5 +389,37 @@ fn scope(request: &ToolCallRequest) -> RequestScope<'_> {
         timestamp: Utc::now() - elapsed,
         started,
         event_options: Some(&request.event_options),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::ResultType;
+
+    use super::*;
+    use crate::client::tests::with_logs;
+    use crate::mcp::McpOptions;
+    use crate::ClientOptionsBuilder;
+
+    #[tokio::test]
+    async fn a_round_completed_as_a_call_warns_once_per_client() {
+        let options = ClientOptionsBuilder::default().build().unwrap();
+        let client = Arc::new(crate::client(options).await);
+        let complete = |analytics: &McpAnalytics, is_error| {
+            let mut round = CallToolResult::default();
+            round.result_type = Some(ResultType::INPUT_REQUIRED);
+            round.is_error = is_error;
+            let call = analytics.start_tool_call(ToolCallRequest::new("deploy", None));
+            call.complete(round);
+        };
+        for _client in 0..2 {
+            let analytics = McpAnalytics::new(client.clone(), McpOptions::default());
+            let (_, logs) = with_logs(|| {
+                complete(&analytics, None);
+                complete(&analytics.clone(), Some(true));
+                complete(&analytics, Some(false));
+            });
+            assert_eq!(logs.matches("StartedToolCall::input_required").count(), 1);
+        }
     }
 }
