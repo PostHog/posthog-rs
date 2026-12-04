@@ -59,8 +59,17 @@ jobs:
       - name: Clippy (mcp)
         run: cargo clippy --tests --features mcp,tower -- -D warnings
 
+      - name: Clippy (laravel)
+        run: cargo clippy --tests --examples --features laravel-opentelemetry -- -D warnings
+
+      - name: Clippy (laravel testing)
+        run: cargo clippy --tests --features laravel-opentelemetry,laravel-testing -- -D warnings
+
       - name: Clippy (stateful)
         run: cargo clippy --tests --features stateful -- -D warnings
+
+      - name: Clippy (session replay)
+        run: cargo clippy --tests --features session-replay -- -D warnings
 
   public-api:
     name: Public API
@@ -72,7 +81,7 @@ jobs:
 
       - name: Install public API tooling
         run: |
-          rustup toolchain install nightly-2026-06-12 --profile minimal
+          rustup toolchain install nightly-2026-11-30 --profile minimal
           cargo install cargo-public-api --version 0.52.0 --locked
 
       - name: Check public API snapshot
@@ -103,6 +112,10 @@ jobs:
             toolchain: stable
             cache-key: mcp
             command: cargo build --verbose --features mcp
+          - name: MSRV of the laravel feature
+            toolchain: "1.99.0"
+            cache-key: msrv-laravel
+            command: cargo check --locked --package posthog --lib --features laravel-opentelemetry,laravel-testing
           - name: MSRV (async client)
             toolchain: "1.78.0"
             cache-key: msrv-async-client
@@ -119,6 +132,14 @@ jobs:
             toolchain: "1.78.0"
             cache-key: msrv-stateful-blocking
             command: cargo check --locked --package posthog --lib --no-default-features --features stateful,error-tracking,tls
+          - name: MSRV (session replay, async client)
+            toolchain: "1.78.0"
+            cache-key: msrv-replay-async
+            command: cargo check --locked --package posthog --lib --features session-replay
+          - name: MSRV (session replay, blocking client)
+            toolchain: "1.78.0"
+            cache-key: msrv-replay-blocking
+            command: cargo check --locked --package posthog --lib --no-default-features --features session-replay,error-tracking,tls
           - name: MSRV of the mcp feature
             toolchain: "1.88.0"
             cache-key: msrv-mcp
@@ -134,6 +155,11 @@ jobs:
 
       - name: Print Rust version
         run: rustc --version
+
+      # The laravel feature's dependencies need a newer Rust than the SDK's minimum.
+      - name: Drop the laravel feature for older Rust
+        if: startsWith(matrix.toolchain, '1.') && matrix.toolchain != '1.99.0'
+        run: scripts/msrv-lockfile.sh
 
       - name: Cache cargo
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -229,6 +255,9 @@ jobs:
           rustup toolchain install 1.78.0 --profile minimal
           rustup default 1.78.0
 
+      - name: Drop the laravel feature for older Rust
+        run: scripts/msrv-lockfile.sh
+
       - name: Check
         run: cargo check --locked -p posthog-rs-ffi --lib
 
@@ -261,6 +290,7 @@ jobs:
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    continue-on-error: ${{ matrix.unpinned == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -274,14 +304,28 @@ jobs:
           - name: Unit test (stateful, blocking client)
             cache-key: stateful-blocking
             command: cargo test --locked --no-default-features --features stateful,error-tracking,tls
-          - name: Stateful storage and transport (macOS)
+          - name: Unit test (session replay)
+            cache-key: session-replay
+            command: cargo test --locked --package posthog --features session-replay
+          - name: Unit test (session replay, blocking client)
+            cache-key: session-replay-blocking
+            command: cargo test --locked --package posthog --no-default-features --features session-replay,error-tracking,tls
+          - name: Stateful client, storage and transport (macOS)
             os: macos-latest
             cache-key: stateful-macos
-            command: 'cargo test --locked --lib --features stateful client::'
-          - name: Stateful storage and transport (Windows)
+            command: >-
+              cargo test --locked --lib --features stateful client::
+              && cargo test --locked --features stateful --test test_stateful_init --test test_stateful_capture --test test_stateful_drains --test test_stateful_identity --test test_stateful_consent --test test_stateful_properties --test test_stateful_sessions --test test_stateful_flag_targeting --test test_stateful_flag_reads --test test_stateful_flag_reporting --test test_stateful_flag_listeners
+              && cargo test --locked --no-default-features --features stateful,tls --lib client::stateful
+              && cargo test --locked --no-default-features --features stateful,tls --test test_stateful_init --test test_stateful_capture --test test_stateful_drains --test test_stateful_identity --test test_stateful_consent --test test_stateful_properties --test test_stateful_sessions --test test_stateful_flag_targeting --test test_stateful_flag_reads --test test_stateful_flag_reporting --test test_stateful_flag_listeners
+          - name: Stateful client, storage and transport (Windows)
             os: windows-latest
             cache-key: stateful-windows
-            command: 'cargo test --locked --lib --features stateful client::'
+            command: >-
+              cargo test --locked --lib --features stateful client::
+              && cargo test --locked --features stateful --test test_stateful_init --test test_stateful_capture --test test_stateful_drains --test test_stateful_identity --test test_stateful_consent --test test_stateful_properties --test test_stateful_sessions --test test_stateful_flag_targeting --test test_stateful_flag_reads --test test_stateful_flag_reporting --test test_stateful_flag_listeners
+              && cargo test --locked --no-default-features --features stateful,tls --lib client::stateful
+              && cargo test --locked --no-default-features --features stateful,tls --test test_stateful_init --test test_stateful_capture --test test_stateful_drains --test test_stateful_identity --test test_stateful_consent --test test_stateful_properties --test test_stateful_sessions --test test_stateful_flag_targeting --test test_stateful_flag_reads --test test_stateful_flag_reporting --test test_stateful_flag_listeners
           - name: Unit test (workspace)
             cache-key: workspace
             command: cargo test --workspace --exclude posthog-rs-ffi --verbose
@@ -304,9 +348,31 @@ jobs:
           - name: TLS without a built-in provider (blocking client)
             cache-key: tls-no-provider-blocking
             command: cargo test --verbose --no-default-features --features tls-no-provider --test test_tls_no_provider
+          - name: TLS without a built-in provider (stateful async client)
+            cache-key: tls-no-provider-stateful-async
+            command: cargo test --verbose --no-default-features --features stateful,async-client,tls-no-provider --test test_tls_no_provider
+          - name: TLS without a built-in provider (stateful blocking client)
+            cache-key: tls-no-provider-stateful-blocking
+            command: cargo test --verbose --no-default-features --features stateful,tls-no-provider --test test_tls_no_provider
           - name: Unit test (mcp)
             cache-key: mcp
             command: cargo test --verbose --features mcp,tower
+          - name: Unit test (laravel)
+            cache-key: laravel
+            command: >-
+              cargo test --locked --features laravel-opentelemetry,laravel-testing --test test_laravel
+              && cargo test --locked --features laravel-opentelemetry,laravel-testing --lib laravel::
+              && cargo test --locked --features laravel --test test_laravel
+          # The laravel-rust requirement accepts every 0.1 beta, so test the newest one too.
+          # It builds unreviewed code, so it doesn't save a cache that other jobs restore,
+          # and an upstream beta release doesn't fail unrelated pull requests.
+          - name: Unit test (laravel, newest 0.1)
+            cache-key: laravel-newest
+            unpinned: true
+            command: >-
+              cargo update --package laravel-rust
+              && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
+              && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
           - name: E2E test
             cache-key: e2e
             command: cargo test --verbose --features e2e-test,tls --no-default-features
@@ -320,6 +386,7 @@ jobs:
           rustup default stable
 
       - name: Cache cargo
+        if: matrix.unpinned != true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

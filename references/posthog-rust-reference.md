@@ -38,11 +38,17 @@ tableOfContents:
   - value: "Evaluate flags"
     url: evaluate-flags
     depth: 0
+  - value: "Get remote config payload"
+    url: get-remote-config-payload
+    depth: 0
   - value: "Group identify"
     url: group-identify
     depth: 0
   - value: "Is feature enabled"
     url: is-feature-enabled
+    depth: 0
+  - value: "Reload feature flags"
+    url: reload-feature-flags
     depth: 0
   - value: "Shutdown"
     url: shutdown
@@ -571,8 +577,872 @@ pub fn emails(&self) -> Emails<'_>
 Transactional email: send email from templates made in PostHog or from
 content your code rendered, and read the status of each email sent.
 
-Needs `secret_key` set to a Project Secret API Key with the
-`transactional_email:write` scope. See [`Emails`](#emails) for setup.
+Send a [`CodeEmail`](#codeemail) or a
+[`TemplateEmail`](#templateemail) with [`Emails::send`](#emailssend), and read
+its status with [`Emails::get`](#emailsget). Needs `secret_key` set to a Project
+Secret API Key with the `transactional_email:write` scope, and
+`app_host` when `host` isn't PostHog Cloud. See [`Emails`](#emails) for setup,
+attachments and retries.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+Use 1.1.2 or later of either: earlier releases call the
+`/api/projects/@current/messaging/` routes, which PostHog is removing.
+
+### `Emails`
+
+```rust
+pub struct Emails<'a>
+```
+
+Transactional email on a `Client`: sends email from
+templates made in PostHog or from content your code rendered, and reads the
+status of each email it sent. Get it with
+[`Client::emails`](#clientemails).
+
+#### Setup
+
+1. Create a project secret API key (`phs_...`) with the "Send transactional
+   email" preset (`transactional_email:write`) in your project settings, and
+   set it as the client's `secret_key`. Add `transactional_email:read` too if
+   you read email statuses with a key that can't send. Keys made with
+   `hog_flow:write` still work. The project API key (`phc_...`) captures
+   events but can't send email.
+2. On PostHog Cloud, set `host` to your region, such as
+   `https://eu.i.posthog.com`, and the client sends email to that region's
+   app host. For any other `host`, such as a reverse proxy, set `app_host`
+   to your PostHog app host: the proxy must not receive the secret key.
+   The client also sends the secret key to `host` when
+   `enable_local_evaluation` loads flag definitions and when you call
+   `get_remote_config_payload`. When that proxy must not see the key, send
+   email from its own client whose `host` is PostHog's, and leave
+   `secret_key` off the proxy client. From 1.1.2, email goes to `/api/messaging/` on the app host,
+   which a self-hosted PostHog serves from its 2026-11-18 version.
+3. To send a template made in PostHog, open it under Workflows, make it
+   transactional and copy its ID.
+
+A result means PostHog queued the email. Delivery happens later: read it
+with [`Emails::get`](#emailsget).
+
+#### Copies and attachments
+
+A [`CodeEmail`](#codeemail) takes `cc`, `bcc` and files: add each
+with [`cc`](#codeemailcc), [`bcc`](#codeemailbcc) and
+[`attachment`](#codeemailattachment). PostHog takes at most 10
+addresses in each of `cc` and `bcc`. An email carries at most 10 files and
+40 MB after Base64 encoding, which leaves about 29 MB for the files. The
+40 MB counts the bodies and the subject too, and the HTML twice when the
+email has no text, because PostHog then sends text it derives from the HTML.
+The client checks both before it sends anything, and refuses the send with
+`too_many_attachments` or `message_too_large`.
+A template made in PostHog sets its own recipients and content, so a
+[`TemplateEmail`](#templateemail) takes none of them.
+
+The client sends files in two steps. It asks PostHog which files it lacks,
+naming each by its SHA-256 and size, and uploads those straight to
+PostHog's file store, without your secret key. A file this project sent
+before isn't uploaded again. Once every upload succeeded, it sends the email
+naming each file by its SHA-256. If the file store refuses an upload, the
+send fails with `attachment_upload_failed` and the store's answer in
+[`why`](#emailerrorwhy), and no email is sent. A PostHog without
+the upload route, a project with sending email from code off, or an
+`app_host` that isn't PostHog's answers the upload request with `404`: the
+send fails with PostHog's answer, such as `not_found`, on `attachments`,
+and no email is sent. Allow your app to reach the file store's host as
+well as your PostHog app host.
+
+Uploads go only over https: when PostHog names a file store URL that isn't
+https, the send fails with `api_error` on that attachment before any
+upload, and no email is sent. Fix the file store's URL. Only an `app_host` that is itself plain
+`http`, such as a PostHog on your own machine, lets files upload over plain
+`http`. Uploads go through a client the SDK builds, even when you supply
+your own HTTP client, so your client's default headers never reach the
+file store. That client follows no redirect, so a file never moves to
+another host, trusts the system's root certificates, and takes its proxy
+from the environment, such as `HTTPS_PROXY`. None of your client's own
+settings apply to uploads: a root certificate, TLS option or proxy set in
+code doesn't reach them.
+
+#### Timeouts and retries
+
+Each request times out after `email_request_timeout_seconds`, 15 by
+default. A request retries network errors, rate limits other than
+`quota_limited`, a send still in flight and an unavailable service
+`email_request_max_retries` times, 2 by default. Retry `n`, counting from
+0, waits about `2^n` seconds, at most 30, so 1 and then 2 seconds by
+default, or the server's `Retry-After` when that is longer. A `Retry-After` over 30 seconds fails at
+once. An upload also retries the file store's `500`, `502` and `504`. An
+upload gets one more second for each 128 KiB of its file, so a
+29 MB file has about 4 minutes. Every attempt of a send carries the same
+idempotency key, so a retry never sends twice. When a job runner already retries the send, set
+`max_retries(0)` on it and pass an idempotency key that names the email.
+PostHog keeps an idempotency key for 7 days, so finish every retry within
+7 days. A status read retries the same errors, but never `not_found`.
+
+#### Moving from another email provider
+
+Set `migrated_from`, such as `"resend"`, on the client, so PostHog knows
+where your sends came from.
+
+#### `Emails::send`
+
+```rust
+pub async fn send(&self, email: impl Into<SendEmail>) -> Result<SendEmailResult, EmailError>
+```
+
+Queues one email, from a template made in PostHog or from content your
+code rendered.
+
+`Ok` means PostHog queued the email, not that it was delivered. Network
+errors, rate limits other than `quota_limited`, a send with the same
+idempotency key still in flight and an unavailable service are retried with the same idempotency
+key, up to the email's `max_retries` or the client's
+`email_request_max_retries`. The result's `id` is the message ID that
+[`get`](#emailsget) takes.
+
+A [`CodeEmail`](#codeemail) with attachments first asks PostHog
+which files it lacks, uploads those straight to PostHog's file store,
+then sends the email naming each file by its SHA-256.
+
+##### Errors
+
+Returns an [`EmailError`](#emailerror) when an argument check fails, the client is
+disabled, shut down or has no `secret_key`, the file store refused an
+upload (`attachment_upload_failed`), or PostHog did not queue the
+email. Branch on [`EmailError::code`](#emailerrorcode), never on the message.
+
+##### Examples
+
+```rust
+use posthog::{ClientOptionsBuilder, CodeEmail, TemplateEmail};
+use serde_json::json;
+
+let options = ClientOptionsBuilder::default()
+    .api_key("phc_...".to_string())
+    .secret_key("phs_...")
+    .host("https://eu.i.posthog.com")
+    .build()
+    .unwrap();
+let posthog = posthog::client(options).await;
+
+// Content your code rendered, such as React Email output.
+let sent = posthog
+    .emails()
+    .send(
+        CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
+            .html(rendered_html)
+            .distinct_id("user_123")
+            .idempotency_key("password-reset:reset_456"),
+    )
+    .await?;
+println!("queued {}", sent.id);
+
+// A template made in PostHog.
+posthog
+    .emails()
+    .send(
+        TemplateEmail::new("jane@example.com", "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b")
+            .template_data(json!({ "name": "Jane" }))
+            .distinct_id("user_123")
+            .idempotency_key("welcome:user_123"),
+    )
+    .await?;
+```
+
+#### `Emails::get`
+
+```rust
+pub async fn get(&self, message_id: &str) -> Result<EmailStatus, EmailError>
+```
+
+Reads the status of an email that [`send`](#emailssend) queued, for 30
+days after the send. A key with only `transactional_email:read` can read
+statuses but not send. The [`EmailStatus`](#emailstatus) holds an
+[`EmailDeliveryStatus`](#emaildeliverystatus), and its `as_str()`
+gives the status as PostHog sends it.
+
+##### Errors
+
+Returns an [`EmailError`](#emailerror) when `message_id` is not a message ID, the
+client can't reach PostHog, or PostHog answered with an error. The code
+is `not_found` when no email of this project has the ID, when the email
+is older than 30 days, or for a few seconds after the send. The client
+doesn't retry `not_found`: right after a send, wait a few seconds and
+call again before you treat the email as missing.
+
+### `CodeEmail`
+
+```rust
+pub struct CodeEmail
+```
+
+One email whose content your code rendered, such as React Email output,
+named by a key. PostHog sends it as is.
+
+It needs [`new`](#codeemailnew), and [`html`](#codeemailhtml), [`text`](#codeemailtext)
+or both. Every other method is optional. Without `text`, PostHog derives
+it from the `html`. To send a React email, render it to HTML in your app
+and pass the HTML.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+Use 1.1.2 or later of either: earlier releases call the
+`/api/projects/@current/messaging/` routes, which PostHog is removing. On
+`posthog-rs`, [`sensitive`](#codeemailsensitive) and
+[`tracking`](#codeemailtracking) need 0.32.0, and [`cc`](#codeemailcc),
+[`bcc`](#codeemailbcc) and [`attachment`](#codeemailattachment) need 0.33.0.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
+    .html(rendered_html)
+    .from("Acme <security@example.com>")
+    .distinct_id("user_123");
+```
+
+#### `CodeEmail::new`
+
+```rust
+pub fn new(to: impl Into<String>, template_key: impl Into<String>, subject: impl Into<String>) -> Self
+```
+
+An email to one recipient address, with a subject.
+
+`template_key` names the email, such as `"password-reset"`, so its
+metrics, logs and status group under it in PostHog. It takes letters,
+digits, hyphens and underscores, at most 400.
+
+#### `CodeEmail::html`
+
+```rust
+pub fn html(self, html: impl Into<String>) -> Self
+```
+
+The HTML body.
+
+#### `CodeEmail::text`
+
+```rust
+pub fn text(self, text: impl Into<String>) -> Self
+```
+
+The plain-text body.
+
+#### `CodeEmail::from`
+
+```rust
+pub fn from(self, from: impl Into<String>) -> Self
+```
+
+A verified sender, such as `"Acme <security@example.com>"`. Without
+it, PostHog uses the project's default sender.
+
+#### `CodeEmail::reply_to`
+
+```rust
+pub fn reply_to(self, address: impl Into<String>) -> Self
+```
+
+Adds a reply-to address. Call it again to add more.
+
+#### `CodeEmail::cc`
+
+```rust
+pub fn cc(self, address: impl Into<String>) -> Self
+```
+
+Adds an address that gets a visible copy. Call it again to add more,
+at most 10. Each is a bare address, such as `"finance@example.com"`,
+with no name.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
+
+#### `CodeEmail::bcc`
+
+```rust
+pub fn bcc(self, address: impl Into<String>) -> Self
+```
+
+Adds an address that gets a copy the other recipients never see. Call
+it again to add more, at most 10. Each is a bare address, with no name.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
+
+#### `CodeEmail::attachment`
+
+```rust
+pub fn attachment(self, attachment: EmailAttachment) -> Self
+```
+
+Adds a file to the email. Call it again to add more, at most 10 files
+and 40 MB for the whole email after Base64 encoding, which leaves about
+29 MB for the files. The 40 MB counts the bodies too, and the HTML twice
+without text, because PostHog derives the text from it. PostHog refuses a file type that mailbox providers
+block, such as `.exe`.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.33.0 or later.
+
+#### `CodeEmail::header`
+
+```rust
+pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Adds a header to the email itself, not to the request to PostHog. Call
+it again to add more. A name you set twice, with the same
+capitalization, keeps the last value. Names that differ only in case,
+such as `X-Note` and `x-note`, are two headers, and PostHog refuses the
+send with `invalid_header`.
+
+PostHog takes at most 8 headers: `In-Reply-To`, `References`,
+`List-Unsubscribe`, `List-Unsubscribe-Post`, `List-Id` and any `X-`
+header, except `X-PostHog-` and `X-SES-` headers. A value is at most 870
+ASCII characters with no line breaks. Only an `X-` header takes
+non-ASCII text, up to 200 UTF-8 bytes. A header PostHog sets itself,
+such as `List-Unsubscribe` on marketing email, keeps PostHog's value.
+PostHog checks the headers, not the client, and refuses the send with
+`invalid_header`.
+
+A [`TemplateEmail`](#templateemail) takes no headers. PostHog's test sender refuses a
+send with headers with `sandbox_fields_unsupported`.
+
+Needs `posthog` or `posthog-rs` 1.15.0 or later.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "order-shipped", "Your order shipped")
+    .html("<p>Your order is on its way.</p>")
+    .header("X-Entity-Ref-ID", "order-1234");
+```
+
+#### `CodeEmail::tag`
+
+```rust
+pub fn tag(self, name: impl Into<String>, value: impl Into<String>) -> Self
+```
+
+Adds a tag that PostHog puts on the email's events as `$email_tags`, so
+you can break them down by it, such as by `properties.$email_tags.plan`.
+Call it again to add more. A name you set twice keeps the last value.
+
+The `$workflows_email_sent`, delivered, opened, clicked and bounced
+events carry the tags. PostHog takes at most 10 tags. A name is 1 to 64
+letters, digits, `_` and `-`, and starts with a letter or digit. A value
+is 1 to 256 of the same characters. PostHog checks the tags, not the
+client, and refuses the send with `invalid_tag`.
+
+A [`TemplateEmail`](#templateemail) takes no tags. PostHog's test sender refuses a send
+with tags with `sandbox_fields_unsupported`.
+
+Needs `posthog` or `posthog-rs` 1.15.0 or later.
+
+```rust
+use posthog::CodeEmail;
+
+let email = CodeEmail::new("jane@example.com", "order-shipped", "Your order shipped")
+    .html("<p>Your order is on its way.</p>")
+    .tag("plan", "pro")
+    .tag("flow", "order-shipped");
+```
+
+#### `CodeEmail::sensitive`
+
+```rust
+pub fn sensitive(self, sensitive: bool) -> Self
+```
+
+Whether the email carries a login link, a reset token or a code.
+PostHog keeps a sensitive email's links unchanged, leaves its subject
+off engagement events and keeps its content out of logs.
+
+Without it, the email takes the setting of the saved template whose
+key is the email's `template_key`, or is sensitive when no template has
+that key.
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.32.0 or later.
+
+```rust
+use posthog::CodeEmail;
+
+// The digest carries no login link, reset token or code, so PostHog
+// counts its clicks too.
+let email = CodeEmail::new("jane@example.com", "weekly-digest", "Your weekly digest")
+    .html(r#"<p><a href="https://example.com/blog">Read this week's posts</a></p>"#)
+    .sensitive(false);
+```
+
+#### `CodeEmail::tracking`
+
+```rust
+pub fn tracking(self, tracking: impl Into<EmailTracking>) -> Self
+```
+
+What PostHog tracks for this email: [`EmailTracking::On`](#emailtracking),
+[`EmailTracking::Off`](#emailtracking), or [`EmailTrackingOptions`](#emailtrackingoptions) to set each kind on
+its own. Takes a `bool` too.
+
+Without it, PostHog counts opens, captures engagement events, and
+rewrites links to count clicks only when the email isn't
+[`sensitive`](#codeemailsensitive).
+
+Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.32.0 or later.
+
+```rust
+use posthog::{CodeEmail, EmailTrackingOptions};
+
+// Count the digest's clicks, but capture no engagement events.
+let email = CodeEmail::new("jane@example.com", "weekly-digest", "Your weekly digest")
+    .html(r#"<p><a href="https://example.com/blog">Read this week's posts</a></p>"#)
+    .tracking(EmailTrackingOptions::new().clicks(true).engagement(false));
+```
+
+#### `CodeEmail::capture_engagement`
+
+```rust
+pub fn capture_engagement(self, capture: bool) -> Self
+```
+
+Whether PostHog captures the email's engagement events (sent,
+delivered, opened, clicked, bounced) as events of the recipient.
+Defaults to `true`. A project whose admin turned engagement capture off
+captures nothing, whatever the send asks. PostHog refuses a send that
+sets both this and [`tracking`](#codeemailtracking).
+
+#### `CodeEmail::category`
+
+```rust
+pub fn category(self, category: impl Into<String>) -> Self
+```
+
+Deprecated: email sent from code is transactional only. A send that
+sets a category fails before any request with an
+[`EmailErrorKind::ValidationError`](#emailerrorkind)
+whose code is `invalid_form` and whose field is `category`, and sends
+nothing. The SDK never sends the category to PostHog. Send marketing
+email through a PostHog workflow, where opt-outs apply.
+
+#### `CodeEmail::distinct_id`
+
+```rust
+pub fn distinct_id(self, distinct_id: impl Into<String>) -> Self
+```
+
+The recipient's distinct ID in your product. The email's events go to
+this person. Without it, they go to a person whose distinct ID is the
+email address.
+
+#### `CodeEmail::idempotency_key`
+
+```rust
+pub fn idempotency_key(self, key: impl Into<String>) -> Self
+```
+
+1 to 255 visible ASCII characters.
+
+A send with a key that PostHog already accepted queues nothing and
+returns the first send's result. The same key for another email returns
+`idempotency_key_reused`. Without a key, the client makes a UUID that
+covers its own retries of this call. Pass a key derived from what the
+email is for, such as `password-reset:user_123:<request id>`, to cover
+retries outside this call too. PostHog keeps a key for 7 days after it
+queues the email, so a retry after that can send the email twice.
+
+#### `CodeEmail::max_retries`
+
+```rust
+pub fn max_retries(self, max_retries: u32) -> Self
+```
+
+Overrides the client's `email_request_max_retries` for this send. `0`
+turns retries off.
+
+### `TemplateEmail`
+
+```rust
+pub struct TemplateEmail
+```
+
+One email from an email template made transactional in PostHog, sent by
+the template's ID.
+
+The template sets its own sender, subject and content. Only
+[`new`](#templateemailnew) is required. Needs `posthog` 1.0.0 or later, or
+`posthog-rs` 0.31.0 or later.
+Use 1.1.2 or later of either: earlier releases call the
+`/api/projects/@current/messaging/` routes, which PostHog is removing.
+
+```rust
+use posthog::TemplateEmail;
+use serde_json::json;
+
+let email = TemplateEmail::new("jane@example.com", "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b")
+    .template_data(json!({ "name": "Jane" }))
+    .distinct_id("user_123")
+    .idempotency_key("welcome:user_123");
+```
+
+#### `TemplateEmail::new`
+
+```rust
+pub fn new(to: impl Into<String>, template_id: impl Into<String>) -> Self
+```
+
+An email to one recipient address from the template with this UUID.
+
+#### `TemplateEmail::template_data`
+
+```rust
+pub fn template_data(self, data: Value) -> Self
+```
+
+Values for the template's `{{ variables.* }}` placeholders, as a JSON
+object. Sent as `message_data`.
+
+#### `TemplateEmail::distinct_id`
+
+```rust
+pub fn distinct_id(self, distinct_id: impl Into<String>) -> Self
+```
+
+The recipient's distinct ID in your product. The email's events go to
+this person. Without it, they go to a person whose distinct ID is the
+email address.
+
+#### `TemplateEmail::idempotency_key`
+
+```rust
+pub fn idempotency_key(self, key: impl Into<String>) -> Self
+```
+
+1 to 255 visible ASCII characters. See [`CodeEmail::idempotency_key`](#codeemailidempotency_key).
+
+#### `TemplateEmail::max_retries`
+
+```rust
+pub fn max_retries(self, max_retries: u32) -> Self
+```
+
+Overrides the client's `email_request_max_retries` for this send. `0`
+turns retries off.
+
+### `SendEmail`
+
+```rust
+pub enum SendEmail
+```
+
+**Variants**
+
+- `Template(TemplateEmail)` - A template made transactional in PostHog.
+- `Code(CodeEmail)` - Content your code rendered.
+
+An email for [`Emails::send`](#emailssend): a template made in
+PostHog, or content your code rendered.
+
+### `SendEmailResult`
+
+```rust
+pub struct SendEmailResult
+```
+
+**Fields**
+
+- `id: String` - The queued email's message ID.
+- `replayed: bool` - True when PostHog had already accepted this idempotency key and returned the first send's result.
+- `warnings: Vec<EmailWarning>` - Warnings PostHog returned with the email. The client also logs each one.
+
+The queued email.
+
+A result means PostHog queued the email, not that it was delivered. Read
+its delivery status with [`Emails::get`](#emailsget).
+
+### `EmailStatus`
+
+```rust
+pub struct EmailStatus
+```
+
+**Fields**
+
+- `id: String` - The message ID that `send` returned.
+- `status: EmailDeliveryStatus` - What happened to the email.
+- `created_at: chrono::DateTime<chrono::Utc>` - When PostHog queued the email.
+- `status_at: chrono::DateTime<chrono::Utc>` - When the email reached its current status.
+- `reason: Option<String>` - Why a failed email was not sent, such as `provider_error` or `recipient_suppressed`, or the bounce type of a bounced email: `hard`, `soft` or `unknown`. `None` otherwise.
+
+The status of an email that [`Emails::send`](#emailssend) queued.
+
+### `EmailDeliveryStatus`
+
+```rust
+pub enum EmailDeliveryStatus
+```
+
+**Variants**
+
+- `Queued` - The email waits to go out.
+- `Sent` - PostHog handed the email to the email provider.
+- `Failed` - The email was not sent, and the status's `reason` says why.
+- `Delivered` - The recipient's mail server accepted the email.
+- `Bounced` - The recipient's mail provider reported a bounce after delivery.
+- `Complained` - The recipient marked the email as spam.
+- `Other(String)` - A status this SDK version doesn't know, as PostHog sent it.
+
+What happened to an email. Later SDK versions can know statuses that this
+one passes through as [`Other`](#emaildeliverystatus).
+
+#### `EmailDeliveryStatus::as_str`
+
+```rust
+pub fn as_str(&self) -> &str
+```
+
+The status as PostHog sends it, such as `"delivered"`.
+
+### `EmailWarning`
+
+```rust
+pub struct EmailWarning
+```
+
+**Fields**
+
+- `code: String` - The warning's stable code.
+- `message: String` - What the warning is about, in words.
+- `fix: Option<String>` - How to fix it, when PostHog said.
+
+A warning PostHog returned with a queued email.
+
+### `EmailError`
+
+```rust
+pub struct EmailError
+```
+
+PostHog did not queue the email or read its status, or the client could not
+tell whether it did.
+
+Branch on [`code`](#emailerrorcode), PostHog's stable error code such as
+`quota_limited`, or on [`kind`](#emailerrorkind), a coarse category. The message
+never holds the secret key or the request body.
+
+#### `EmailError::kind`
+
+```rust
+pub fn kind(&self) -> EmailErrorKind
+```
+
+The coarse category of the failure.
+
+#### `EmailError::code`
+
+```rust
+pub fn code(&self) -> &str
+```
+
+PostHog's error code, such as `quota_limited` or `recipient_suppressed`,
+or an SDK code, such as `network_error`, `missing_secret_key` or
+`invalid_template_id`.
+
+#### `EmailError::message`
+
+```rust
+pub fn message(&self) -> &str
+```
+
+What went wrong, in words.
+
+#### `EmailError::status`
+
+```rust
+pub fn status(&self) -> Option<u16>
+```
+
+The HTTP status, when PostHog answered, or the file store's status for
+`attachment_upload_failed`.
+
+#### `EmailError::why`
+
+```rust
+pub fn why(&self) -> Option<&str>
+```
+
+Why PostHog refused the request, when it said.
+
+#### `EmailError::fix`
+
+```rust
+pub fn fix(&self) -> Option<&str>
+```
+
+How to fix the request, when PostHog or the SDK said.
+
+#### `EmailError::docs_url`
+
+```rust
+pub fn docs_url(&self) -> Option<&str>
+```
+
+A link to the docs for this error, when PostHog gave one.
+
+#### `EmailError::field`
+
+```rust
+pub fn field(&self) -> Option<&str>
+```
+
+The request field the error is about, such as `to`, when one is known.
+
+#### `EmailError::retry_after`
+
+```rust
+pub fn retry_after(&self) -> Option<Duration>
+```
+
+How long PostHog asked the client to wait before it sends again, from
+the `Retry-After` header of a `429` or `503`.
+
+### `EmailErrorKind`
+
+```rust
+pub enum EmailErrorKind
+```
+
+**Variants**
+
+- `ValidationError` - The send was malformed: a local argument check failed, such as `too_many_attachments` or `message_too_large`, or PostHog answered `400`, a `409` with `template_outdated`, or a `422` other than a reused idempotency key.
+- `MissingApiKey` - The client has no secret key, or PostHog answered `401`.
+- `InvalidPermission` - PostHog answered `403`: the secret key lacks the scope.
+- `NotFound` - PostHog answered `404`: no such template or email in this project, or, for a send with files, no upload route.
+- `ConcurrentIdempotentRequests` - PostHog answered `409`: a send with the same idempotency key is still in flight.
+- `InvalidIdempotentRequest` - PostHog answered `422` with `idempotency_key_reused`: the key was already used for a different email.
+- `RateLimitExceeded` - PostHog answered `429`: too many requests.
+- `MonthlyQuotaExceeded` - PostHog answered `429` with `quota_limited`: the monthly quota is spent.
+- `ServiceUnavailable` - PostHog answered `503`, the file store answered `500`, `502`, `503` or `504` to an upload, or the request failed on the network.
+- `ApplicationError` - Anything else.
+
+A coarse category of an [`EmailError`](#emailerror), for code that branches on the kind
+of failure rather than on the exact [`code`](#emailerrorcode).
+
+#### `EmailErrorKind::as_str`
+
+```rust
+pub fn as_str(self) -> &'static str
+```
+
+The kind's name, such as `"validation_error"`, as every PostHog SDK
+spells it.
+
+### `EmailAttachment`
+
+```rust
+pub struct EmailAttachment
+```
+
+A file sent with a [`CodeEmail`](#codeemail).
+
+PostHog can't fetch a file from a path or URL: read the file and pass its
+bytes. Before the send, the client uploads each file PostHog doesn't have
+yet straight to PostHog's file store, then sends the email naming each file
+by its SHA-256. Its `Debug` output never shows the content.
+
+```rust
+use posthog::{CodeEmail, EmailAttachment};
+
+let email = CodeEmail::new("jane@example.com", "invoice", "Your invoice")
+    .html(r#"<img src="cid:logo"><p>Your invoice is attached.</p>"#)
+    .attachment(EmailAttachment::new("invoice.pdf", invoice_pdf))
+    .attachment(EmailAttachment::new("logo.png", logo_png).content_id("logo"));
+```
+
+#### `EmailAttachment::new`
+
+```rust
+pub fn new(filename: impl Into<String>, content: impl Into<Vec<u8>>) -> Self
+```
+
+A file from its bytes, with the name the recipient sees, such as
+`"invoice.pdf"`. The client hashes the bytes here, once.
+
+#### `EmailAttachment::content_type`
+
+```rust
+pub fn content_type(self, content_type: impl Into<String>) -> Self
+```
+
+The MIME type, such as `"application/pdf"`. Without it, the type
+follows from the file name.
+
+#### `EmailAttachment::content_id`
+
+```rust
+pub fn content_id(self, content_id: impl Into<String>) -> Self
+```
+
+Shows the file inline: the HTML references it as `cid:<content_id>`,
+such as `<img src="cid:logo">` for `"logo"`.
+
+### `EmailTracking`
+
+```rust
+pub enum EmailTracking
+```
+
+**Variants**
+
+- `On` - Tracks opens and clicks and captures engagement events. Use it only when the email's links are safe to send through a redirect.
+- `Off` - Turns off every kind of tracking, including kinds PostHog adds later. PostHog then can't count the email's opens and clicks, and captures no engagement events.
+- `Custom(EmailTrackingOptions)` - Sets each kind of tracking on its own.
+
+What PostHog tracks for a [`CodeEmail`](#codeemail). A `bool` or an
+[`EmailTrackingOptions`](#emailtrackingoptions) converts into it.
+
+### `EmailTrackingOptions`
+
+```rust
+pub struct EmailTrackingOptions
+```
+
+Each kind of tracking of a [`CodeEmail`](#codeemail), on or off. A kind you don't set
+keeps its default.
+
+#### `EmailTrackingOptions::new`
+
+```rust
+pub fn new() -> Self
+```
+
+Every kind at its default.
+
+#### `EmailTrackingOptions::opens`
+
+```rust
+pub fn opens(self, track: bool) -> Self
+```
+
+Whether PostHog adds its open pixel to count opens. Defaults to `true`.
+With opens off, PostHog counts no clicks, and refuses clicks on.
+
+#### `EmailTrackingOptions::clicks`
+
+```rust
+pub fn clicks(self, track: bool) -> Self
+```
+
+Whether PostHog rewrites the email's links to count clicks. Defaults to
+`true` when the email isn't [`sensitive`](#codeemailsensitive) and
+`false` when it is. Turn it on only when the links are safe to send
+through a redirect, so not for a login or password reset link. A link with a
+`data-ph-no-track` attribute is never rewritten.
+
+#### `EmailTrackingOptions::engagement`
+
+```rust
+pub fn engagement(self, capture: bool) -> Self
+```
+
+Whether PostHog captures the email's engagement events, such as opens
+and clicks, as events of the recipient. Defaults to `true`.
 
 ## Flush
 
@@ -613,6 +1483,10 @@ Return the JSON payload associated with `key`, if any.
 
 This call does **not** count as an access and does **not** fire any
 event, matching the behavior documented for server-side SDKs.
+
+Flag evaluation through `/flags` does not return a remote config flag that
+has an encrypted payload. Read it with
+[`Client::get_remote_config_payload`](#clientget_remote_config_payload).
 
 ## Get feature flag result
 
@@ -661,14 +1535,71 @@ without an extra `/flags` request.
 #### Parameters
 
 - `distinct_id`: User distinct ID. Empty values return an empty snapshot.
-- `options`: Optional groups, properties, GeoIP override, local-only
-  mode, and flag-key filtering.
+- `options`: Optional groups, properties, device ID, GeoIP override,
+  local-only mode, and flag-key filtering.
 
 #### Errors
 
 Returns [`Error::Connection`](#error) or [`Error::Serialization`](#error) when remote
-evaluation is required and the `/flags` request fails before any local
-results are available.
+evaluation is required and the `/flags` request fails when local
+evaluation produced no value and left no flag unresolved.
+
+When local evaluation produced values or left flags unresolved, a failed
+`/flags` request returns the snapshot instead, so the values and
+[`FeatureFlagEvaluations::unresolved_flags`](#featureflagevaluationsunresolved_flags) can be read. The snapshot's
+`$feature_flag_called` events report the failure. To observe the failed
+request itself, register a hook with
+[`ClientOptionsBuilder::on_error`](#clientoptionsbuilderon_error),
+which receives it as [`PostHogError::FeatureFlags`](#posthogerror).
+
+Returns [`Error::InvalidArgument`](#error) when a known-absent key list in
+`options` has more than 1000 keys.
+
+## Get remote config payload
+
+### `Client::get_remote_config_payload`
+
+```rust
+pub async fn get_remote_config_payload<K: Into<String>>(&self, flag_key: K) -> Result<Option<serde_json::Value>, Error>
+```
+
+Fetch the payload of a remote config flag by key, with no distinct ID.
+
+Use this method, not [`Client::evaluate_flags`](#clientevaluate_flags) with
+[`FeatureFlagEvaluations::get_flag_payload`](#featureflagevaluationsget_flag_payload), for a remote config flag, and
+always when the payload is encrypted: flag evaluation through `/flags` does
+not return a remote config flag that has an encrypted payload. The method
+needs `secret_key`. A personal API key (`phx_...`) returns an encrypted
+payload decrypted, and a project secret API key (`phs_...`) returns it
+redacted.
+
+Remote config flags serve one payload to everyone. This method reads it
+from the PostHog API, so it works without local evaluation and sends no
+`$feature_flag_called` event.
+
+#### Parameters
+
+- `flag_key`: Key of the remote config flag. The SDK percent-encodes it as
+  one URL path segment.
+
+#### Returns
+
+The payload as JSON. PostHog stores the payload as a JSON string, so the
+SDK parses a string value a second time. A string that is not JSON is
+returned as `Value::String`. Returns `Ok(None)` when PostHog answers with an
+empty body, which means the flag has no payload. Returns `Ok(None)` without
+a request when the client is disabled.
+
+#### Errors
+
+Returns [`Error::Unauthorized`](#error) when `secret_key` is missing, or PostHog
+answers 401. Returns [`Error::Connection`](#error) for a request failure, a timeout
+(`feature_flags_request_timeout_seconds`), or a status the SDK has no
+specific error for, such as 404. Returns [`Error::RateLimit`](#error),
+[`Error::BadRequest`](#error) or [`Error::ServerError`](#error) for 429, 400 or 413, and 5xx.
+Returns [`Error::BadRequest`](#error) for an empty, `.` or `..` flag key. Returns
+[`Error::Serialization`](#error) when the body is not empty and is not JSON. The request is not
+retried and does not call the `on_error` hooks.
 
 ## Group identify
 
@@ -681,7 +1612,7 @@ pub fn group_identify<T: Into<String>, K: Into<String>, P: Serialize>(&self, gro
 Create or update a group and set its properties by sending a `$groupidentify`
 event.
 
-See <https://posthog.com/docs/product-analytics/group-analytics#setting-group-properties>.
+See <https://posthog.com/docs/product-analytics/group-analytics#set-group-properties>.
 
 #### Parameters
 
@@ -740,6 +1671,25 @@ Whether `key` is enabled. Records the access and fires (deduplicated)
 `true` for enabled boolean flags or matched multivariate variants, and
 `false` for disabled or missing flags.
 
+## Reload feature flags
+
+### `Client::reload_feature_flags`
+
+```rust
+pub async fn reload_feature_flags(&self) -> Result<(), Error>
+```
+
+Fetches local feature flag definitions now and returns once they are in
+use, so the next local evaluation sees them. The background poller keeps
+its own schedule.
+
+#### Errors
+
+Returns [`Error::InvalidArgument`](#error) when local evaluation is not
+configured (`enable_local_evaluation` with a `secret_key`), and
+[`Error::Connection`](#error) or [`Error::Serialization`](#error) when the request fails
+or its response cannot be parsed.
+
 ## Shutdown
 
 ### `Client::shutdown`
@@ -749,7 +1699,8 @@ pub async fn shutdown(&self)
 ```
 
 Flush, stop the background worker, and join it. Idempotent: subsequent
-calls are no-ops. After shutdown, `capture` drops events and
+calls are no-ops. Also stops the local evaluation poller at its next
+tick. After shutdown, `capture` drops events and
 [`emails`](#clientemails) refuses requests with `client_closed`. Email
 requests already in flight, retries included, get until
 `shutdown_timeout_ms` from the start of shutdown to finish. When called
@@ -848,6 +1799,13 @@ The matched flag value: `Boolean(false)` for inactive or unmatched flags,
 `Boolean(true)` for matched boolean flags, or `String(variant)` for matched
 multivariate flags.
 
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
+
 #### Errors
 
 Returns [`InconclusiveMatchError`](#inconclusivematcherror) when required properties are missing or an
@@ -866,6 +1824,13 @@ This version supports cohort membership checks and flag dependency checks.
 properties are looked up from `ctx.group_properties` when a condition (or
 the flag itself) targets a group via `aggregation_group_type_index`.
 
+A hand-built [`FeatureFlag`](#featureflag) can't express a condition with an explicit
+person aggregation (JSON `null` under a group flag) or a group filter's own
+`group_type_index`, so a condition without its own aggregation uses the
+flag's and group filters read the condition's group type. Definitions
+loaded by [`LocalEvaluator`](#localevaluator) follow the flags service
+for both.
+
 #### Errors
 
 Returns [`InconclusiveMatchError`](#inconclusivematcherror) when local evaluation cannot determine a
@@ -880,8 +1845,8 @@ pub fn match_property_with_context(property: &Property, properties: &std::collec
 Match a property with additional context for cohorts and flag dependencies.
 
 Use this when evaluating local feature flag conditions that can reference
-cohort membership (`type = "cohort"`) or another feature flag via
-`$feature/<flag-key>`.
+cohort membership (`type = "cohort"`) or another feature flag
+(`type = "flag"`).
 
 #### Errors
 
@@ -1026,6 +1991,30 @@ pub fn keys(&self) -> Vec<String>
 
 All flag keys present in this snapshot.
 
+### `FeatureFlagEvaluations::unresolved_flags`
+
+```rust
+pub fn unresolved_flags(&self) -> &HashMap<String, UnresolvedFlagReason>
+```
+
+Flags that have a loaded local definition but no value, each with the
+reason local evaluation couldn't resolve it.
+
+A flag is listed when it was in the requested keys (or every loaded
+flag, without [`EvaluateFlagsOptions::flag_keys`](#evaluateflagsoptions)), local evaluation was
+inconclusive, and no remote `/flags` value filled the gap, for example
+with [`EvaluateFlagsOptions::only_evaluate_locally`](#evaluateflagsoptions). A key without a
+local definition is never listed.
+
+Listed flags are not in [`keys`](#featureflagevaluationskeys) and don't change any
+accessor's result. Reading one with [`is_enabled`](#featureflagevaluationsis_enabled) or
+[`get_flag`](#featureflagevaluationsget_flag) reports `local_evaluation_inconclusive`
+instead of `flag_missing`.
+
+Reading this map makes no request, doesn't count as an access and fires
+no event. Snapshots returned by [`only`](#featureflagevaluationsonly) and
+[`only_accessed`](#featureflagevaluationsonly_accessed) have no entries.
+
 ### `FeatureFlagEvaluations::only_accessed`
 
 ```rust
@@ -1159,6 +2148,11 @@ only consulted when the flag (or one of its conditions) targets a
 group via `aggregation_group_type_index`; pass empty maps for
 person-targeted flags.
 
+The flag's definition metadata applies too, including its experiment
+holdout. A flag that buckets on a device ID hashes the `$device_id`
+person property; pass a device ID explicitly with
+[`EvaluateFlagsOptions::device_id`](#evaluateflagsoptions).
+
 #### Returns
 
 `Ok(Some(value))` when the flag is present and evaluated,
@@ -1167,7 +2161,8 @@ person-targeted flags.
 #### Errors
 
 Returns [`InconclusiveMatchError`](#inconclusivematcherror) when required properties, cohorts, or
-dependent flags are unavailable locally.
+dependent flags are unavailable locally, or when a device-bucketed flag
+or a holdout needs a device ID or group key that wasn't passed.
 
 ### `LocalEvaluator::evaluate_flag_simple`
 
@@ -1567,7 +2562,12 @@ Key (`phs_...`). Required when `enable_local_evaluation` is `true`.
 
 [`Client::emails`](#clientemails) needs a Project Secret API Key with the
 `transactional_email:write` scope to send email, or
-`transactional_email:read` to read an email's status.
+`transactional_email:read` to read an email's status. The client also
+sends this key to `host` when `enable_local_evaluation` loads flag
+definitions and when you call [`Client::get_remote_config_payload`](#clientget_remote_config_payload).
+When `host` is a proxy that must not see the key, send email from its
+own client whose `host` is PostHog's, and leave `secret_key` off the
+proxy client.
 
 #### `ClientOptionsBuilder::app_host`
 
@@ -1579,7 +2579,12 @@ Your PostHog app host, such as `https://posthog.example.com`, for
 [`Client::emails`](#clientemails). Needed only when `host` is not PostHog Cloud, such
 as a reverse proxy: email requests carry the secret key, so they never
 go to a custom `host`. Without it, a PostHog Cloud `host` such as
-`https://eu.i.posthog.com` sends email to its region's app host.
+`https://eu.i.posthog.com` sends email to its region's app host, and
+any other `host` fails each email request with `missing_app_host`.
+
+From 1.1.2, email requests go to `/api/messaging/` on this host. A
+self-hosted PostHog serves it from its 2026-11-18 version, and an older
+one answers `404`.
 
 #### `ClientOptionsBuilder::email_request_timeout_seconds`
 
@@ -1597,9 +2602,13 @@ pub fn email_request_max_retries(&mut self, value: u32) -> &mut Self
 ```
 
 Maximum number of retries of an email request after a network error,
-a rate limit, a send with the same idempotency key in flight, or an
-unavailable service. Defaults to `2`. Set to `0` when a job runner
-already retries the send. A send can override it.
+a rate limit other than `quota_limited`, a send with the same
+idempotency key in flight, or an unavailable service. Defaults to `2`.
+Retry `n`, counting from 0, waits about `2^n` seconds, at most 30, so
+1 and then 2 seconds by default, or the server's `Retry-After` when
+that is longer. A `Retry-After` over 30 seconds fails at once.
+Set to `0` when a job runner already retries the send. A send can
+override it with `max_retries`.
 
 #### `ClientOptionsBuilder::migrated_from`
 
@@ -1823,11 +2832,17 @@ where
     F: Fn(&PostHogError<'_>) + Send + Sync + 'static,
 ```
 
-Add a hook invoked once per terminal failure on an SDK network surface.
+Add a hook for terminal network failures and storage errors.
 
-The hook receives a [`PostHogError`](#posthogerror) for a capture batch the SDK gave up
-delivering, a failed remote `/flags` request, or a failed
-local-evaluation poll. Multiple hooks fire in registration order.
+The hook receives a [`PostHogError`](#posthogerror) once per terminal capture failure,
+failed remote `/flags` request, or failed local-evaluation poll. With
+persistent delivery, it also receives storage read, write, and removal
+errors. A failed write drops that event (reported once per run of
+failures). A record that cannot be read is dropped and its file
+deleted. An event whose record could not be removed after it left the
+queue (delivered, reported lost, evicted, or unreadable) can come back
+after a restart, as can an event in flight at shutdown.
+Multiple hooks fire in registration order.
 
 ##### Observability only — never emit from the hook
 
@@ -1836,15 +2851,16 @@ The hook MUST NOT call back into the SDK (`capture`/`capture_batch`/
 handling a capture failure forms an amplification loop. The hook is
 `Fn + Send + Sync` and invoked without holding any SDK lock, so it may
 run concurrently on multiple threads and must be internally thread-safe.
-Keep it cheap and non-blocking; the capture hook runs on the background
-transport thread. Panics are caught and ignored.
+Keep it cheap and non-blocking; capture and storage callbacks run on the
+background transport thread. Panics are caught and ignored.
 
 Registering a hook silences the default WARN for terminal capture
-reject/exhaustion and serialization failures (the caller now owns that
-signal). Shutdown-timeout, queue-full, and `before_send` drops, and
-retryable failures that shutdown stops from being retried, keep their
-WARN logs and do **not** fire the hook. A batch that has used all
-`max_capture_attempts` still fires it.
+reject/exhaustion, serialization failures, and worker storage errors (the
+caller now owns those signals). Shutdown-timeout, queue-full, and
+`before_send` drops, and retryable failures that shutdown stops from being
+retried, keep their WARN logs and do **not** fire the hook. A batch that
+has used all `max_capture_attempts` still fires it. Stateful delivery
+has no attempt limit, so its retryable failures never fire it.
 The existing `/flags` and poller WARN logs are unaffected.
 
 #### `ClientOptionsBuilder::build`
@@ -1909,8 +2925,12 @@ pub fn error(&self) -> Option<&Error>
 
 The batch-level cause: a permanent reject, exhausted transport/HTTP
 retries, or a serialization failure.
-`None` only when the request itself succeeded (`2xx`) but some events were not
-persisted after the retry budget — inspect [`event_results`](#capturefailureevent_results).
+
+`None` when the request succeeded (`2xx`) but individual events were
+rejected or exhausted finite retries. With persistent delivery, permanent
+failures can be reported while retryable events remain queued; `None`
+does not mean the original batch has finished. Inspect
+[`event_results`](#capturefailureevent_results).
 
 #### `CaptureFailure::status`
 
@@ -1936,10 +2956,13 @@ pub fn event_count(&self) -> usize
 ```
 
 Number of events this failure dropped (lost).
-Counts only undelivered events (`retry`/`drop`), including any finalized on
-earlier attempts. This can be smaller than [`event_results`](#capturefailureevent_results)`.len()`,
-which also reports persisted `ok`/`warning` verdicts — filter by status before
-treating an entry as lost.
+
+Counts only undelivered events (`retry`/`drop`). With finite retries this
+includes losses finalized on earlier attempts. Persistent delivery counts
+only permanent losses in this callback, not retained retryable events or
+losses reported by earlier callbacks. This can be smaller than
+[`event_results`](#capturefailureevent_results)`.len()`, which also reports persisted
+`ok`/`warning` verdicts; filter by status before treating an entry as lost.
 
 It also counts each copy capture dropped because an earlier event in the
 same request had its uuid, as reported by an entry's
@@ -1971,14 +2994,16 @@ pub fn event_results(&self) -> &HashMap<Uuid, EventResult>
 
 Per-event server verdicts for the capture batch.
 
-Maps event UUID to its [`EventResult`](#eventresult). Includes **all** verdicts the
-batch collected — persisted (`ok`/`warning`) as well as lost
-(`retry`/`drop`) — so this map can be larger than
+Maps event UUID to its [`EventResult`](#eventresult). Includes persisted (`ok`/`warning`)
+as well as lost (`retry`/`drop`) verdicts, so this map can be larger than
 [`event_count`](#capturefailureevent_count); filter by
-[`EventStatus`](#eventstatus) to isolate the failures. Complete
-when [`error`](#capturefailureerror) is `None` (a `2xx` where events weren't
-persisted after retries); possibly partial on a batch-level failure
-(only verdicts collected from earlier attempts).
+[`EventStatus`](#eventstatus) to isolate the failures.
+
+With finite retries, includes all verdicts the batch collected: complete
+when [`error`](#capturefailureerror) is `None`, or possibly partial on a batch-level
+failure. With persistent delivery, a callback can report permanent failures
+before the batch finishes. Retained retryable events are absent from this
+map, and later callbacks can omit verdicts reported by earlier callbacks.
 
 An entry's [`duplicates_dropped`](#eventresult) counts
 lost copies that shared its uuid; they have no entry of their own.
@@ -2119,12 +3144,89 @@ pub enum PostHogError<'a>
 - `Capture(CaptureFailure<'a>)` - A capture batch the SDK gave up delivering (permanent reject, exhausted retries, serialization failure) or — on the V1 pipeline — a `2xx` whose per-event verdicts left events unpersisted after the retry budget.
 - `FeatureFlags(FlagsFailure<'a>)` - A remote `/flags` request that failed (transport error, non-success status, or an unparseable response body).
 - `LocalEvaluation(LocalEvaluationFailure<'a>)` - A background local-evaluation definitions poll that failed (transport error, non-success status, or an unparseable response body). The SDK keeps serving the previously cached definitions.
+- `Storage(StorageFailure<'a>)` - A persistence operation failed. For queued events, a failed write or read loses that event. For client state, the in-memory state remains usable, and what could not be persisted may be lost when the process exits.
+- `Initialization(InitializationFailure)` - A stateful client could not be enabled. The returned client is disabled.
+- `RemoteConfig(RemoteConfigFailure)` - A stateful remote-configuration request failed. Cached settings remain usable.
+- `Replay(ReplayFailure)` - A screenshot failed encoding, validation or terminal delivery.
 
-A terminal failure on one of the SDK's network surfaces, passed by reference
-to each registered `on_error` hook.
+A delivery, feature flag, local evaluation, remote configuration, storage,
+or initialization failure, passed by reference to each registered `on_error`
+hook.
 
 `#[non_exhaustive]`: new variants may be added as more surfaces gain hook
 coverage, so a `match` must include a wildcard arm.
+
+### `StorageError`
+
+```rust
+pub struct StorageError
+```
+
+An immutable snapshot of an I/O or decoding error. It preserves the error
+kind, OS code and display message without retaining a backend's mutable source.
+
+#### `StorageError::kind`
+
+```rust
+pub fn kind(&self) -> std::io::ErrorKind
+```
+
+The classification of the original I/O error.
+
+#### `StorageError::raw_os_error`
+
+```rust
+pub fn raw_os_error(&self) -> Option<i32>
+```
+
+The OS error code, when the original error supplied one.
+
+### `StorageFailure`
+
+```rust
+pub struct StorageFailure<'a>
+```
+
+Details of a storage failure. The callback runs on the thread performing
+storage I/O, not on an ordinary capture caller.
+
+For client state, a failed write does not roll back the in-memory state.
+For queued events, a failed write leaves no record and the event is
+dropped. An event whose record could not be removed after it left the
+queue (delivered, reported lost, evicted, or unreadable) can come back
+after a restart, as can an event in flight at shutdown.
+
+#### `StorageFailure::operation`
+
+```rust
+pub fn operation(&self) -> StorageOperation
+```
+
+The operation that failed.
+
+#### `StorageFailure::error`
+
+```rust
+pub fn error(&self) -> &StorageError
+```
+
+An immutable diagnostic for the I/O or decoding error. The message may
+contain paths or other application context supplied by the backend.
+
+### `StorageOperation`
+
+```rust
+pub enum StorageOperation
+```
+
+**Variants**
+
+- `Open` - Opening or acquiring exclusive ownership of a store.
+- `Read` - Reading or decoding persisted data.
+- `Write` - Writing or replacing persisted data.
+- `Remove` - Removing a persisted record.
+
+The persistence operation that failed.
 
 ### `Endpoint`
 
@@ -2150,746 +3252,6 @@ pub fn path(&self) -> &str
 ```
 
 Get the URL path for this endpoint.
-
-### `CodeEmail`
-
-```rust
-pub struct CodeEmail
-```
-
-One email whose content your code rendered, such as React Email output,
-named by a key. PostHog sends it as is.
-
-It needs [`html`](#codeemailhtml), [`text`](#codeemailtext) or both. Without
-`text`, PostHog derives it from the `html`. To send a React email, render
-it to HTML in your app and pass the HTML.
-
-```rust
-use posthog::CodeEmail;
-
-let email = CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
-    .html(rendered_html)
-    .from("Acme <security@example.com>")
-    .distinct_id("user_123");
-```
-
-#### `CodeEmail::new`
-
-```rust
-pub fn new(to: impl Into<String>, template_key: impl Into<String>, subject: impl Into<String>) -> Self
-```
-
-An email to one recipient address, with a subject.
-
-`template_key` names the email, such as `"password-reset"`, so its
-metrics, logs and status group under it in PostHog. It takes letters,
-digits, hyphens and underscores, at most 400.
-
-#### `CodeEmail::html`
-
-```rust
-pub fn html(self, html: impl Into<String>) -> Self
-```
-
-The HTML body.
-
-#### `CodeEmail::text`
-
-```rust
-pub fn text(self, text: impl Into<String>) -> Self
-```
-
-The plain-text body.
-
-#### `CodeEmail::from`
-
-```rust
-pub fn from(self, from: impl Into<String>) -> Self
-```
-
-A verified sender, such as `"Acme <security@example.com>"`. Without
-it, PostHog uses the project's default sender.
-
-#### `CodeEmail::reply_to`
-
-```rust
-pub fn reply_to(self, address: impl Into<String>) -> Self
-```
-
-Adds a reply-to address. Call it again to add more.
-
-#### `CodeEmail::cc`
-
-```rust
-pub fn cc(self, address: impl Into<String>) -> Self
-```
-
-Adds an address that gets a visible copy. Call it again to add more,
-at most 10. Each is a bare address, such as `"finance@example.com"`,
-with no name.
-
-#### `CodeEmail::bcc`
-
-```rust
-pub fn bcc(self, address: impl Into<String>) -> Self
-```
-
-Adds an address that gets a copy the other recipients never see. Call
-it again to add more, at most 10. Each is a bare address, with no name.
-
-#### `CodeEmail::attachment`
-
-```rust
-pub fn attachment(self, attachment: EmailAttachment) -> Self
-```
-
-Adds a file to the email. Call it again to add more, at most 10 files
-and 40 MB for the whole email after Base64 encoding, which leaves about
-29 MB for the files. The 40 MB counts the bodies too, and the HTML twice
-without text, because PostHog derives the text from it. PostHog refuses a file type that mailbox providers
-block, such as `.exe`.
-
-#### `CodeEmail::sensitive`
-
-```rust
-pub fn sensitive(self, sensitive: bool) -> Self
-```
-
-Whether the email carries a login link, a reset token or a code.
-PostHog keeps a sensitive email's links unchanged, leaves its subject
-off engagement events and keeps its content out of logs.
-
-Without it, the email takes the setting of the saved template whose
-key is the email's `template_key`, or is sensitive when no template has
-that key.
-
-```rust
-use posthog::CodeEmail;
-
-// The digest carries no login link, reset token or code, so PostHog
-// counts its clicks too.
-let email = CodeEmail::new("jane@example.com", "weekly-digest", "Your weekly digest")
-    .html(r#"<p><a href="https://example.com/blog">Read this week's posts</a></p>"#)
-    .sensitive(false);
-```
-
-#### `CodeEmail::tracking`
-
-```rust
-pub fn tracking(self, tracking: impl Into<EmailTracking>) -> Self
-```
-
-What PostHog tracks for this email: [`EmailTracking::On`](#emailtracking),
-[`EmailTracking::Off`](#emailtracking), or [`EmailTrackingOptions`](#emailtrackingoptions) to set each kind on
-its own. Takes a `bool` too.
-
-Without it, PostHog counts opens, captures engagement events, and
-rewrites links to count clicks only when the email isn't
-[`sensitive`](#codeemailsensitive).
-
-```rust
-use posthog::{CodeEmail, EmailTrackingOptions};
-
-// Count the digest's clicks, but capture no engagement events.
-let email = CodeEmail::new("jane@example.com", "weekly-digest", "Your weekly digest")
-    .html(r#"<p><a href="https://example.com/blog">Read this week's posts</a></p>"#)
-    .tracking(EmailTrackingOptions::new().clicks(true).engagement(false));
-```
-
-#### `CodeEmail::capture_engagement`
-
-```rust
-pub fn capture_engagement(self, capture: bool) -> Self
-```
-
-Whether PostHog captures the email's engagement events (sent,
-delivered, opened, clicked, bounced) as events of the recipient.
-Defaults to `true`. A project whose admin turned engagement capture off
-captures nothing, whatever the send asks. PostHog refuses a send that
-sets both this and [`tracking`](#codeemailtracking).
-
-#### `CodeEmail::distinct_id`
-
-```rust
-pub fn distinct_id(self, distinct_id: impl Into<String>) -> Self
-```
-
-The recipient's distinct ID in your product. The email's events go to
-this person. Without it, they go to a person whose distinct ID is the
-email address.
-
-#### `CodeEmail::idempotency_key`
-
-```rust
-pub fn idempotency_key(self, key: impl Into<String>) -> Self
-```
-
-1 to 255 visible ASCII characters.
-
-A send with a key that PostHog already accepted queues nothing and
-returns the first send's result. The same key for another email returns
-`idempotency_key_reused`. Without a key, the client makes a UUID that
-covers its own retries of this call. Pass a key derived from what the
-email is for, such as `password-reset:user_123:<request id>`, to cover
-retries outside this call too.
-
-#### `CodeEmail::max_retries`
-
-```rust
-pub fn max_retries(self, max_retries: u32) -> Self
-```
-
-Overrides the client's `email_request_max_retries` for this send. `0`
-turns retries off.
-
-### `EmailAttachment`
-
-```rust
-pub struct EmailAttachment
-```
-
-A file sent with a [`CodeEmail`](#codeemail).
-
-PostHog can't fetch a file from a path or URL: read the file and pass its
-bytes. Before the send, the client uploads each file PostHog doesn't have
-yet straight to PostHog's file store, then sends the email naming each file
-by its SHA-256. Its `Debug` output never shows the content.
-
-```rust
-use posthog::{CodeEmail, EmailAttachment};
-
-let email = CodeEmail::new("jane@example.com", "invoice", "Your invoice")
-    .html(r#"<img src="cid:logo"><p>Your invoice is attached.</p>"#)
-    .attachment(EmailAttachment::new("invoice.pdf", invoice_pdf))
-    .attachment(EmailAttachment::new("logo.png", logo_png).content_id("logo"));
-```
-
-#### `EmailAttachment::new`
-
-```rust
-pub fn new(filename: impl Into<String>, content: impl Into<Vec<u8>>) -> Self
-```
-
-A file from its bytes, with the name the recipient sees, such as
-`"invoice.pdf"`. The client hashes the bytes here, once.
-
-#### `EmailAttachment::content_type`
-
-```rust
-pub fn content_type(self, content_type: impl Into<String>) -> Self
-```
-
-The MIME type, such as `"application/pdf"`. Without it, the type
-follows from the file name.
-
-#### `EmailAttachment::content_id`
-
-```rust
-pub fn content_id(self, content_id: impl Into<String>) -> Self
-```
-
-Shows the file inline: the HTML references it as `cid:<content_id>`,
-such as `<img src="cid:logo">` for `"logo"`.
-
-### `EmailDeliveryStatus`
-
-```rust
-pub enum EmailDeliveryStatus
-```
-
-**Variants**
-
-- `Queued` - The email waits to go out.
-- `Sent` - PostHog handed the email to the email provider.
-- `Failed` - The email was not sent, and the status's `reason` says why.
-- `Delivered` - The recipient's mail server accepted the email.
-- `Bounced` - The recipient's mail provider reported a bounce after delivery.
-- `Complained` - The recipient marked the email as spam.
-- `Other(String)` - A status this SDK version doesn't know, as PostHog sent it.
-
-What happened to an email. Later SDK versions can know statuses that this
-one passes through as [`Other`](#emaildeliverystatus).
-
-#### `EmailDeliveryStatus::as_str`
-
-```rust
-pub fn as_str(&self) -> &str
-```
-
-The status as PostHog sends it, such as `"delivered"`.
-
-### `EmailError`
-
-```rust
-pub struct EmailError
-```
-
-PostHog did not queue the email or read its status, or the client could not
-tell whether it did.
-
-Branch on [`code`](#emailerrorcode), PostHog's stable error code such as
-`quota_limited`, or on [`kind`](#emailerrorkind), a coarse category. The message
-never holds the secret key or the request body.
-
-#### `EmailError::kind`
-
-```rust
-pub fn kind(&self) -> EmailErrorKind
-```
-
-The coarse category of the failure.
-
-#### `EmailError::code`
-
-```rust
-pub fn code(&self) -> &str
-```
-
-PostHog's error code, such as `quota_limited` or `recipient_suppressed`,
-or an SDK code, such as `network_error`, `missing_secret_key` or
-`invalid_template_id`.
-
-#### `EmailError::message`
-
-```rust
-pub fn message(&self) -> &str
-```
-
-What went wrong, in words.
-
-#### `EmailError::status`
-
-```rust
-pub fn status(&self) -> Option<u16>
-```
-
-The HTTP status, when PostHog answered, or the file store's status for
-`attachment_upload_failed`.
-
-#### `EmailError::why`
-
-```rust
-pub fn why(&self) -> Option<&str>
-```
-
-Why PostHog refused the request, when it said.
-
-#### `EmailError::fix`
-
-```rust
-pub fn fix(&self) -> Option<&str>
-```
-
-How to fix the request, when PostHog or the SDK said.
-
-#### `EmailError::docs_url`
-
-```rust
-pub fn docs_url(&self) -> Option<&str>
-```
-
-A link to the docs for this error, when PostHog gave one.
-
-#### `EmailError::field`
-
-```rust
-pub fn field(&self) -> Option<&str>
-```
-
-The request field the error is about, such as `to`, when one is known.
-
-#### `EmailError::retry_after`
-
-```rust
-pub fn retry_after(&self) -> Option<Duration>
-```
-
-How long PostHog asked the client to wait before it sends again, from
-the `Retry-After` header of a `429` or `503`.
-
-### `EmailErrorKind`
-
-```rust
-pub enum EmailErrorKind
-```
-
-**Variants**
-
-- `ValidationError` - The send was malformed: a local argument check failed, such as `too_many_attachments` or `message_too_large`, or PostHog answered `400`, a `409` with `template_outdated`, or a `422` other than a reused idempotency key.
-- `MissingApiKey` - The client has no secret key, or PostHog answered `401`.
-- `InvalidPermission` - PostHog answered `403`: the secret key lacks the scope.
-- `NotFound` - PostHog answered `404`: no such template or email in this project, or, for a send with files, no upload route.
-- `ConcurrentIdempotentRequests` - PostHog answered `409`: a send with the same idempotency key is still in flight.
-- `InvalidIdempotentRequest` - PostHog answered `422` with `idempotency_key_reused`: the key was already used for a different email.
-- `RateLimitExceeded` - PostHog answered `429`: too many requests.
-- `MonthlyQuotaExceeded` - PostHog answered `429` with `quota_limited`: the monthly quota is spent.
-- `ServiceUnavailable` - PostHog answered `503`, the file store answered `500`, `502`, `503` or `504` to an upload, or the request failed on the network.
-- `ApplicationError` - Anything else.
-
-A coarse category of an [`EmailError`](#emailerror), for code that branches on the kind
-of failure rather than on the exact [`code`](#emailerrorcode).
-
-#### `EmailErrorKind::as_str`
-
-```rust
-pub fn as_str(self) -> &'static str
-```
-
-The kind's name, such as `"validation_error"`, as every PostHog SDK
-spells it.
-
-### `EmailStatus`
-
-```rust
-pub struct EmailStatus
-```
-
-**Fields**
-
-- `id: String` - The message ID that `send` returned.
-- `status: EmailDeliveryStatus` - What happened to the email.
-- `created_at: chrono::DateTime<chrono::Utc>` - When PostHog queued the email.
-- `status_at: chrono::DateTime<chrono::Utc>` - When the email reached its current status.
-- `reason: Option<String>` - Why a failed email was not sent, such as `provider_error` or `recipient_suppressed`, or the bounce type of a bounced email: `hard`, `soft` or `unknown`. `None` otherwise.
-
-The status of an email that [`Emails::send`](#emailssend) queued.
-
-### `EmailTracking`
-
-```rust
-pub enum EmailTracking
-```
-
-**Variants**
-
-- `On` - Tracks opens and clicks and captures engagement events. Use it only when the email's links are safe to send through a redirect.
-- `Off` - Turns off every kind of tracking, including kinds PostHog adds later. PostHog then can't count the email's opens and clicks, and captures no engagement events.
-- `Custom(EmailTrackingOptions)` - Sets each kind of tracking on its own.
-
-What PostHog tracks for a [`CodeEmail`](#codeemail). A `bool` or an
-[`EmailTrackingOptions`](#emailtrackingoptions) converts into it.
-
-### `EmailTrackingOptions`
-
-```rust
-pub struct EmailTrackingOptions
-```
-
-Each kind of tracking of a [`CodeEmail`](#codeemail), on or off. A kind you don't set
-keeps its default.
-
-#### `EmailTrackingOptions::new`
-
-```rust
-pub fn new() -> Self
-```
-
-Every kind at its default.
-
-#### `EmailTrackingOptions::opens`
-
-```rust
-pub fn opens(self, track: bool) -> Self
-```
-
-Whether PostHog adds its open pixel to count opens. Defaults to `true`.
-With opens off, PostHog counts no clicks, and refuses clicks on.
-
-#### `EmailTrackingOptions::clicks`
-
-```rust
-pub fn clicks(self, track: bool) -> Self
-```
-
-Whether PostHog rewrites the email's links to count clicks. Defaults to
-`true` when the email isn't [`sensitive`](#codeemailsensitive) and
-`false` when it is. Turn it on only when the links are safe to send
-through a redirect, so not for a login or password reset link. A link with a
-`data-ph-no-track` attribute is never rewritten.
-
-#### `EmailTrackingOptions::engagement`
-
-```rust
-pub fn engagement(self, capture: bool) -> Self
-```
-
-Whether PostHog captures the email's engagement events, such as opens
-and clicks, as events of the recipient. Defaults to `true`.
-
-### `EmailWarning`
-
-```rust
-pub struct EmailWarning
-```
-
-**Fields**
-
-- `code: String` - The warning's stable code.
-- `message: String` - What the warning is about, in words.
-- `fix: Option<String>` - How to fix it, when PostHog said.
-
-A warning PostHog returned with a queued email.
-
-### `Emails`
-
-```rust
-pub struct Emails<'a>
-```
-
-Transactional email on a `Client`: sends email from
-templates made in PostHog or from content your code rendered, and reads the
-status of each email it sent. Get it with
-[`Client::emails`](#clientemails).
-
-#### Setup
-
-1. Create a project secret API key (`phs_...`) with the "Send transactional
-   email" preset (`transactional_email:write`) in your project settings, and
-   set it as the client's `secret_key`. Add `transactional_email:read` too if
-   you read email statuses with a key that can't send. Keys made with
-   `hog_flow:write` still work. The project API key (`phc_...`) captures
-   events but can't send email.
-2. On PostHog Cloud, set `host` to your region, such as
-   `https://eu.i.posthog.com`, and the client sends email to that region's
-   app host. For any other `host`, such as a reverse proxy, set `app_host`
-   to your PostHog app host: the proxy must not receive the secret key.
-3. To send a template made in PostHog, open it under Workflows, make it
-   transactional and copy its ID.
-
-A result means PostHog queued the email. Delivery happens later: read it
-with [`Emails::get`](#emailsget).
-
-#### Copies and attachments
-
-A [`CodeEmail`](#codeemail) takes `cc`, `bcc` and files: add each
-with [`cc`](#codeemailcc), [`bcc`](#codeemailbcc) and
-[`attachment`](#codeemailattachment). PostHog takes at most 10
-addresses in each of `cc` and `bcc`. An email carries at most 10 files and
-40 MB after Base64 encoding, which leaves about 29 MB for the files. The
-40 MB counts the bodies and the subject too, and the HTML twice when the
-email has no text, because PostHog then sends text it derives from the HTML.
-The client checks both before it sends anything, and refuses the send with
-`too_many_attachments` or `message_too_large`.
-A template made in PostHog sets its own recipients and content, so a
-[`TemplateEmail`](#templateemail) takes none of them.
-
-The client sends files in two steps. It asks PostHog which files it lacks,
-naming each by its SHA-256 and size, and uploads those straight to
-PostHog's file store, without your secret key. A file this project sent
-before isn't uploaded again. Once every upload succeeded, it sends the email
-naming each file by its SHA-256. If the file store refuses an upload, the
-send fails with `attachment_upload_failed` and the store's answer in
-[`why`](#emailerrorwhy), and no email is sent. A PostHog without
-the upload route, a project with sending email from code off, or an
-`app_host` that isn't PostHog's answers the upload request with `404`: the
-send fails with PostHog's answer, such as `not_found`, on `attachments`,
-and no email is sent. Allow your app to reach the file store's host as
-well as your PostHog app host.
-
-Uploads go only over https: when PostHog names a file store URL that isn't
-https, the send fails with `api_error` on that attachment before any
-upload, and no email is sent. Fix the file store's URL. Only an `app_host` that is itself plain
-`http`, such as a PostHog on your own machine, lets files upload over plain
-`http`. Uploads go through a client the SDK builds, even when you supply
-your own HTTP client, so your client's default headers never reach the
-file store. That client follows no redirect, so a file never moves to
-another host, trusts the system's root certificates, and takes its proxy
-from the environment, such as `HTTPS_PROXY`. None of your client's own
-settings apply to uploads: a root certificate, TLS option or proxy set in
-code doesn't reach them.
-
-#### Timeouts and retries
-
-Each request times out after `email_request_timeout_seconds`, 15 by
-default. A request retries network errors, rate limits, a send still in
-flight and an unavailable service `email_request_max_retries` times, 2 by
-default, after about 1 and then 2 seconds, or after the server's
-`Retry-After` when that is longer. A `Retry-After` over 30 seconds fails at
-once. An upload also retries the file store's `500`, `502` and `504`. An
-upload gets one more second for each 128 KiB of its file, so a
-29 MB file has about 4 minutes. Every attempt of a send carries the same
-idempotency key, so a retry never sends twice. When a job runner already retries the send, set
-`max_retries(0)` on it and pass an idempotency key that names the email.
-
-#### Moving from another email provider
-
-Set `migrated_from`, such as `"resend"`, on the client, so PostHog knows
-where your sends came from.
-
-#### `Emails::send`
-
-```rust
-pub async fn send(&self, email: impl Into<SendEmail>) -> Result<SendEmailResult, EmailError>
-```
-
-Queues one email, from a template made in PostHog or from content your
-code rendered.
-
-`Ok` means PostHog queued the email, not that it was delivered. Network
-errors, rate limits, a send with the same idempotency key still in
-flight and an unavailable service are retried with the same idempotency
-key.
-
-A [`CodeEmail`](#codeemail) with attachments first asks PostHog
-which files it lacks, uploads those straight to PostHog's file store,
-then sends the email naming each file by its SHA-256.
-
-##### Errors
-
-Returns an [`EmailError`](#emailerror) when an argument check fails, the client is
-disabled, shut down or has no `secret_key`, the file store refused an
-upload (`attachment_upload_failed`), or PostHog did not queue the
-email.
-
-##### Examples
-
-```rust
-use posthog::{ClientOptionsBuilder, CodeEmail, TemplateEmail};
-use serde_json::json;
-
-let options = ClientOptionsBuilder::default()
-    .api_key("phc_...".to_string())
-    .secret_key("phs_...")
-    .host("https://eu.i.posthog.com")
-    .build()
-    .unwrap();
-let posthog = posthog::client(options).await;
-
-// A template made in PostHog.
-let sent = posthog
-    .emails()
-    .send(
-        TemplateEmail::new("jane@example.com", "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b")
-            .template_data(json!({ "name": "Jane" }))
-            .distinct_id("user_123")
-            .idempotency_key("welcome:user_123"),
-    )
-    .await?;
-println!("queued {}", sent.id);
-
-// Content your code rendered, such as React Email output.
-posthog
-    .emails()
-    .send(
-        CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
-            .html(rendered_html)
-            .distinct_id("user_123"),
-    )
-    .await?;
-```
-
-#### `Emails::get`
-
-```rust
-pub async fn get(&self, message_id: &str) -> Result<EmailStatus, EmailError>
-```
-
-Reads the status of an email that [`send`](#emailssend) queued, for 30
-days after the send. A key with only `transactional_email:read` can read
-statuses but not send.
-
-##### Errors
-
-Returns an [`EmailError`](#emailerror) when `message_id` is not a message ID, the
-client can't reach PostHog, or PostHog answered with an error. The code
-is `not_found` when no email of this project has the ID, when the email
-is older than 30 days, or for a few seconds after the send.
-
-### `SendEmail`
-
-```rust
-pub enum SendEmail
-```
-
-**Variants**
-
-- `Template(TemplateEmail)` - A template made transactional in PostHog.
-- `Code(CodeEmail)` - Content your code rendered.
-
-An email for [`Emails::send`](#emailssend): a template made in
-PostHog, or content your code rendered.
-
-### `SendEmailResult`
-
-```rust
-pub struct SendEmailResult
-```
-
-**Fields**
-
-- `id: String` - The queued email's message ID.
-- `replayed: bool` - True when PostHog had already accepted this idempotency key and returned the first send's result.
-- `warnings: Vec<EmailWarning>` - Warnings PostHog returned with the email. The client also logs each one.
-
-The queued email.
-
-A result means PostHog queued the email, not that it was delivered. Read
-its delivery status with [`Emails::get`](#emailsget).
-
-### `TemplateEmail`
-
-```rust
-pub struct TemplateEmail
-```
-
-One email from an email template made transactional in PostHog, sent by
-the template's ID.
-
-The template sets its own sender, subject and content.
-
-```rust
-use posthog::TemplateEmail;
-use serde_json::json;
-
-let email = TemplateEmail::new("jane@example.com", "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b")
-    .template_data(json!({ "name": "Jane" }))
-    .distinct_id("user_123")
-    .idempotency_key("welcome:user_123");
-```
-
-#### `TemplateEmail::new`
-
-```rust
-pub fn new(to: impl Into<String>, template_id: impl Into<String>) -> Self
-```
-
-An email to one recipient address from the template with this UUID.
-
-#### `TemplateEmail::template_data`
-
-```rust
-pub fn template_data(self, data: Value) -> Self
-```
-
-Values for the template's `{{ variables.* }}` placeholders, as a JSON
-object. Sent as `message_data`.
-
-#### `TemplateEmail::distinct_id`
-
-```rust
-pub fn distinct_id(self, distinct_id: impl Into<String>) -> Self
-```
-
-The recipient's distinct ID in your product. The email's events go to
-this person. Without it, they go to a person whose distinct ID is the
-email address.
-
-#### `TemplateEmail::idempotency_key`
-
-```rust
-pub fn idempotency_key(self, key: impl Into<String>) -> Self
-```
-
-1 to 255 visible ASCII characters. See [`CodeEmail::idempotency_key`](#codeemailidempotency_key).
-
-#### `TemplateEmail::max_retries`
-
-```rust
-pub fn max_retries(self, max_retries: u32) -> Self
-```
-
-Overrides the client's `email_request_max_retries` for this send. `0`
-turns retries off.
 
 ### `Error`
 
@@ -3249,7 +3611,7 @@ pub fn add_group(&mut self, group_name: &str, group_id: &str)
 
 Capture this as a group event.
 
-See <https://posthog.com/docs/product-analytics/group-analytics#how-to-capture-group-events>.
+See <https://posthog.com/docs/product-analytics/group-analytics#link-events-to-groups>.
 
 ##### Parameters
 
@@ -3492,9 +3854,12 @@ pub struct EvaluateFlagsOptions
 - `groups: Option<std::collections::HashMap<String, String>>` - Group keys for group-targeted feature flags, keyed by group type (for example `{ "company": "company_123" }`). These groups are also attached to `$feature_flag_called` events emitted by the returned snapshot.
 - `person_properties: Option<std::collections::HashMap<String, serde_json::Value>>` - Person properties used by remote or local flag evaluation. Provide any properties referenced by release conditions when using local evaluation.
 - `group_properties: Option<std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>>>` - Group properties used by group-targeted or mixed-targeting flags, keyed first by group type and then by property name.
+- `person_property_keys_known_absent: Option<Vec<String>>` - Person property keys known to be absent for this evaluation. Local evaluation treats a listed key as absent even when `person_properties` holds a value for it: `is_not_set` and the negated operators (`is_not`, `not_icontains`, `not_starts_with`, `not_ends_with`, `not_regex`) match, and every other supported operator doesn't. The condition value isn't parsed, so an invalid regex, number, version or date gives the same result as a valid one. Operators this SDK doesn't support and a missing or null condition value stay inconclusive, except for `is_set` and `is_not_set`. Listed keys resolve `type: "person"` filters and person cohort leaves, including in conditions aggregated on a group; `person_metadata` and other filter types never resolve from the list. Keys starting with `__posthog_person_metadata__` are ignored locally. The list is also sent as `person_property_keys_known_absent` when the `/flags` request is made.
+- `group_property_keys_known_absent: Option<std::collections::HashMap<String, Vec<String>>>` - Group property keys known to be absent for this evaluation, keyed by group type. Keys listed for one group type only resolve `type: "group"` filters whose `group_type_index` names that group type, whatever the condition aggregates on, never cohort filters or any other filter type. Otherwise these follow [`person_property_keys_known_absent`](#evaluateflagsoptions), including the limit of 1000 keys per group type. Sent as `group_property_keys_known_absent` when the `/flags` request is made.
 - `only_evaluate_locally: bool` - When `true`, skip the remote `/flags` request and return only locally evaluated results. If local evaluation is not configured, the snapshot is empty.
 - `disable_geoip: Option<bool>` - Per-call override for GeoIP behavior on `/flags` and `$feature_flag_called` requests. `None` uses the client-level setting.
 - `flag_keys: Option<Vec<String>>` - Optional list of flag keys. When provided, only these flags are evaluated — the underlying `/flags` request asks the server for just this subset, which makes the response smaller and the request cheaper. An explicitly empty list returns an empty snapshot without local or remote evaluation; `None` evaluates all flags.
+- `device_id: Option<String>` - Device ID for flags that bucket on the device instead of the distinct ID. When `None` or empty, local evaluation reads a non-empty string `$device_id` person property instead. Only an explicit value is sent to `/flags`, as the top-level `device_id`.
 
 Optional inputs for [`Client::evaluate_flags`](#clientevaluate_flags).
 
@@ -3767,14 +4132,40 @@ pub struct Property
 
 **Fields**
 
-- `key: String` - The property key to match (e.g., "email", "country", "$feature/other-flag")
-- `value: serde_json::Value` - The value to compare against
+- `key: String` - The property key to match (e.g., "email", "country"). For a flag dependency (`type = "flag"`), the key of the referenced flag.
+- `value: serde_json::Value` - The value to compare against. The presence operators (`"is_set"` and `"is_not_set"`) never read it, and the API may omit it for them; it then deserializes as JSON null.
 - `operator: String` - Comparison operator. Supported property operators include `"exact"`, `"is_not"`, `"icontains"`, `"not_icontains"`, `"starts_with"`, `"not_starts_with"`, `"ends_with"`, `"not_ends_with"`, `"regex"`, `"not_regex"`, `"gt"`, `"gte"`, `"lt"`, `"lte"`, `"is_set"`, `"is_not_set"`, `"is_date_before"`, `"is_date_after"`, and the `"semver_*"` operators used by PostHog version targeting.
-- `property_type: Option<String>` - Property type. Use `Some("cohort")` for cohort membership checks; flag dependency checks use a property key that starts with `$feature/`.
+- `property_type: Option<String>` - Property type. Use `Some("cohort")` for cohort membership checks and `Some("flag")` with the `"flag_evaluates_to"` operator for flag dependency checks.
 
 A property filter used in feature flag targeting.
 
 Supports various operators for matching user properties against expected values.
+
+### `UnresolvedFlagReason`
+
+```rust
+pub enum UnresolvedFlagReason
+```
+
+**Variants**
+
+- `ExperienceContinuity` - The flag has experience continuity enabled, which local evaluation never resolves.
+- `UnsupportedDefinition` - The definition uses something the local evaluator does not support, such as a static cohort, an unknown operator or filter type, a malformed value, or a dependency with no loaded definition.
+- `UnresolvedDependency` - A flag the definition depends on was unresolved.
+- `MissingContext` - The call did not pass a property, group property or device ID the flag needs, or a group key its holdout needs, or passed it in a form the evaluator cannot use.
+
+Why local evaluation left a flag without a value.
+
+Reported by
+[`FeatureFlagEvaluations::unresolved_flags`](#featureflagevaluationsunresolved_flags).
+
+#### `UnresolvedFlagReason::as_str`
+
+```rust
+pub fn as_str(&self) -> &'static str
+```
+
+The reason's wire name, such as `"unsupported_definition"`.
 
 ### `Cohort`
 
@@ -3848,6 +4239,10 @@ pub fn get_flag(&self, key: &str) -> Option<FeatureFlag>
 ```
 
 Return a cached feature flag by key.
+
+[`LocalEvaluator`](#localevaluator) also uses parts of the definition that are not
+on [`FeatureFlag`](#featureflag): early-access enrollment, experience continuity,
+device ID bucketing and the experiment holdout.
 
 #### `FlagCache::get_all_flags`
 
@@ -4013,8 +4408,6 @@ parsed.
 ```rust
 pub async fn stop(&mut self)
 ```
-
-Stop the polling task.
 
 #### `AsyncFlagPoller::is_running`
 

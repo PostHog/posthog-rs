@@ -1,7 +1,7 @@
 [package]
 name = "posthog"
 license = "MIT"
-version = "1.5.0"
+version = "1.16.0"
 authors = ["PostHog <engineering@posthog.com>"]
 description = "The official Rust SDK for PostHog (https://posthog.com/)."
 repository = "https://github.com/posthog/posthog-rs"
@@ -37,6 +37,7 @@ tokio = { version = "1", features = [
     "macros",
 ], optional = true }
 fs2 = { version = "0.4.3", optional = true }
+dirs = { version = "5", optional = true }
 flate2 = "1.0"
 brotli = "9.0"
 zstd = "0.14"
@@ -45,11 +46,17 @@ rmcp = { version = "3.7", default-features = false, features = [
 ], optional = true }
 url = { version = "2.5", optional = true }
 base64 = { version = "0.23", optional = true }
+jpeg-encoder = { version = "0.6.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = [
     "std",
 ], optional = true }
+# Needs Rust 1.99; see the `laravel` feature. The feature follows Laravel Rust's
+# beta, so a minor release of `posthog` may move it to a new Laravel Rust version.
+laravel-rust = { version = "0.1.4", default-features = false, optional = true }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
 
 [dev-dependencies]
+thiserror = "2"
 axum = { version = "0.8", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 dotenv = "0.15.0"
@@ -67,6 +74,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 eyre = "0.6.12"
 http = "1"
 http-body-util = "0.1"
+jpeg-decoder = { version = "0.3.2", default-features = false }
 base64 = "0.23"
 rmcp = { version = "3.7", features = [
     "server",
@@ -82,11 +90,16 @@ default = ["async-client", "error-tracking", "tls"]
 e2e-test = []
 async-client = ["tokio"]
 test-harness = []
-stateful = ["dep:fs2", "serde_json/float_roundtrip"]
+stateful = ["dep:fs2", "dep:dirs", "serde_json/float_roundtrip"]
+session-replay = ["stateful", "dep:jpeg-encoder", "dep:base64"]
 error-tracking = ["dep:backtrace", "dep:findshlibs"]
 tls = ["reqwest/rustls"]
 tls-no-provider = ["reqwest/rustls-no-provider"]
 tower = ["async-client", "dep:http", "dep:tower-layer", "dep:tower-service"]
+laravel = ["async-client", "error-tracking", "dep:futures-util", "dep:http", "dep:laravel-rust"]
+laravel-opentelemetry = ["laravel", "laravel-rust/opentelemetry", "dep:opentelemetry"]
+# `PostHogFake`, for an application's tests. Enable it in `[dev-dependencies]`.
+laravel-testing = ["laravel"]
 mcp = [
     "async-client",
     "dep:rmcp",
@@ -95,6 +108,14 @@ mcp = [
     "dep:base64",
     "dep:futures-util",
 ]
+
+[[example]]
+name = "stateful"
+required-features = ["stateful"]
+
+[[example]]
+name = "stateful_replay"
+required-features = ["session-replay"]
 
 [workspace]
 members = [".", "compliance/adapter", "crates/posthog-rs-ffi", "crates/posthog-rs"]

@@ -1,5 +1,107 @@
 # posthog-rs
 
+## 1.16.0 — 2026-12-04
+
+### Patch changes
+
+- Updated dependencies: posthog@1.16.0
+
+## 1.15.2 — 2026-12-03
+
+### Patch changes
+
+- Updated dependencies: posthog@1.15.2
+
+## 1.15.1 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@1.15.1
+
+## 1.15.0 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@1.15.0
+
+## 1.14.0 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@1.14.0
+
+## 1.13.0 — 2026-12-02
+
+### Patch changes
+
+- Updated dependencies: posthog@1.13.0
+
+## 1.12.0 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@1.12.0
+
+## 1.11.0 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@1.11.0
+
+## 1.10.1 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@1.10.1
+
+## 1.10.0 — 2026-12-01
+
+### Patch changes
+
+- Updated dependencies: posthog@1.10.0
+
+## 1.9.1 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@1.9.1
+
+## 1.9.0 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@1.9.0
+
+## 1.8.1 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@1.8.1
+
+## 1.8.0 — 2026-11-30
+
+### Patch changes
+
+- Updated dependencies: posthog@1.8.0
+
+## 1.7.1 — 2026-11-26
+
+### Patch changes
+
+- Updated dependencies: posthog@1.7.1
+
+## 1.7.0 — 2026-11-26
+
+### Patch changes
+
+- Updated dependencies: posthog@1.7.0
+
+## 1.6.0 — 2026-11-25
+
+### Patch changes
+
+- Updated dependencies: posthog@1.6.0
+
 ## 1.5.0 — 2026-11-25
 
 ### Patch changes

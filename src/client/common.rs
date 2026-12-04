@@ -11,7 +11,10 @@ use crate::feature_flag_evaluations::{
     EvaluateFlagsOptions, EvaluatedFlagRecord, FeatureFlagEvaluations, FeatureFlagEvaluationsHost,
     FlagCalledEventParams,
 };
-use crate::feature_flags::{FeatureFlagsResponse, FlagDetail, FlagMetadata, FlagValue};
+use crate::feature_flags::{
+    FeatureFlagsResponse, FlagDetail, FlagMetadata, FlagValue, KnownAbsentProperties,
+    UnresolvedFlagReason,
+};
 use crate::local_evaluation::LocalEvaluator;
 use crate::Error;
 use crate::Event;
@@ -63,36 +66,45 @@ fn lib_version_parts(version: &str) -> Option<[u64; 3]> {
     parts.next().is_none().then_some(parsed)
 }
 
-/// Fills `$lib` and `$lib_version` as a pair with the identity the
-/// `posthog-sdk-info` header names, after every other layer and before the
-/// hooks. Only a non-empty string counts as set.
-///
-/// - No `$lib`: both get the SDK's values, replacing a lone `$lib_version`.
-/// - `$lib` is the SDK's name with no `$lib_version`: the version is filled.
-/// - Any other `$lib`: both are left as they are, so another library's name
-///   never gets this crate's version.
-///
-/// The `__major/minor/patch` parts are written whenever the SDK writes
+/// Fills `$lib` and `$lib_version` and their `__major/minor/patch` parts
+/// with the identity the `posthog-sdk-info` header names, after every other
+/// layer and before the hooks. The parts are written whenever the SDK writes
 /// `$lib_version`, and only then, so they always match it.
-fn apply_sdk_identity(event: &mut Event, identity: SdkIdentity) {
-    let properties = event.properties();
-    let lib = properties.get(LIB_PROP);
-    let fill_lib = !names_a_library(lib);
-    if !fill_lib
-        && (lib.and_then(serde_json::Value::as_str) != Some(identity.name)
-            || names_a_library(properties.get(LIB_VERSION_PROP)))
-    {
+fn apply_sdk_identity(event: &mut Event, identity: &SdkIdentity) {
+    if !fill_sdk_identity(event, &identity.name, &identity.version) {
         return;
     }
-    if fill_lib {
-        event.set_prop(LIB_PROP, identity.name.into());
-    }
-    event.set_prop(LIB_VERSION_PROP, identity.version.into());
-    if let Some(parts) = lib_version_parts(identity.version) {
+    if let Some(parts) = lib_version_parts(&identity.version) {
         for (key, part) in LIB_VERSION_PART_PROPS.iter().zip(parts.iter()) {
             event.set_prop(*key, (*part).into());
         }
     }
+}
+
+/// Fills `$lib` and `$lib_version` as a pair. Only a non-empty string counts
+/// as set.
+///
+/// - No `$lib`: both get the SDK's values, replacing a lone `$lib_version`.
+/// - `$lib` is the SDK's name with no `$lib_version`: the version is filled.
+/// - Any other `$lib`: both are left as they are, so another library's name
+///   never gets this SDK's version.
+///
+/// Returns whether the version was written.
+pub(super) fn fill_sdk_identity(event: &mut Event, name: &str, version: &str) -> bool {
+    let properties = event.properties();
+    let lib = properties.get(LIB_PROP);
+    let fill_lib = !names_a_library(lib);
+    if !fill_lib
+        && (lib.and_then(serde_json::Value::as_str) != Some(name)
+            || names_a_library(properties.get(LIB_VERSION_PROP)))
+    {
+        return false;
+    }
+    if fill_lib {
+        event.set_prop(LIB_PROP, name.into());
+    }
+    event.set_prop(LIB_VERSION_PROP, version.into());
+    true
 }
 
 fn flag_event_dedup_cache() -> FlagEventDedupCache {
@@ -163,7 +175,7 @@ pub(super) fn preprocess_capture_event(
     apply_capture_defaults(&mut event, defaults);
     event.merge_groups_into_properties();
     // After every other fill, so the pair rule sees the final `$lib`.
-    apply_sdk_identity(&mut event, defaults.identity);
+    apply_sdk_identity(&mut event, &defaults.identity);
     // Trims after every SDK fill and before the hooks, so properties a hook
     // adds to a minimized `$feature_flag_called` event are sent.
     event.apply_minimal_flag_called_allowlist();
@@ -171,7 +183,7 @@ pub(super) fn preprocess_capture_event(
     apply_before_send_hooks(hooks, event)
 }
 
-fn apply_before_send_hooks(hooks: &[BeforeSendHook], event: Event) -> Option<Event> {
+pub(super) fn apply_before_send_hooks(hooks: &[BeforeSendHook], event: Event) -> Option<Event> {
     let mut current = Some(event);
 
     for hook in hooks {
@@ -204,6 +216,27 @@ pub(crate) fn apply_on_error_hooks(hooks: &[OnErrorHook], failure: &PostHogError
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.apply(failure))).is_err() {
             error!("panic in PostHog on_error hook; ignoring");
         }
+    }
+}
+
+/// Report persistence errors without putting backend paths or payloads in logs.
+#[cfg(feature = "stateful")]
+pub(super) fn report_storage_error(
+    hooks: &[OnErrorHook],
+    operation: super::StorageOperation,
+    error: &std::io::Error,
+) {
+    if hooks.is_empty() {
+        tracing::warn!(?operation, kind = ?error.kind(), "posthog-rs: storage operation failed");
+    } else {
+        let error = super::StorageError::from_io(error);
+        apply_on_error_hooks(
+            hooks,
+            &PostHogError::Storage(super::StorageFailure {
+                operation,
+                error: &error,
+            }),
+        );
     }
 }
 
@@ -386,6 +419,59 @@ pub(super) fn extract_flag_details(response: FeatureFlagsResponse) -> DetailedFl
     }
 }
 
+/// The flags service rejects a known-absent key list longer than this, counting
+/// duplicates, and per group type for group keys.
+const MAX_KNOWN_ABSENT_KEYS: usize = 1000;
+
+/// Rejects known-absent key lists the flags service would reject, so the caller
+/// gets a local error instead of a failed `/flags` request.
+pub(super) fn validate_known_absent_keys(options: &EvaluateFlagsOptions) -> Result<(), Error> {
+    if options
+        .person_property_keys_known_absent
+        .as_ref()
+        .is_some_and(|keys| keys.len() > MAX_KNOWN_ABSENT_KEYS)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "person_property_keys_known_absent allows at most {MAX_KNOWN_ABSENT_KEYS} keys"
+        )));
+    }
+    if let Some((group_type, _)) = options
+        .group_property_keys_known_absent
+        .iter()
+        .flatten()
+        .find(|(_, keys)| keys.len() > MAX_KNOWN_ABSENT_KEYS)
+    {
+        return Err(Error::InvalidArgument(format!(
+            "group_property_keys_known_absent allows at most {MAX_KNOWN_ABSENT_KEYS} keys per group type, and group type {group_type:?} has more"
+        )));
+    }
+    Ok(())
+}
+
+/// Adds the caller's known-absent keys to a `/flags` request body, leaving out
+/// a field or group type the caller didn't provide or left empty.
+pub(super) fn add_known_absent_keys(
+    payload: &mut serde_json::Value,
+    options: &EvaluateFlagsOptions,
+) {
+    if let Some(keys) = options
+        .person_property_keys_known_absent
+        .as_ref()
+        .filter(|keys| !keys.is_empty())
+    {
+        payload["person_property_keys_known_absent"] = serde_json::json!(keys);
+    }
+    let groups: HashMap<&String, &Vec<String>> = options
+        .group_property_keys_known_absent
+        .iter()
+        .flatten()
+        .filter(|(_, keys)| !keys.is_empty())
+        .collect();
+    if !groups.is_empty() {
+        payload["group_property_keys_known_absent"] = serde_json::json!(groups);
+    }
+}
+
 /// Shared policy for combining local and remote flag evaluations. The clients
 /// retain their concrete HTTP and async/blocking boundaries; this state owns
 /// only the runtime-neutral decisions on whether to fetch and how to merge.
@@ -393,6 +479,7 @@ pub(super) struct EvaluationState {
     distinct_id: String,
     options: EvaluateFlagsOptions,
     records: HashMap<String, EvaluatedFlagRecord>,
+    unresolved: HashMap<String, UnresolvedFlagReason>,
     request_id: Option<String>,
     errors_while_computing: bool,
     quota_limited: bool,
@@ -411,6 +498,7 @@ impl EvaluationState {
             distinct_id,
             options,
             records: HashMap::new(),
+            unresolved: HashMap::new(),
             request_id: None,
             errors_while_computing: false,
             quota_limited: false,
@@ -430,11 +518,17 @@ impl EvaluationState {
             .or_insert_with(|| serde_json::json!(self.distinct_id.clone()));
         let groups = self.options.groups.clone().unwrap_or_default();
         let group_properties = self.options.group_properties.clone().unwrap_or_default();
+        let known_absent = KnownAbsentProperties::new(
+            self.options.person_property_keys_known_absent.as_ref(),
+            self.options.group_property_keys_known_absent.as_ref(),
+        );
         let local_results = evaluator.evaluate_all_flags_with_details(
             &self.distinct_id,
             &person_properties,
             &groups,
             &group_properties,
+            &known_absent,
+            self.options.device_id.as_deref(),
         );
 
         // Pin the gate from the definitions snapshot that produced each local
@@ -449,16 +543,21 @@ impl EvaluationState {
             {
                 continue;
             }
-            if let Ok(value) = result.result {
-                self.records.insert(
-                    key,
-                    local_record(
-                        value,
-                        result.payload,
-                        result.has_experiment,
-                        minimal_flag_called_events,
-                    ),
-                );
+            match result.result {
+                Ok(value) => {
+                    self.records.insert(
+                        key,
+                        local_record(
+                            value,
+                            result.payload,
+                            result.has_experiment,
+                            minimal_flag_called_events,
+                        ),
+                    );
+                }
+                Err(error) => {
+                    self.unresolved.insert(key, error.reason);
+                }
             }
         }
     }
@@ -489,15 +588,18 @@ impl EvaluationState {
         result: Result<DetailedFlagsResponse, Error>,
     ) -> Result<(), Error> {
         match self.record_remote_result(result) {
-            Some(error) if self.records.is_empty() => Err(error),
+            // Unresolved flags carry reasons the caller can read, so the
+            // snapshot is still returned.
+            Some(error) if self.records.is_empty() && self.unresolved.is_empty() => Err(error),
             _ => Ok(()),
         }
     }
 
-    /// Applies the `/flags` result and returns its error, if any. Unlike
-    /// [`Self::apply_remote_result`], a failure with no local results still
-    /// leaves a usable state, marked with `errors_while_computing`, so its
+    /// Applies the `/flags` result and returns its error, if any. A failure
+    /// always leaves a usable state, marked with `errors_while_computing`, so its
     /// `$feature_flag_called` events report the failure.
+    /// [`Self::apply_remote_result`] instead turns a failure into an error when
+    /// local evaluation left neither a value nor an unresolved flag.
     pub(super) fn record_remote_result(
         &mut self,
         result: Result<DetailedFlagsResponse, Error>,
@@ -507,6 +609,12 @@ impl EvaluationState {
                 self.request_id = response.request_id;
                 self.errors_while_computing = response.errors_while_computing_flags;
                 self.quota_limited = response.quota_limited;
+                if response.quota_limited {
+                    warn!(
+                        "/flags reports the project's feature flag quota is spent; \
+                         remote flags are not evaluated until it resets"
+                    );
+                }
                 let minimal_flag_called_events = response.minimal_flag_called_events;
                 for (key, detail) in response.flags {
                     // A successful local evaluation is authoritative. Remote
@@ -522,6 +630,7 @@ impl EvaluationState {
                 debug!(
                     error = error.to_string(),
                     local_count = self.records.len(),
+                    unresolved_count = self.unresolved.len(),
                     "/flags fetch failed; returning snapshot from local results only"
                 );
                 self.errors_while_computing = true;
@@ -545,6 +654,7 @@ impl EvaluationState {
             self.errors_while_computing,
             self.quota_limited,
         )
+        .with_unresolved(self.unresolved)
     }
 }
 
@@ -573,7 +683,7 @@ fn local_record(
     }
 }
 
-fn remote_record_from_detail(
+pub(super) fn remote_record_from_detail(
     detail: FlagDetail,
     minimal_flag_called_events: bool,
 ) -> EvaluatedFlagRecord {
@@ -806,6 +916,35 @@ mod tests {
         assert!(empty
             .apply_remote_result(Err(Error::Connection("remote failed".to_string())))
             .is_err());
+
+        let unknown_key_options = EvaluateFlagsOptions {
+            flag_keys: Some(vec!["missing".to_string()]),
+            ..Default::default()
+        };
+        let mut unknown_key =
+            EvaluationState::new("user-1".to_string(), unknown_key_options, Some(&evaluator));
+        assert!(
+            unknown_key.records.is_empty() && unknown_key.unresolved.is_empty(),
+            "flags outside the requested keys stay out of the snapshot"
+        );
+        assert!(unknown_key
+            .apply_remote_result(Err(Error::Connection("remote failed".to_string())))
+            .is_err());
+    }
+
+    #[test]
+    fn a_failed_fallback_keeps_a_state_with_only_unresolved_flags() {
+        let mut state =
+            EvaluationState::new("user-1".to_string(), EvaluateFlagsOptions::default(), None);
+        state.unresolved.insert(
+            "checkout".to_string(),
+            UnresolvedFlagReason::ExperienceContinuity,
+        );
+        state
+            .apply_remote_result(Err(Error::Connection("remote failed".to_string())))
+            .expect("unresolved flags make the snapshot worth returning");
+        assert!(state.records.is_empty());
+        assert!(state.errors_while_computing);
     }
 
     #[test]
@@ -981,7 +1120,7 @@ mod tests {
     fn sdk_version_parts_are_the_crate_version_as_numbers() {
         let mut event = Event::new("test", "user-1");
 
-        apply_sdk_identity(&mut event, SdkIdentity::DEFAULT);
+        apply_sdk_identity(&mut event, &SdkIdentity::DEFAULT);
 
         let expected: Vec<serde_json::Value> = [
             env!("CARGO_PKG_VERSION_MAJOR"),
@@ -1013,16 +1152,16 @@ mod tests {
         let mut filled = Event::new("test", "user-1");
         filled.insert_prop("$lib_version", "9.9.9").unwrap();
         filled.insert_prop("$lib_version__major", 9u64).unwrap();
-        apply_sdk_identity(&mut filled, SdkIdentity::DEFAULT);
+        apply_sdk_identity(&mut filled, &SdkIdentity::DEFAULT);
         let mut sdk = Event::new("test", "user-1");
-        apply_sdk_identity(&mut sdk, SdkIdentity::DEFAULT);
+        apply_sdk_identity(&mut sdk, &SdkIdentity::DEFAULT);
         assert_eq!(version_parts(&filled), version_parts(&sdk));
 
         // The caller named the library, so its parts stay and none are added.
         let mut kept = Event::new("test", "user-1");
         kept.insert_prop("$lib", "custom-lib").unwrap();
         kept.insert_prop("$lib_version__major", 9u64).unwrap();
-        apply_sdk_identity(&mut kept, SdkIdentity::DEFAULT);
+        apply_sdk_identity(&mut kept, &SdkIdentity::DEFAULT);
         assert_eq!(version_parts(&kept), vec![Some(&json!(9)), None, None]);
     }
 

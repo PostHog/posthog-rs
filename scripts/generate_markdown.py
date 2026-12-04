@@ -4,9 +4,10 @@ rustdoc lists every public item with its doc comment, which is already Markdown.
 only groups items by the sdk-specs capability `docs/capabilities.json` maps their label to, in the
 PostHog/sdk-specs README's order, and writes front matter. Top-level items are keyed without the
 crate name, so one map serves `posthog_rs` and `posthog`. Items in its `utils` go to SDK utils.
+A type it maps goes to that capability with its methods, in the map's order, instead of to Types.
 
 Needs the nightly that CI pins for the public API check. It only builds the docs and is never a
-dependency of the crate: `rustup toolchain install nightly-2026-06-12 --profile minimal`.
+dependency of the crate: `rustup toolchain install nightly-2026-11-30 --profile minimal`.
 
     python3 scripts/generate_markdown.py --sdk-specs DIR [--major 1]
 """
@@ -19,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLCHAIN = os.environ.get("DOCS_TOOLCHAIN", "nightly-2026-06-12")
+TOOLCHAIN = os.environ.get("DOCS_TOOLCHAIN", "nightly-2026-11-30")
 # Cargo features that are for tests or swap a dependency, rather than add public API.
 NOT_API = {"default", "e2e-test", "test-harness", "tls-no-provider"}
 # Other public client classes: their unmapped methods get an H2 of their own.
@@ -254,7 +255,7 @@ def reference(docs: Docs, caps: dict[str, str], crate: str, current: bool) -> li
             HEADINGS.update({m["id"]: f"{name}::{m['name']}" for m in members(docs, item)})
 
     tagged: dict[str, list[str]] = {slug: [] for slug in caps}
-    utils, classes, types = [], {}, []
+    utils, classes, types, typed = [], {}, [], {}
     for use in uses:
         item, name = docs.index[str(use["id"])], use["name"]
         kind = next(iter(item["inner"]))
@@ -264,6 +265,7 @@ def reference(docs: Docs, caps: dict[str, str], crate: str, current: bool) -> li
             continue
         if kind not in ("struct", "enum", "trait"):
             continue
+        own = capability(name, False)
         rest = []
         for m in members(docs, item):
             label = f"{name}::{m['name']}"
@@ -280,8 +282,13 @@ def reference(docs: Docs, caps: dict[str, str], crate: str, current: bool) -> li
                 rest.append(text)
         if name in CLASSES:
             classes[name] = [entry(docs, item, name, 3), *classes.get(name, [])]
+        elif own:
+            typed[name] = (own, "\n\n".join([entry(docs, item, name, 3), *rest]))
         elif name != "Client":
             types.append("\n\n".join([entry(docs, item, name, 3), *rest]))
+    for label in [*tags, *nexts]:
+        if label in typed:
+            tagged[typed[label][0]].append(typed[label][1])
     # A next major can drop labels the current one maps, so only the current major checks for stale keys.
     if current and (stale := sorted(set(tags) - found)):
         raise SystemExit(f"docs/capabilities.json: {', '.join(stale)} names no public item")

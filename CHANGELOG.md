@@ -1,5 +1,142 @@
 # posthog-rs
 
+## 1.16.0 — 2026-12-04
+
+### Minor changes
+
+- [7d12dc1](https://github.com/posthog/posthog-rs/commit/7d12dc1f454a41279b32acc5fe0103d21981e6b6) Add a Laravel Rust integration behind the optional `laravel` feature. `posthog::laravel::PostHogServiceProvider` configures a shared client from `POSTHOG_*` variables and runs each request inside a `RequestContext` with its tracing headers, matched route pattern, `$ip`, `$user_agent`, and optional groups, and an opt-in posthog-js cookie fallback. The context reaches queued jobs and spawned tasks through `posthog::laravel::with_context`. It captures the failures Laravel reports and jobs that fail for good as `$exception` events, keeping panics' stacks, and flushes queued events on shutdown. `IdentifyUser` makes the logged-in user the distinct ID, `FEATURE_STORE=posthog` reads Laravel features from PostHog flags, `laravel_request` and `laravel_job` events are opt-in, `posthog:doctor` and `posthog:test` check the setup, and `PostHogFake`, behind the `laravel-testing` feature, records events in tests. The `laravel-opentelemetry` feature adds trace IDs to exceptions. The features need Rust 1.99, as Laravel Rust does, and follow Laravel Rust's beta, so a minor release may move them to a new Laravel Rust version. — Thanks @marandaneto!
+
+## 1.15.2 — 2026-12-03
+
+### Patch changes
+
+- [c13c163](https://github.com/posthog/posthog-rs/commit/c13c1633a391302867096eb13c69d6923b11b406) Deprecate `FeatureFlagsUpdate::error`, `FeatureFlagsUpdate::invalid_payloads`, and `FeatureFlagLoadError` in the `stateful` feature. Use `FeatureFlagsUpdate::errors_loading` to detect feature flag load errors (including partial results and malformed payloads), and `Config::on_error` for transport and payload error diagnostics. These items remain public and populated on 1.x for backwards compatibility. A crate that denies deprecation warnings (such as with `#![deny(deprecated)]`) fails to build while it still references these items; switch to `errors_loading` and `Config::on_error` instead. — Thanks @dustinbyrne!
+
+## 1.15.1 — 2026-12-02
+
+### Patch changes
+
+- [2047500](https://github.com/posthog/posthog-rs/commit/20475009fe68578e6310cf4a4c2626887ba88bee) Avoid deep-cloning registered properties, groups, and flag-targeting maps under the state mutex on every `posthog::stateful::Client::capture()` by sharing unchanged snapshot maps with copy-on-write `Arc`s. — Thanks @dustinbyrne!
+
+## 1.15.0 — 2026-12-02
+
+### Minor changes
+
+- [2dc1019](https://github.com/posthog/posthog-rs/commit/2dc1019e8edfa478444245abb621f66a108b2ee1) `CodeEmail::header` and `CodeEmail::tag` add email headers and tags to a send from code. A header goes on the email itself, such as `X-Entity-Ref-ID`. A tag comes back as `$email_tags` on the email's events, so you can break them down by it. PostHog checks the names and values and refuses a send with `invalid_header` or `invalid_tag`. A `TemplateEmail` takes neither. — Thanks @mayteio!
+
+### Patch changes
+
+- [d7802d5](https://github.com/posthog/posthog-rs/commit/d7802d599dc8837dd5deac653d74336b73783c00) Deprecate `CodeEmail::category`. Code-sent emails are staying strictly transactional, and the server feature flag for categories on code sends is off. The SDK never sends the category to PostHog: a send that sets it fails before any request with an `invalid_form` validation error for the field `category` and sends nothing. Send marketing email through a PostHog workflow, where opt-outs apply. Sends without a category work as before. A crate that denies deprecation warnings, such as with `#![deny(deprecated)]`, fails to build while it still calls `category`: drop the call from transactional sends, and move marketing sends to a PostHog workflow. — Thanks @Silthus!
+
+## 1.14.0 — 2026-12-02
+
+### Minor changes
+
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Add `person_property_keys_known_absent` and `group_property_keys_known_absent` to `EvaluateFlagsOptions`. Local evaluation treats a listed key as absent, so `is_not_set` and the negated operators match and every other supported operator doesn't, without falling back to `/flags`. The condition value isn't parsed, compiled or validated, as on the flags service, so an invalid regex, number, version or date gives the same result as a valid one. Unsupported operators and a missing or null condition value stay inconclusive, except for `is_set` and `is_not_set`. Person keys only resolve `type: "person"` filters, including person cohort leaves and in group conditions, and group keys only resolve `type: "group"` filters whose `group_type_index` names their group type, so `person_metadata` and other filter types never resolve from a listing. Flag dependencies use the keys for their own aggregation, and person keys starting with `__posthog_person_metadata__` are ignored. When `/flags` is called, the request carries both lists. A list with more than 1000 keys, or a group type with more than 1000, makes `evaluate_flags` return `Error::InvalidArgument` without evaluating or sending anything. — Thanks @marandaneto!
+
+### Patch changes
+
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation of definitions loaded by `LocalEvaluator` now reads a condition's explicit `aggregation_group_type_index: null` as a person condition, as the PostHog flags service does. On a group flag without a usable group key, that condition still runs and can match, directly or as a dependency, instead of being skipped with the group conditions. — Thanks @marandaneto!
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation now reads a `type: "person"` filter in a condition aggregated on a group, at the top of the condition or as a cohort leaf, from the person properties and the person known-absent keys, as the flags service does, instead of the group's properties. This covers direct evaluation and a group flag evaluated as a flag dependency. Group filters and group cohort leaves still read the condition's group. — Thanks @marandaneto!
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation of definitions loaded by `LocalEvaluator` now reads a condition's `type: "group"` filter from the group type its own `group_type_index` names, as the flags service does, instead of the group the condition aggregates on. With a usable key for that group, the filter reads its supplied properties and known-absent keys, and a missing key stays inconclusive. Without one, the supplied properties are complete, so a missing key is absent. An index the group type mapping doesn't know makes the filter not match when the request has any group context, and reads no properties otherwise. — Thanks @marandaneto!
+- [c03d848](https://github.com/posthog/posthog-rs/commit/c03d848a70fa4fb0f64de449cb2e62480cecfb03) Local evaluation of an early-access flag now treats a person listed as known absent for `$feature_enrollment/<flag key>` as not enrolled, even when a value was supplied for that key. The holdout and release conditions decide the flag instead, and the missing enrollment no longer makes it inconclusive. — Thanks @marandaneto!
+
+## 1.13.0 — 2026-12-02
+
+### Minor changes
+
+- [2bb434c](https://github.com/posthog/posthog-rs/commit/2bb434c457b70b81a79598a938c22deb2e9e0629) `CodeEmail::category` sends a code email in one of the project's message categories, by its key, such as `"newsletter"`. A marketing category skips recipients who opted out, fills `{{ unsubscribe_url }}` with the recipient's preferences link, and adds List-Unsubscribe headers. — Thanks @Silthus!
+
+## 1.12.0 — 2026-12-01
+
+### Minor changes
+
+- [150f667](https://github.com/posthog/posthog-rs/commit/150f66700746d3fd83275bb76fd1266344d01942) Add the opt-in `stateful` application client and `session-replay` screenshot replay feature (also re-exported by `posthog-rs`):
+  
+  - Persistent anonymous identity, capture and screen events, native `before_send` hooks, and persistent delivery.
+  - User identification (`identify`, `alias`, `set_person_properties`, `create_person_profile`, `reset`), person-profile controls, persistent opt-in/opt-out consent, registered properties, and groups.
+  - Automatic and manual session tracking with optional persistence across restarts.
+  - Cached and persisted feature flags with bootstrap, preload/reload, targeting properties, change listeners, and automatic `$feature/<key>` and `$active_feature_flags` enrichment on captured events.
+  - Asynchronous remote configuration loading with `PostHogError::RemoteConfig` diagnostics and `hasFeatureFlags` startup gating.
+  - Optional manual screenshot replay (`session-replay` feature) with pooled BGRA frames, background JPEG encoding, `before_send` filtering, remote recording quota/policy gating, `PostHogError::Replay` diagnostics, and bounded memory-only delivery. — Thanks @dustinbyrne!
+
+### Patch changes
+
+- [150f667](https://github.com/posthog/posthog-rs/commit/150f66700746d3fd83275bb76fd1266344d01942) `$feature_flag_called` events in minimal mode now preserve `$referring_domain`, `utm_*`, and ad click-ID properties (`gclid`, `fbclid`, `msclkid`, etc.) on both the stateless and stateful clients. — Thanks @dustinbyrne!
+
+## 1.11.0 — 2026-12-01
+
+### Minor changes
+
+- [cb3e414](https://github.com/posthog/posthog-rs/commit/cb3e414faaa970f1a30eec8736241c2e83543910) `PostHogLayer::capture_tracing_headers(false)` stops the Tower layer from reading the `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id` headers. It defaults to `true`, so nothing changes unless you set it. With it off, the layer still adds `$request_method`, `$request_path` and any `RequestContext` your middleware placed in the request extensions. — Thanks @eli-r-ph!
+
+## 1.10.1 — 2026-12-01
+
+### Patch changes
+
+- [73523cd](https://github.com/posthog/posthog-rs/commit/73523cdc802c2fbf9cbf34bef7555ef61038e9fb) A client built without the `tls` or `tls-no-provider` feature no longer drops events to an https host silently. Each request to that host now fails at once, without retrying, with an error naming the feature to enable: `capture_immediate` and the flags and remote config methods return it, background capture logs it or reports it through `on_error`, local evaluation polling logs it and reports it through `on_error`, and email requests fail with the `missing_tls` code. With the `stateful` feature and a disk store, the queue still keeps those events and retries them, so a later build with TLS can send them, and it reports the error once. — Thanks @marandaneto!
+
+## 1.10.0 — 2026-12-01
+
+### Minor changes
+
+- [1869370](https://github.com/posthog/posthog-rs/commit/1869370518c7fedf44ebefa1c9313a5ac15165e4) `evaluate_flags` now returns the snapshot when the `/flags` fallback fails and local evaluation left flags unresolved, so `unresolved_flags()` can be read. The evaluate-flags spec requires this. Before, it returned the request error and the reasons were lost.
+  
+  This changes behavior for callers that use local evaluation. When every requested flag that has a local definition is unresolved and `/flags` fails, `evaluate_flags` used to return `Err(Error::Connection)` or `Err(Error::Serialization)`. It now returns `Ok` with a snapshot that holds no values and lists those flags in `unresolved_flags()`. To still observe the failed request, register an `on_error` hook on `ClientOptionsBuilder`, which receives it as `PostHogError::FeatureFlags`. `evaluate_flags` still returns the error when local evaluation left no flag unresolved, for example when no requested flag has a local definition. Reading an unresolved flag from that snapshot reports `errors_while_computing_flags` and `local_evaluation_inconclusive` in `$feature_flag_called`. — Thanks @marandaneto!
+- [26bac7b](https://github.com/posthog/posthog-rs/commit/26bac7b4c14e948e3a182d8b044e08e50194425e) Local feature flag evaluation supports flags that bucket on a device ID. Pass it with the new `EvaluateFlagsOptions::device_id`; without one, a non-empty `$device_id` person property is used. A device-bucketed flag's person conditions hash the device ID for rollout and variant selection, and so do flag dependencies, while group conditions keep hashing the group key. Without a device ID, every person condition whose filters match is inconclusive, whatever its rollout or variants, so the flag falls back to `/flags` unless a group condition decides it. An explicit `device_id` is also sent to `/flags`. — Thanks @marandaneto!
+
+### Patch changes
+
+- [1bb3e8b](https://github.com/posthog/posthog-rs/commit/1bb3e8b32c03d3adb2438d5620960c5b1c2c04d2) A `/flags` response with `quotaLimited` now parses. The flags service sends it as the list of resources whose quota is spent, such as `["feature_flags"]`, but posthog-rs expected `true` or `false`, so `evaluate_flags` returned `Error::Serialization` for any quota-limited response. The flags are now reported as quota limited only when the list contains `feature_flags`, and `$feature_flag_called` events report `quota_limited`. A list naming only other resources, such as `["recordings"]`, no longer stops flags from being read. — Thanks @marandaneto!
+- [26bac7b](https://github.com/posthog/posthog-rs/commit/26bac7b4c14e948e3a182d8b044e08e50194425e) Local feature flag evaluation honors experiment holdouts, so it agrees with `/flags`. A held-out person, device or group resolves to `holdout-<id>` before the release conditions, and its payload is the one stored under that key. A feature enrollment decision still comes first. A holdout above 0% on a group flag without a group key, or on a device-bucketed person-level flag without a device ID, is inconclusive and falls back to `/flags`. — Thanks @marandaneto!
+
+## 1.9.1 — 2026-11-30
+
+### Patch changes
+
+- [53cf0ee](https://github.com/posthog/posthog-rs/commit/53cf0eea0fbf2050bed7cdcef4877fd3fa99c794) MCP analytics (the `mcp` feature) is now supported by PostHog. The `posthog::mcp` docs no longer call it experimental. — Thanks @lucasheriques!
+
+## 1.9.0 — 2026-11-30
+
+### Minor changes
+
+- [ea46ad1](https://github.com/posthog/posthog-rs/commit/ea46ad1e7920ee151a3d048bce0d62d2b0a9faec) `FeatureFlagEvaluations::unresolved_flags()` lists the flags that have a local definition but no value after `evaluate_flags`, each with an `UnresolvedFlagReason`: `ExperienceContinuity`, `UnsupportedDefinition`, `UnresolvedDependency` or `MissingContext`. This tells a flag that local evaluation couldn't decide apart from one that doesn't exist. A flag the `/flags` fallback resolves isn't listed, and neither is a flag outside `flag_keys`. Reading the map makes no request and sends no event. When several causes apply, the reason is the first of experience continuity, unsupported definition, unresolved dependency and missing context, as the evaluate-flags spec requires. Reading an unresolved flag with `is_enabled` or `get_flag` now reports `local_evaluation_inconclusive` instead of `flag_missing` in `$feature_flag_called`. — Thanks @marandaneto!
+
+## 1.8.1 — 2026-11-30
+
+### Patch changes
+
+- [e26443e](https://github.com/posthog/posthog-rs/commit/e26443e3c4e8a2b6b50c3e8bc3213a8419867071) Local flag evaluation now evaluates flag dependencies in the format `/flags/definitions` sends (`type: "flag"`, operator `flag_evaluates_to`). Before, every flag that depended on another flag fell back to the server. The referenced flag is evaluated with the same person and group context, and its value is compared as the flags service compares it. A `flag` filter inside a cohort, and a `$feature/<key>` filter, now match the way the flags service matches them. — Thanks @marandaneto!
+
+## 1.8.0 — 2026-11-30
+
+### Minor changes
+
+- [c64c8e1](https://github.com/posthog/posthog-rs/commit/c64c8e16d17813b68ca3c4b1c70b6ce1460b3c49) MCP analytics groups sessions by the conversation ids that Claude (`com.anthropic/session`), Cursor (`gen_ai.conversation.id`) and other `openai-mcp/` clients (`openai/session`) send in a tool call's `_meta`. These clients still get the `conversation_id` handle when they send no id. Their calls that carry an id move to a new `$session_id` on upgrade and no longer set `$mcp_conversation_id`. A request with an `openai-mcp/` User-Agent now reads only `openai/session`, so it no longer reads Codex's `sessionId` or VS Code's `vscode.conversationId` when its client name is `codex-mcp-client` or `Visual Studio Code`. — Thanks @lucasheriques!
+
+## 1.7.1 — 2026-11-26
+
+### Patch changes
+
+- [89f6e47](https://github.com/posthog/posthog-rs/commit/89f6e47ac8861a9ada64210c06f6e7ef13f36c35) Local flag evaluation treats a filter type it cannot evaluate, such as a cohort's `person_metadata` filter on first seen, as inconclusive so the flag falls back to the server, instead of matching it against a person property with the same key. — Thanks @srednoff888-art for your first contribution 🎉!
+
+## 1.7.0 — 2026-11-26
+
+### Minor changes
+
+- [f167359](https://github.com/posthog/posthog-rs/commit/f167359494c0d27dc76163de7c177a1d7027f179) The MCP manual API gains what the automatic path already uses: `McpAnalytics::list_tools_for_request` reads the listing's headers so ChatGPT is offered no `conversation_id`, `ToolCallRequest::client_info` and `ToolCallRequest::protocol_version` pass the bound handshake's client and negotiated revision so a client is recognized by name, and `StartedToolCall::request_context` gives the tool a context whose custom events carry the call's session and identity. — Thanks @lucasheriques!
+
+### Patch changes
+
+- [6efc296](https://github.com/posthog/posthog-rs/commit/6efc2965b318691cda90f8bb805bd18ffe4c5709) MCP analytics no longer starts a new stdio session while a tool call is still running: the 30-minute inactivity rotation now counts from the end of the last call only once no call is in flight, and a cancelled call counts as ended even when its tool keeps running. — Thanks @lucasheriques!
+
+## 1.6.0 — 2026-11-25
+
+### Minor changes
+
+- [8baa8e2](https://github.com/posthog/posthog-rs/commit/8baa8e223911935794b5a0cfe86bc8a26874b818) Events an MCP tool captures through `Client::capture` while its call runs carry that call's `$session_id`, `$mcp_session_source` and, when `identify` resolves one, its distinct ID and `$groups`, even when other calls run on the same server meanwhile. — Thanks @lucasheriques!
+- [3c24aeb](https://github.com/posthog/posthog-rs/commit/3c24aeb063a352248a6fd7804c4808e7e8c3a9e8) MCP analytics groups ChatGPT, Codex and VS Code tool calls by the conversation id each client sends in `_meta`, adds a `session_resolver` option that ranks ahead of every other session source, and sends `$mcp_session_source` on every MCP event. ChatGPT is no longer offered a `conversation_id` argument. — Thanks @lucasheriques!
+
 ## 1.5.0 — 2026-11-25
 
 ### Minor changes

@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use http::{HeaderMap, Request};
+use http::Request;
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -12,12 +12,34 @@ use crate::RequestContext;
 ///
 /// Tracing headers are untrusted. An existing RequestContext extension takes priority.
 /// Streaming response bodies and spawned tasks need explicit context propagation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PostHogLayer;
+#[derive(Clone, Copy, Debug)]
+pub struct PostHogLayer {
+    capture_tracing_headers: bool,
+}
+
+/// Keeps the bare `PostHogLayer` value working from when the layer was a unit struct.
+#[allow(non_upper_case_globals)]
+pub const PostHogLayer: PostHogLayer = PostHogLayer::new();
 
 impl PostHogLayer {
-    pub fn new() -> Self {
-        Self
+    pub const fn new() -> Self {
+        Self {
+            capture_tracing_headers: true,
+        }
+    }
+
+    /// Whether to read `X-PostHog-Distinct-Id` and `X-PostHog-Session-Id`
+    /// into the request context. Defaults to `true`. With `false`, the layer
+    /// still adds request metadata and an application `RequestContext`.
+    pub fn capture_tracing_headers(mut self, enabled: bool) -> Self {
+        self.capture_tracing_headers = enabled;
+        self
+    }
+}
+
+impl Default for PostHogLayer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -25,13 +47,17 @@ impl<S> Layer<S> for PostHogLayer {
     type Service = PostHogService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        PostHogService { inner }
+        PostHogService {
+            inner,
+            capture_tracing_headers: self.capture_tracing_headers,
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct PostHogService<S> {
     inner: S,
+    capture_tracing_headers: bool,
 }
 
 impl<S, B> Service<Request<B>> for PostHogService<S>
@@ -49,7 +75,7 @@ where
     }
 
     fn call(&mut self, mut request: Request<B>) -> Self::Future {
-        let context = request_context(&request);
+        let context = request_context(&request, self.capture_tracing_headers);
         request.extensions_mut().insert(context.clone());
         let replacement = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, replacement);
@@ -57,40 +83,12 @@ where
     }
 }
 
-fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers.get_all(name).iter().find_map(|header| {
-        let value = header.to_str().ok()?;
-        let value: String = value
-            .trim()
-            .chars()
-            .filter(|character| !character.is_control())
-            .take(1000)
-            .collect();
-        let value = value.trim();
-        (!value.is_empty()).then(|| value.to_string())
-    })
-}
-
-fn request_context<B>(request: &Request<B>) -> RequestContext {
-    let mut context = RequestContext::new();
-    if let Some(value) = header_value(request.headers(), "x-posthog-distinct-id") {
-        context = context.distinct_id(value);
-    }
-    if let Some(value) = header_value(request.headers(), "x-posthog-session-id") {
-        context = context.session_id(value);
-    }
-    context
-        .properties
-        .insert("$request_method".into(), request.method().as_str().into());
-    context
-        .properties
-        .insert("$request_path".into(), request.uri().path().into());
-    if let Some(application) = request.extensions().get::<RequestContext>() {
-        if let Some(identity) = application.get_distinct_id() {
-            context.distinct_id = Some(identity.to_string());
-        }
-        context.properties.extend(application.properties.clone());
-        context.options.extend(application.options.clone());
-    }
-    context
+fn request_context<B>(request: &Request<B>, capture_tracing_headers: bool) -> RequestContext {
+    crate::request_context::from_http_request(
+        request.headers(),
+        request.method().as_str(),
+        Some(request.uri().path()),
+        request.extensions().get::<RequestContext>(),
+        capture_tracing_headers,
+    )
 }

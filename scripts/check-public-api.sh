@@ -4,7 +4,7 @@ set -euo pipefail
 update=false
 snapshot_file="api/public-api.txt"
 package="posthog"
-toolchain="${PUBLIC_API_TOOLCHAIN:-nightly-2026-06-12}"
+toolchain="${PUBLIC_API_TOOLCHAIN:-nightly-2026-11-30}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -67,7 +67,7 @@ trap cleanup EXIT
     # and focused on externally meaningful API changes.
     cargo +"$toolchain" public-api \
         --package "$package" \
-        --features mcp,stateful,tower \
+        --features mcp,stateful,tower,session-replay,laravel-opentelemetry,laravel-testing \
         --simplified --simplified --simplified \
         --color never
 } > "$tmp_file"

@@ -4,6 +4,65 @@
 # Test-only harness features are omitted.
 
 pub mod posthog
+pub mod posthog::laravel
+pub struct posthog::laravel::IdentifyUser<U>(_)
+impl<U> posthog::laravel::IdentifyUser<U>
+pub const fn posthog::laravel::IdentifyUser<U>::new() -> Self
+impl<U: laravel::auth::Authenticatable> laravel::http::middleware::pipeline::Middleware for posthog::laravel::IdentifyUser<U>
+pub async fn posthog::laravel::IdentifyUser<U>::handle(&self, laravel::http::request::Request, laravel::http::middleware::pipeline::Next) -> laravel::error::Result<laravel::http::response::Response>
+impl<U> core::clone::Clone for posthog::laravel::IdentifyUser<U>
+pub fn posthog::laravel::IdentifyUser<U>::clone(&self) -> Self
+impl<U> core::default::Default for posthog::laravel::IdentifyUser<U>
+pub fn posthog::laravel::IdentifyUser<U>::default() -> Self
+impl<U> core::fmt::Debug for posthog::laravel::IdentifyUser<U>
+pub fn posthog::laravel::IdentifyUser<U>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<U> core::marker::Copy for posthog::laravel::IdentifyUser<U>
+#[non_exhaustive] pub struct posthog::laravel::PostHogConfig
+pub posthog::laravel::PostHogConfig::capture_exceptions: bool
+pub posthog::laravel::PostHogConfig::capture_ip: bool
+pub posthog::laravel::PostHogConfig::capture_jobs: bool
+pub posthog::laravel::PostHogConfig::capture_requests: bool
+pub posthog::laravel::PostHogConfig::cookie_fallback: bool
+pub posthog::laravel::PostHogConfig::enabled: bool
+pub posthog::laravel::PostHogConfig::host: core::option::Option<alloc::string::String>
+pub posthog::laravel::PostHogConfig::project_token: core::option::Option<alloc::string::String>
+pub posthog::laravel::PostHogConfig::session_idle_timeout: u64
+pub posthog::laravel::PostHogConfig::tracing_headers: bool
+pub struct posthog::laravel::PostHogFake
+impl posthog::laravel::PostHogFake
+pub fn posthog::laravel::PostHogFake::assert_captured(&self, &str)
+pub fn posthog::laravel::PostHogFake::assert_not_captured(&self, &str)
+pub fn posthog::laravel::PostHogFake::assert_nothing_captured(&self)
+pub fn posthog::laravel::PostHogFake::captured(&self, &str) -> alloc::vec::Vec<serde_json::value::Value>
+pub fn posthog::laravel::PostHogFake::events(&self) -> alloc::vec::Vec<serde_json::value::Value>
+pub fn posthog::laravel::PostHogFake::install(&self, &mut laravel::container::registrar::Registrar)
+pub fn posthog::laravel::PostHogFake::new() -> Self
+impl core::fmt::Debug for posthog::laravel::PostHogFake
+pub fn posthog::laravel::PostHogFake::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct posthog::laravel::PostHogFeatureStore
+impl laravel::feature::store::FeatureStore for posthog::laravel::PostHogFeatureStore
+pub async fn posthog::laravel::PostHogFeatureStore::add(&self, &str, &laravel::feature::ScopeKey, &str) -> laravel::error::Result<core::option::Option<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::defined_for(&self, &laravel::feature::ScopeKey) -> laravel::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::forget(&self, &str, &laravel::feature::ScopeKey) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::get_many(&self, &[&str], &[laravel::feature::ScopeKey]) -> laravel::error::Result<laravel::feature::store::StoredValues>
+pub async fn posthog::laravel::PostHogFeatureStore::purge(&self, &[&str]) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::set(&self, &str, &laravel::feature::ScopeKey, &str) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::stored_names(&self) -> laravel::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::update_all(&self, &str, &str) -> laravel::error::Result<()>
+pub struct posthog::laravel::PostHogServiceProvider
+impl posthog::laravel::PostHogServiceProvider
+pub const fn posthog::laravel::PostHogServiceProvider::new() -> Self
+pub fn posthog::laravel::PostHogServiceProvider::with_groups(self, impl core::ops::function::Fn(&laravel::http::request::Request) -> std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String> + core::marker::Send + core::marker::Sync + 'static) -> Self
+impl core::default::Default for posthog::laravel::PostHogServiceProvider
+pub fn posthog::laravel::PostHogServiceProvider::default() -> Self
+impl core::fmt::Debug for posthog::laravel::PostHogServiceProvider
+pub fn posthog::laravel::PostHogServiceProvider::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl laravel::foundation::provider::ServiceProvider for posthog::laravel::PostHogServiceProvider
+pub async fn posthog::laravel::PostHogServiceProvider::boot(&self, &laravel::container::services::Container) -> laravel::error::Result<()>
+pub fn posthog::laravel::PostHogServiceProvider::config(&self, &mut laravel::config::Config, &laravel::config::env::Env)
+pub fn posthog::laravel::PostHogServiceProvider::register(&self, &mut laravel::container::registrar::Registrar)
+pub const posthog::laravel::FEATURE_STORE: &str
+pub async fn posthog::laravel::with_context<F: core::future::future::Future>(F) -> <F as core::future::future::Future>::Output
 pub mod posthog::mcp
 #[non_exhaustive] pub enum posthog::mcp::McpOptionsBuilderError
 pub posthog::mcp::McpOptionsBuilderError::UninitializedField(&'static str)
@@ -88,9 +147,10 @@ impl posthog::mcp::McpAnalytics
 pub fn posthog::mcp::McpAnalytics::instrument<H: rmcp::handler::server::ServerHandler>(&self, H) -> posthog::mcp::Instrumented<H>
 impl posthog::mcp::McpAnalytics
 pub fn posthog::mcp::McpAnalytics::list_tools(&self, alloc::vec::Vec<rmcp::model::tool::Tool>) -> alloc::vec::Vec<rmcp::model::tool::Tool>
+pub fn posthog::mcp::McpAnalytics::list_tools_for_request(&self, alloc::vec::Vec<rmcp::model::tool::Tool>, &http::header::map::HeaderMap) -> alloc::vec::Vec<rmcp::model::tool::Tool>
 pub fn posthog::mcp::McpAnalytics::start_tool_call(&self, posthog::mcp::ToolCallRequest) -> posthog::mcp::StartedToolCall
 impl posthog::mcp::McpAnalytics
-pub fn posthog::mcp::McpAnalytics::new(alloc::sync::Arc<posthog::Client>, posthog::mcp::McpOptions) -> Self
+pub fn posthog::mcp::McpAnalytics::new(alloc::rcs::arc::Arc<posthog::Client>, posthog::mcp::McpOptions) -> Self
 impl core::fmt::Debug for posthog::mcp::McpAnalytics
 pub fn posthog::mcp::McpAnalytics::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct posthog::mcp::McpOptions
@@ -107,6 +167,7 @@ pub fn posthog::mcp::McpOptionsBuilder::identify<F>(&mut self, F) -> &mut Self w
 pub fn posthog::mcp::McpOptionsBuilder::intent_fallback<F>(&mut self, F) -> &mut Self where F: core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync + 'static
 pub fn posthog::mcp::McpOptionsBuilder::on_feedback<F, Reply>(&mut self, F) -> &mut Self where F: core::ops::function::Fn(posthog::mcp::FeedbackReport) -> Reply + core::marker::Send + core::marker::Sync + 'static, Reply: core::future::future::Future<Output = core::option::Option<alloc::string::String>> + core::marker::Send + 'static
 pub fn posthog::mcp::McpOptionsBuilder::required_feedback_field(&mut self, impl core::convert::Into<alloc::string::String>, serde_json::value::Value) -> &mut Self
+pub fn posthog::mcp::McpOptionsBuilder::session_resolver<F>(&mut self, F) -> &mut Self where F: core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync + 'static
 impl posthog::mcp::McpOptionsBuilder
 pub fn posthog::mcp::McpOptionsBuilder::build(&self) -> core::result::Result<posthog::mcp::McpOptions, posthog::mcp::McpOptionsBuilderError>
 pub fn posthog::mcp::McpOptionsBuilder::capture_model(&mut self, bool) -> &mut Self
@@ -135,29 +196,310 @@ pub fn posthog::mcp::StartedToolCall::arguments(&self) -> core::option::Option<&
 pub fn posthog::mcp::StartedToolCall::complete(self, rmcp::model::CallToolResult) -> rmcp::model::CallToolResult
 pub fn posthog::mcp::StartedToolCall::fail(self, posthog::mcp::ToolCallError)
 pub fn posthog::mcp::StartedToolCall::input_required(self, &rmcp::model::mrtr::InputRequiredResult)
+pub fn posthog::mcp::StartedToolCall::request_context(&self) -> core::option::Option<posthog::RequestContext>
 pub struct posthog::mcp::ToolCallError
 impl posthog::mcp::ToolCallError
 pub fn posthog::mcp::ToolCallError::error_type(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::mcp::ToolCallError::new<E: core::error::Error + ?core::marker::Sized>(&E) -> Self
 pub struct posthog::mcp::ToolCallRequest
 impl posthog::mcp::ToolCallRequest
+pub fn posthog::mcp::ToolCallRequest::client_info(self, rmcp::model::Implementation) -> Self
 pub fn posthog::mcp::ToolCallRequest::event_option(self, impl core::convert::Into<alloc::string::String>, impl serde_core::ser::Serialize) -> core::result::Result<Self, posthog::Error>
 pub fn posthog::mcp::ToolCallRequest::http(self, http::request::Parts) -> Self
 pub fn posthog::mcp::ToolCallRequest::meta(self, rmcp::model::JsonObject) -> Self
 pub fn posthog::mcp::ToolCallRequest::new(impl core::convert::Into<alloc::string::String>, core::option::Option<rmcp::model::JsonObject>) -> Self
+pub fn posthog::mcp::ToolCallRequest::protocol_version(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::mcp::ToolCallRequest::server(self, rmcp::model::Implementation) -> Self
 pub fn posthog::mcp::ToolCallRequest::started_at(self, std::time::Instant) -> Self
 pub fn posthog::mcp::ToolCallRequest::tool(self, posthog::mcp::ToolRegistration) -> Self
 pub fn posthog::mcp::ToolCallRequest::transport_session(self, posthog::mcp::TransportSession) -> Self
-pub fn posthog::mcp::instrument<H: rmcp::handler::server::ServerHandler>(H, alloc::sync::Arc<posthog::Client>) -> posthog::mcp::Instrumented<H>
-pub type posthog::mcp::EventOptionsCallback = alloc::sync::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<serde_json::map::Map<alloc::string::String, serde_json::value::Value>> + core::marker::Send + core::marker::Sync)>
-pub type posthog::mcp::FeedbackHandler = alloc::sync::Arc<(dyn core::ops::function::Fn(posthog::mcp::FeedbackReport) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<alloc::string::String>> + core::marker::Send)>> + core::marker::Send + core::marker::Sync)>
-pub type posthog::mcp::IdentifyCallback = alloc::sync::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<posthog::mcp::Identity> + core::marker::Send + core::marker::Sync)>
-pub type posthog::mcp::IntentFallback = alloc::sync::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync)>
+pub fn posthog::mcp::instrument<H: rmcp::handler::server::ServerHandler>(H, alloc::rcs::arc::Arc<posthog::Client>) -> posthog::mcp::Instrumented<H>
+pub type posthog::mcp::EventOptionsCallback = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<serde_json::map::Map<alloc::string::String, serde_json::value::Value>> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::FeedbackHandler = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(posthog::mcp::FeedbackReport) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<alloc::string::String>> + core::marker::Send)>> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::IdentifyCallback = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<posthog::mcp::Identity> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::IntentFallback = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::SessionResolver = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync)>
+pub mod posthog::stateful
+#[non_exhaustive] pub enum posthog::stateful::CaptureOutcome
+pub posthog::stateful::CaptureOutcome::Accepted
+pub posthog::stateful::CaptureOutcome::Accepted::uuid: uuid::Uuid
+pub posthog::stateful::CaptureOutcome::Closed
+pub posthog::stateful::CaptureOutcome::Disabled
+pub posthog::stateful::CaptureOutcome::Dropped
+pub posthog::stateful::CaptureOutcome::Invalid
+pub posthog::stateful::CaptureOutcome::OptedOut
+pub posthog::stateful::CaptureOutcome::Reentrant
+#[non_exhaustive] pub enum posthog::stateful::DeliveryOutcome
+pub posthog::stateful::DeliveryOutcome::Attempted
+pub posthog::stateful::DeliveryOutcome::Closed
+pub posthog::stateful::DeliveryOutcome::Deferred
+pub posthog::stateful::DeliveryOutcome::Disabled
+pub posthog::stateful::DeliveryOutcome::Stopped
+pub posthog::stateful::DeliveryOutcome::TimedOut
+pub posthog::stateful::DeliveryOutcome::Unavailable
+#[non_exhaustive] pub enum posthog::stateful::FeatureFlagLoadError
+pub posthog::stateful::FeatureFlagLoadError::Http(u16)
+pub posthog::stateful::FeatureFlagLoadError::InvalidResponse
+pub posthog::stateful::FeatureFlagLoadError::Network
+pub posthog::stateful::FeatureFlagLoadError::QuotaLimited
+#[non_exhaustive] pub enum posthog::stateful::FrameUnavailable
+pub posthog::stateful::FrameUnavailable::AtCapacity
+pub posthog::stateful::FrameUnavailable::Closed
+pub posthog::stateful::FrameUnavailable::InvalidLayout
+pub posthog::stateful::FrameUnavailable::NoSession
+pub posthog::stateful::FrameUnavailable::NotPermitted
+pub posthog::stateful::FrameUnavailable::NotRecording
+pub posthog::stateful::FrameUnavailable::OptedOut
+pub posthog::stateful::FrameUnavailable::OutOfMemory
+pub posthog::stateful::FrameUnavailable::Reentrant
+pub posthog::stateful::FrameUnavailable::Throttled
+impl core::error::Error for posthog::stateful::FrameUnavailable
+impl core::fmt::Display for posthog::stateful::FrameUnavailable
+pub fn posthog::stateful::FrameUnavailable::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum posthog::stateful::Persistence
+pub posthog::stateful::Persistence::Automatic
+pub posthog::stateful::Persistence::Directory(std::path::PathBuf)
+pub posthog::stateful::Persistence::Memory
+#[non_exhaustive] pub enum posthog::stateful::PersistenceOutcome
+pub posthog::stateful::PersistenceOutcome::Deferred
+pub posthog::stateful::PersistenceOutcome::Disabled
+pub posthog::stateful::PersistenceOutcome::MemoryOnly
+pub posthog::stateful::PersistenceOutcome::NotRequested
+pub posthog::stateful::PersistenceOutcome::Persisted
+pub posthog::stateful::PersistenceOutcome::TimedOut
+pub posthog::stateful::PersistenceOutcome::Unavailable
+pub posthog::stateful::PersistenceOutcome::WriteFailed
+#[non_exhaustive] pub enum posthog::stateful::PersonProfiles
+pub posthog::stateful::PersonProfiles::Always
+pub posthog::stateful::PersonProfiles::IdentifiedOnly
+pub posthog::stateful::PersonProfiles::Never
+#[non_exhaustive] pub enum posthog::stateful::PixelFormat
+pub posthog::stateful::PixelFormat::Bgra8888
+#[non_exhaustive] pub enum posthog::stateful::SessionMode
+pub posthog::stateful::SessionMode::Automatic
+pub posthog::stateful::SessionMode::Manual
+#[non_exhaustive] pub enum posthog::stateful::SessionPersistence
+pub posthog::stateful::SessionPersistence::Memory
+pub posthog::stateful::SessionPersistence::Persistent
+#[non_exhaustive] pub enum posthog::stateful::SubmitOutcome
+pub posthog::stateful::SubmitOutcome::Accepted
+pub posthog::stateful::SubmitOutcome::Closed
+pub posthog::stateful::SubmitOutcome::Reentrant
+pub posthog::stateful::SubmitOutcome::Stale
+pub posthog::stateful::SubmitOutcome::WrongRecorder
+#[non_exhaustive] pub struct posthog::stateful::Alias
+pub posthog::stateful::Alias::alias: alloc::string::String
+pub posthog::stateful::Alias::options: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+impl posthog::stateful::Alias
+pub fn posthog::stateful::Alias::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::convert::From<&str> for posthog::stateful::Alias
+pub fn posthog::stateful::Alias::from(&str) -> Self
+impl core::convert::From<alloc::string::String> for posthog::stateful::Alias
+pub fn posthog::stateful::Alias::from(alloc::string::String) -> Self
+#[non_exhaustive] pub struct posthog::stateful::Capture
+pub posthog::stateful::Capture::event: alloc::string::String
+pub posthog::stateful::Capture::groups: std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>
+pub posthog::stateful::Capture::options: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::Capture::properties: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::Capture::timestamp: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub posthog::stateful::Capture::uuid: core::option::Option<uuid::Uuid>
+impl posthog::stateful::Capture
+pub fn posthog::stateful::Capture::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::convert::From<&str> for posthog::stateful::Capture
+pub fn posthog::stateful::Capture::from(&str) -> Self
+impl core::convert::From<alloc::string::String> for posthog::stateful::Capture
+pub fn posthog::stateful::Capture::from(alloc::string::String) -> Self
+pub struct posthog::stateful::Client
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::alias(&self, impl core::convert::Into<posthog::stateful::Alias>)
+pub fn posthog::stateful::Client::create_person_profile(&self)
+pub fn posthog::stateful::Client::identify(&self, impl core::convert::Into<posthog::stateful::Identify>)
+pub fn posthog::stateful::Client::reset(&self)
+pub fn posthog::stateful::Client::set_person_properties(&self, impl core::convert::Into<posthog::stateful::PersonProperties>)
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::capture(&self, impl core::convert::Into<posthog::stateful::Capture>) -> posthog::stateful::CaptureOutcome
+pub fn posthog::stateful::Client::screen(&self, impl core::convert::Into<posthog::stateful::Screen>) -> posthog::stateful::CaptureOutcome
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::end_session(&self)
+pub fn posthog::stateful::Client::get_session_id(&self) -> core::option::Option<uuid::Uuid>
+pub fn posthog::stateful::Client::is_session_active(&self) -> bool
+pub fn posthog::stateful::Client::reset_session(&self)
+pub fn posthog::stateful::Client::session_activity(&self)
+pub fn posthog::stateful::Client::set_app_in_background(&self, bool)
+pub fn posthog::stateful::Client::start_session(&self)
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::feature_flag<'a>(&'a self, &'a str) -> posthog::stateful::FeatureFlagLookup<'a>
+pub fn posthog::stateful::Client::get_feature_flags(&self) -> core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, posthog::stateful::FeatureFlagResult>>
+impl posthog::stateful::Client
+pub async fn posthog::stateful::Client::flush(&self) -> posthog::stateful::DrainReport
+pub fn posthog::stateful::Client::flush_blocking(&self) -> posthog::stateful::DrainReport
+pub fn posthog::stateful::Client::get_anonymous_id(&self) -> alloc::string::String
+pub fn posthog::stateful::Client::get_distinct_id(&self) -> alloc::string::String
+pub async fn posthog::stateful::Client::init(posthog::stateful::Config) -> Self
+pub fn posthog::stateful::Client::init_blocking(posthog::stateful::Config) -> Self
+pub fn posthog::stateful::Client::is_disabled(&self) -> bool
+pub async fn posthog::stateful::Client::shutdown(&self, core::option::Option<core::time::Duration>) -> posthog::stateful::DrainReport
+pub fn posthog::stateful::Client::shutdown_blocking(&self, core::option::Option<core::time::Duration>) -> posthog::stateful::DrainReport
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::group(&self, impl core::convert::Into<posthog::stateful::Group>)
+pub fn posthog::stateful::Client::group_identify(&self, impl core::convert::Into<posthog::stateful::Group>)
+pub fn posthog::stateful::Client::register(&self, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>)
+pub fn posthog::stateful::Client::remove_group(&self, &str)
+pub fn posthog::stateful::Client::unregister(&self, &str)
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::is_opt_out(&self) -> bool
+pub fn posthog::stateful::Client::opt_in(&self)
+pub fn posthog::stateful::Client::opt_out(&self)
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::on_feature_flags<F>(&self, F) -> posthog::stateful::FeatureFlagsSubscription where F: core::ops::function::Fn(&posthog::stateful::FeatureFlagsUpdate) + core::marker::Send + core::marker::Sync + 'static
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::reload_feature_flags(&self)
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::reset_group_properties_for_flags(&self, core::option::Option<&str>, bool)
+pub fn posthog::stateful::Client::reset_person_properties_for_flags(&self, bool)
+pub fn posthog::stateful::Client::set_group_properties_for_flags(&self, impl core::convert::Into<alloc::string::String>, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>, bool)
+pub fn posthog::stateful::Client::set_person_properties_for_flags(&self, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>, bool)
+impl posthog::stateful::Client
+pub fn posthog::stateful::Client::session_replay(&self) -> posthog::stateful::SessionReplay
+impl core::ops::drop::Drop for posthog::stateful::Client
+pub fn posthog::stateful::Client::drop(&mut self)
+#[non_exhaustive] pub struct posthog::stateful::Config
+pub posthog::stateful::Config::bootstrap_anonymous_id: core::option::Option<alloc::string::String>
+pub posthog::stateful::Config::bootstrap_feature_flag_payloads: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>>
+pub posthog::stateful::Config::bootstrap_feature_flags: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, posthog::FlagValue>>
+pub posthog::stateful::Config::bootstrap_identified_id: core::option::Option<alloc::string::String>
+pub posthog::stateful::Config::capture_compression: core::option::Option<posthog::CaptureCompression>
+pub posthog::stateful::Config::disable_geoip: bool
+pub posthog::stateful::Config::disabled: bool
+pub posthog::stateful::Config::flush_at: usize
+pub posthog::stateful::Config::flush_interval: core::time::Duration
+pub posthog::stateful::Config::host: alloc::string::String
+pub posthog::stateful::Config::instance_name: alloc::string::String
+pub posthog::stateful::Config::max_batch_size: usize
+pub posthog::stateful::Config::max_queue_size: usize
+pub posthog::stateful::Config::opt_out: bool
+pub posthog::stateful::Config::persistence: posthog::stateful::Persistence
+pub posthog::stateful::Config::person_profiles: posthog::stateful::PersonProfiles
+pub posthog::stateful::Config::platform_context: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::Config::preload_feature_flags: bool
+pub posthog::stateful::Config::project_token: alloc::string::String
+pub posthog::stateful::Config::request_timeout: core::time::Duration
+pub posthog::stateful::Config::sdk_name: alloc::string::String
+pub posthog::stateful::Config::sdk_version: alloc::string::String
+pub posthog::stateful::Config::send_feature_flag_event: bool
+pub posthog::stateful::Config::session_mode: posthog::stateful::SessionMode
+pub posthog::stateful::Config::session_persistence: posthog::stateful::SessionPersistence
+pub posthog::stateful::Config::session_replay: posthog::stateful::ReplayConfig
+pub posthog::stateful::Config::shutdown_timeout: core::time::Duration
+impl posthog::stateful::Config
+pub fn posthog::stateful::Config::before_send<F>(&mut self, F) -> &mut Self where F: core::ops::function::FnMut(posthog::Event) -> core::option::Option<posthog::Event> + core::marker::Send + 'static
+pub fn posthog::stateful::Config::new(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn posthog::stateful::Config::on_error<F>(&mut self, F) -> &mut Self where F: core::ops::function::Fn(&posthog::PostHogError<'_>) + core::marker::Send + core::marker::Sync + 'static
+pub fn posthog::stateful::Config::on_feature_flags<F>(&mut self, F) -> &mut Self where F: core::ops::function::Fn(&posthog::stateful::FeatureFlagsUpdate) + core::marker::Send + core::marker::Sync + 'static
+#[non_exhaustive] pub struct posthog::stateful::DrainReport
+pub posthog::stateful::DrainReport::delivery: posthog::stateful::DeliveryOutcome
+pub posthog::stateful::DrainReport::state: posthog::stateful::PersistenceOutcome
+pub struct posthog::stateful::FeatureFlagLookup<'a>
+impl posthog::stateful::FeatureFlagLookup<'_>
+pub fn posthog::stateful::FeatureFlagLookup<'_>::get(self) -> core::option::Option<posthog::stateful::FeatureFlagResult>
+pub fn posthog::stateful::FeatureFlagLookup<'_>::is_enabled(self) -> bool
+pub fn posthog::stateful::FeatureFlagLookup<'_>::payload(self) -> core::option::Option<serde_json::value::Value>
+pub fn posthog::stateful::FeatureFlagLookup<'_>::send_event(self, bool) -> Self
+pub fn posthog::stateful::FeatureFlagLookup<'_>::value(self) -> core::option::Option<posthog::FlagValue>
+#[non_exhaustive] pub struct posthog::stateful::FeatureFlagResult
+pub posthog::stateful::FeatureFlagResult::enabled: bool
+pub posthog::stateful::FeatureFlagResult::key: alloc::string::String
+pub posthog::stateful::FeatureFlagResult::payload: core::option::Option<serde_json::value::Value>
+pub posthog::stateful::FeatureFlagResult::variant: core::option::Option<alloc::string::String>
+pub struct posthog::stateful::FeatureFlagsSubscription
+impl posthog::stateful::FeatureFlagsSubscription
+pub fn posthog::stateful::FeatureFlagsSubscription::unsubscribe(&self)
+#[non_exhaustive] pub struct posthog::stateful::FeatureFlagsUpdate
+pub posthog::stateful::FeatureFlagsUpdate::error: core::option::Option<posthog::stateful::FeatureFlagLoadError>
+pub posthog::stateful::FeatureFlagsUpdate::errors_loading: bool
+pub posthog::stateful::FeatureFlagsUpdate::flags: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, posthog::stateful::FeatureFlagResult>>
+pub posthog::stateful::FeatureFlagsUpdate::invalid_payloads: bool
+#[non_exhaustive] pub struct posthog::stateful::FrameLayout
+pub posthog::stateful::FrameLayout::format: posthog::stateful::PixelFormat
+pub posthog::stateful::FrameLayout::height: u32
+pub posthog::stateful::FrameLayout::row_stride_bytes: usize
+pub posthog::stateful::FrameLayout::width: u32
+impl posthog::stateful::FrameLayout
+pub const fn posthog::stateful::FrameLayout::new(u32, u32, usize, posthog::stateful::PixelFormat) -> Self
+#[non_exhaustive] pub struct posthog::stateful::Group
+pub posthog::stateful::Group::group_key: alloc::string::String
+pub posthog::stateful::Group::group_type: alloc::string::String
+pub posthog::stateful::Group::options: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::Group::properties: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+impl posthog::stateful::Group
+pub fn posthog::stateful::Group::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+impl<T: core::convert::Into<alloc::string::String>, K: core::convert::Into<alloc::string::String>> core::convert::From<(T, K)> for posthog::stateful::Group
+pub fn posthog::stateful::Group::from((T, K)) -> Self
+#[non_exhaustive] pub struct posthog::stateful::Identify
+pub posthog::stateful::Identify::distinct_id: alloc::string::String
+pub posthog::stateful::Identify::options: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::Identify::set: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::Identify::set_once: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+impl posthog::stateful::Identify
+pub fn posthog::stateful::Identify::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::convert::From<&str> for posthog::stateful::Identify
+pub fn posthog::stateful::Identify::from(&str) -> Self
+impl core::convert::From<alloc::string::String> for posthog::stateful::Identify
+pub fn posthog::stateful::Identify::from(alloc::string::String) -> Self
+#[non_exhaustive] pub struct posthog::stateful::InitializationFailure
+impl posthog::stateful::InitializationFailure
+pub fn posthog::stateful::InitializationFailure::message(&self) -> &str
+#[non_exhaustive] pub struct posthog::stateful::PersonProperties
+pub posthog::stateful::PersonProperties::options: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::PersonProperties::set: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::PersonProperties::set_once: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+impl posthog::stateful::PersonProperties
+pub fn posthog::stateful::PersonProperties::new() -> Self
+impl core::convert::From<std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>> for posthog::stateful::PersonProperties
+pub fn posthog::stateful::PersonProperties::from(std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>) -> Self
+#[non_exhaustive] pub struct posthog::stateful::RemoteConfigFailure
+impl posthog::stateful::RemoteConfigFailure
+pub fn posthog::stateful::RemoteConfigFailure::message(&self) -> &str
+pub fn posthog::stateful::RemoteConfigFailure::status(&self) -> core::option::Option<u16>
+#[non_exhaustive] pub struct posthog::stateful::ReplayConfig
+pub posthog::stateful::ReplayConfig::jpeg_quality: u8
+pub posthog::stateful::ReplayConfig::max_frames_in_flight: usize
+pub posthog::stateful::ReplayConfig::throttle_delay: core::time::Duration
+impl core::default::Default for posthog::stateful::ReplayConfig
+pub fn posthog::stateful::ReplayConfig::default() -> Self
+#[non_exhaustive] pub struct posthog::stateful::ReplayFailure
+impl posthog::stateful::ReplayFailure
+pub fn posthog::stateful::ReplayFailure::message(&self) -> &str
+pub fn posthog::stateful::ReplayFailure::status(&self) -> core::option::Option<u16>
+pub struct posthog::stateful::ReplayFrame
+impl posthog::stateful::ReplayFrame
+pub fn posthog::stateful::ReplayFrame::pixels_mut(&mut self) -> &mut [u8]
+impl core::ops::drop::Drop for posthog::stateful::ReplayFrame
+pub fn posthog::stateful::ReplayFrame::drop(&mut self)
+#[non_exhaustive] pub struct posthog::stateful::Screen
+pub posthog::stateful::Screen::name: alloc::string::String
+pub posthog::stateful::Screen::options: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+pub posthog::stateful::Screen::properties: std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>
+impl posthog::stateful::Screen
+pub fn posthog::stateful::Screen::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::convert::From<&str> for posthog::stateful::Screen
+pub fn posthog::stateful::Screen::from(&str) -> Self
+impl core::convert::From<alloc::string::String> for posthog::stateful::Screen
+pub fn posthog::stateful::Screen::from(alloc::string::String) -> Self
+pub struct posthog::stateful::SessionReplay(_)
+impl posthog::stateful::SessionReplay
+pub fn posthog::stateful::SessionReplay::begin_frame(&self, posthog::stateful::FrameLayout) -> core::result::Result<posthog::stateful::ReplayFrame, posthog::stateful::FrameUnavailable>
+pub fn posthog::stateful::SessionReplay::is_active(&self) -> bool
+pub fn posthog::stateful::SessionReplay::start(&self)
+pub fn posthog::stateful::SessionReplay::stop(&self)
+pub fn posthog::stateful::SessionReplay::submit_frame(&self, posthog::stateful::ReplayFrame) -> posthog::stateful::SubmitOutcome
 pub mod posthog::tower
 pub struct posthog::tower::PostHogLayer
 impl posthog::tower::PostHogLayer
-pub fn posthog::tower::PostHogLayer::new() -> Self
+pub fn posthog::tower::PostHogLayer::capture_tracing_headers(self, bool) -> Self
+pub const fn posthog::tower::PostHogLayer::new() -> Self
+impl core::default::Default for posthog::tower::PostHogLayer
+pub fn posthog::tower::PostHogLayer::default() -> Self
 impl<S> tower_layer::Layer<S> for posthog::tower::PostHogLayer
 pub type posthog::tower::PostHogLayer::Service = posthog::tower::PostHogService<S>
 pub fn posthog::tower::PostHogLayer::layer(&self, S) -> Self::Service
@@ -168,6 +510,7 @@ pub type posthog::tower::PostHogService<S>::Future = core::pin::Pin<alloc::boxed
 pub type posthog::tower::PostHogService<S>::Response = <S as tower_service::Service<http::request::Request<B>>>::Response
 pub fn posthog::tower::PostHogService<S>::call(&mut self, http::request::Request<B>) -> Self::Future
 pub fn posthog::tower::PostHogService<S>::poll_ready(&mut self, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::result::Result<(), Self::Error>>
+pub const posthog::tower::PostHogLayer: posthog::tower::PostHogLayer
 #[non_exhaustive] pub enum posthog::BatchEmailStatus
 pub posthog::BatchEmailStatus::Failed
 pub posthog::BatchEmailStatus::Queued
@@ -294,7 +637,10 @@ pub fn posthog::FlagValue::default() -> Self
 #[non_exhaustive] pub enum posthog::PostHogError<'a>
 pub posthog::PostHogError::Capture(posthog::CaptureFailure<'a>)
 pub posthog::PostHogError::FeatureFlags(posthog::FlagsFailure<'a>)
+pub posthog::PostHogError::Initialization(posthog::stateful::InitializationFailure)
 pub posthog::PostHogError::LocalEvaluation(posthog::LocalEvaluationFailure<'a>)
+pub posthog::PostHogError::RemoteConfig(posthog::stateful::RemoteConfigFailure)
+pub posthog::PostHogError::Replay(posthog::stateful::ReplayFailure)
 pub posthog::PostHogError::Storage(posthog::StorageFailure<'a>)
 #[non_exhaustive] pub enum posthog::SendBatch
 pub posthog::SendBatch::Code(posthog::CodeBatch)
@@ -318,6 +664,15 @@ pub posthog::StorageOperation::Open
 pub posthog::StorageOperation::Read
 pub posthog::StorageOperation::Remove
 pub posthog::StorageOperation::Write
+#[non_exhaustive] pub enum posthog::UnresolvedFlagReason
+pub posthog::UnresolvedFlagReason::ExperienceContinuity
+pub posthog::UnresolvedFlagReason::MissingContext
+pub posthog::UnresolvedFlagReason::UnresolvedDependency
+pub posthog::UnresolvedFlagReason::UnsupportedDefinition
+impl posthog::UnresolvedFlagReason
+pub fn posthog::UnresolvedFlagReason::as_str(&self) -> &'static str
+impl core::fmt::Display for posthog::UnresolvedFlagReason
+pub fn posthog::UnresolvedFlagReason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct posthog::AsyncFlagPoller
 impl posthog::AsyncFlagPoller
 pub async fn posthog::AsyncFlagPoller::is_running(&self) -> bool
@@ -465,9 +820,11 @@ impl posthog::CodeEmail
 pub fn posthog::CodeEmail::attachment(self, posthog::EmailAttachment) -> Self
 pub fn posthog::CodeEmail::bcc(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::capture_engagement(self, bool) -> Self
+pub fn posthog::CodeEmail::category(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::cc(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::distinct_id(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::from(self, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn posthog::CodeEmail::header(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::html(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::idempotency_key(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::max_retries(self, u32) -> Self
@@ -475,6 +832,7 @@ pub fn posthog::CodeEmail::new(impl core::convert::Into<alloc::string::String>, 
 pub fn posthog::CodeEmail::reply_to(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::scheduled_at<Tz: chrono::offset::TimeZone>(self, chrono::datetime::DateTime<Tz>) -> Self
 pub fn posthog::CodeEmail::sensitive(self, bool) -> Self
+pub fn posthog::CodeEmail::tag(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::text(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn posthog::CodeEmail::tracking(self, impl core::convert::Into<posthog::EmailTracking>) -> Self
 impl core::convert::From<posthog::CodeEmail> for posthog::SendEmail
@@ -561,12 +919,15 @@ pub fn posthog::ErrorTrackingOptionsBuilder::trace_context_provider<F>(&mut self
 impl core::default::Default for posthog::ErrorTrackingOptionsBuilder
 pub fn posthog::ErrorTrackingOptionsBuilder::default() -> Self
 #[non_exhaustive] pub struct posthog::EvaluateFlagsOptions
+pub posthog::EvaluateFlagsOptions::device_id: core::option::Option<alloc::string::String>
 pub posthog::EvaluateFlagsOptions::disable_geoip: core::option::Option<bool>
 pub posthog::EvaluateFlagsOptions::flag_keys: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub posthog::EvaluateFlagsOptions::group_properties: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>>>
+pub posthog::EvaluateFlagsOptions::group_property_keys_known_absent: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, alloc::vec::Vec<alloc::string::String>>>
 pub posthog::EvaluateFlagsOptions::groups: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String>>
 pub posthog::EvaluateFlagsOptions::only_evaluate_locally: bool
 pub posthog::EvaluateFlagsOptions::person_properties: core::option::Option<std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>>
+pub posthog::EvaluateFlagsOptions::person_property_keys_known_absent: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 pub struct posthog::EvaluationContext<'a>
 pub posthog::EvaluationContext::cohorts: &'a std::collections::hash::map::HashMap<alloc::string::String, posthog::CohortDefinition>
 pub posthog::EvaluationContext::distinct_id: &'a str
@@ -615,6 +976,7 @@ pub fn posthog::FeatureFlagEvaluations::is_enabled(&self, &str) -> bool
 pub fn posthog::FeatureFlagEvaluations::keys(&self) -> alloc::vec::Vec<alloc::string::String>
 pub fn posthog::FeatureFlagEvaluations::only(&self, &[&str]) -> Self
 pub fn posthog::FeatureFlagEvaluations::only_accessed(&self) -> Self
+pub fn posthog::FeatureFlagEvaluations::unresolved_flags(&self) -> &std::collections::hash::map::HashMap<alloc::string::String, posthog::UnresolvedFlagReason>
 impl core::fmt::Debug for posthog::FeatureFlagEvaluations
 pub fn posthog::FeatureFlagEvaluations::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct posthog::FeatureFlagFilters

@@ -27,8 +27,8 @@ use crate::{Error, Event};
 
 use super::capture::ImmediateLane;
 use super::common::{
-    extract_flag_details, http_client_or_disable, report_flags_error, DetailedFlagsResponse,
-    EvaluationState, FlagEventHost,
+    add_known_absent_keys, extract_flag_details, http_client_or_disable, report_flags_error,
+    validate_known_absent_keys, DetailedFlagsResponse, EvaluationState, FlagEventHost,
 };
 use super::remote_config_payload::{
     authorization_header, decode_remote_config_payload, reject_unsendable_key,
@@ -54,7 +54,15 @@ pub struct Client {
     email_tracker: EmailTracker,
     /// The client that uploads email attachments, built on the first upload.
     email_upload_client: OnceLock<HttpClient>,
+    /// Receives captured events in place of the transport, for a test fake.
+    #[cfg(feature = "laravel-testing")]
+    recorder: Option<Recorder>,
 }
+
+/// Receives each captured event, with its context applied, in place of the
+/// transport.
+#[cfg(feature = "laravel-testing")]
+pub(crate) type Recorder = Arc<dyn Fn(Event) + Send + Sync>;
 
 struct BlockingHttpClient(Option<reqwest::blocking::Client>);
 
@@ -175,7 +183,22 @@ pub async fn client<C: Into<ClientOptions>>(options: C) -> Client {
         ai_transport: OnceLock::new(),
         email_tracker: EmailTracker::default(),
         email_upload_client: OnceLock::new(),
+        #[cfg(feature = "laravel-testing")]
+        recorder: None,
     }
+}
+
+/// A disabled client whose captured events go to `recorder`, for a test fake.
+#[cfg(feature = "laravel-testing")]
+pub(crate) async fn recording_client(recorder: Recorder) -> Client {
+    let options = super::ClientOptionsBuilder::default()
+        .api_key("phc_test_fake".to_string())
+        .disabled(true)
+        .build()
+        .expect("every required option is set");
+    let mut client = client(options).await;
+    client.recorder = Some(recorder);
+    client
 }
 
 impl Client {
@@ -212,6 +235,58 @@ impl Client {
     /// endpoint still accepts AI events for now, but large ones need `capture_ai`.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture(&self, event: Event) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(event) = self.record(event) else {
+            return;
+        };
+        if let Some(transport) = &self.transport {
+            if let Some(event) = crate::request_context::hold_in_current(event, transport) {
+                transport.enqueue(event);
+            }
+        }
+    }
+
+    /// Whether captured events go anywhere: to the transport, or to a test
+    /// fake's recorder.
+    fn builds_events(&self) -> bool {
+        #[cfg(feature = "laravel-testing")]
+        if self.recorder.is_some() {
+            return true;
+        }
+        !self.options.is_disabled()
+    }
+
+    /// Hands the event, with the current context applied and its groups in
+    /// `$groups`, as it would be sent, to the recorder, if the client has one.
+    /// Gives the event back otherwise.
+    #[cfg(feature = "laravel-testing")]
+    fn record(&self, mut event: Event) -> Option<Event> {
+        let Some(recorder) = &self.recorder else {
+            return Some(event);
+        };
+        crate::request_context::apply_current_context(&mut event);
+        event.merge_groups_into_properties();
+        recorder(event);
+        None
+    }
+
+    /// Records each event, if the client has a recorder. Gives the events back
+    /// otherwise.
+    #[cfg(feature = "laravel-testing")]
+    fn record_all(&self, events: Vec<Event>) -> Option<Vec<Event>> {
+        if self.recorder.is_none() {
+            return Some(events);
+        }
+        for event in events {
+            self.record(event);
+        }
+        None
+    }
+
+    /// Captures an event the SDK already finalized, such as an MCP event after
+    /// its `before_send` hook, which a scope holding events must not change.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn capture_finalized(&self, event: Event) {
         if let Some(transport) = &self.transport {
             transport.enqueue(event);
         }
@@ -244,8 +319,14 @@ impl Client {
     /// hook, one aggregate warning per batch.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture_ai(&self, event: Event) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(event) = self.record(event) else {
+            return;
+        };
         if let Some(transport) = self.ai_transport() {
-            transport.enqueue(event);
+            if let Some(event) = crate::request_context::hold_in_current(event, transport) {
+                transport.enqueue(event);
+            }
         }
     }
 
@@ -415,8 +496,16 @@ impl Client {
     /// Transactional email: send email from templates made in PostHog or from
     /// content your code rendered, and read the status of each email sent.
     ///
-    /// Needs `secret_key` set to a Project Secret API Key with the
-    /// `transactional_email:write` scope. See [`Emails`] for setup.
+    /// Send a [`CodeEmail`](crate::CodeEmail) or a
+    /// [`TemplateEmail`](crate::TemplateEmail) with [`Emails::send`], and read
+    /// its status with [`Emails::get`]. Needs `secret_key` set to a Project
+    /// Secret API Key with the `transactional_email:write` scope, and
+    /// `app_host` when `host` isn't PostHog Cloud. See [`Emails`] for setup,
+    /// attachments and retries.
+    ///
+    /// Needs `posthog` 1.0.0 or later, or `posthog-rs` 0.31.0 or later.
+    /// Use 1.1.2 or later of either: earlier releases call the
+    /// `/api/projects/@current/messaging/` routes, which PostHog is removing.
     pub fn emails(&self) -> Emails<'_> {
         Emails::new(
             &self.options,
@@ -651,7 +740,7 @@ impl Client {
     where
         E: StdError + ?Sized,
     {
-        if self.options.is_disabled() {
+        if !self.builds_events() {
             trace!("Client is disabled, skipping exception capture");
             return Ok(());
         }
@@ -662,6 +751,47 @@ impl Client {
             self.options.error_tracking(),
         )?);
         Ok(())
+    }
+
+    /// Captures an exception for a framework integration's error boundary,
+    /// such as an error handler that can't await.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn capture_boundary_exception<E>(
+        &self,
+        error: &E,
+        boundary: crate::error_tracking::CaptureBoundary,
+    ) -> Result<(), Error>
+    where
+        E: StdError + ?Sized,
+    {
+        if let Some(event) = self.boundary_exception_event(error, boundary)? {
+            self.capture(event);
+        }
+        Ok(())
+    }
+
+    /// The `$exception` event of a framework integration's error boundary, in
+    /// the current context and trace, for an integration that captures it
+    /// later. `None` when the client captures nothing.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn boundary_exception_event<E>(
+        &self,
+        error: &E,
+        boundary: crate::error_tracking::CaptureBoundary,
+    ) -> Result<Option<Event>, Error>
+    where
+        E: StdError + ?Sized,
+    {
+        if !self.builds_events() {
+            return Ok(None);
+        }
+        crate::error_tracking::build_exception_event_at(
+            error,
+            CaptureExceptionOptions::default(),
+            self.options.error_tracking(),
+            Some(boundary),
+        )
+        .map(Some)
     }
 
     /// Capture a collection of events.
@@ -683,7 +813,16 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_batch(&self, events: Vec<Event>, historical_migration: bool) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return;
+        };
         if let Some(transport) = &self.transport {
+            let events = if historical_migration {
+                events
+            } else {
+                crate::request_context::hold_all_in_current(events, transport)
+            };
             transport.enqueue_batch(events, historical_migration);
         }
     }
@@ -706,7 +845,12 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_ai_batch(&self, events: Vec<Event>) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return;
+        };
         if let Some(transport) = self.ai_transport() {
+            let events = crate::request_context::hold_all_in_current(events, transport);
             transport.enqueue_batch(events, false);
         }
     }
@@ -778,6 +922,10 @@ impl Client {
         &self,
         events: Vec<Event>,
     ) -> Result<CaptureSummary, Error> {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return Ok(CaptureSummary::default());
+        };
         let mut events = events;
         for event in &mut events {
             crate::request_context::apply_current_context(event);
@@ -826,6 +974,10 @@ impl Client {
         events: Vec<Event>,
         historical_migration: bool,
     ) -> Result<CaptureSummary, Error> {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return Ok(CaptureSummary::default());
+        };
         let mut events = events;
         for event in &mut events {
             crate::request_context::apply_current_context(event);
@@ -878,12 +1030,9 @@ impl Client {
                     .send()
                     .await
                 {
-                    Err(e) => capture::after_transport_error(
-                        &self.options,
-                        &prep.request_id,
-                        attempt,
-                        e.to_string(),
-                    ),
+                    Err(e) => {
+                        capture::after_transport_error(&self.options, &prep.request_id, attempt, &e)
+                    }
                     Ok(response) => {
                         let status = response.status().as_u16();
                         let retry_after = capture::parse_retry_after(response.headers());
@@ -994,7 +1143,9 @@ impl Client {
             .flags_request_timeout(request)
             .send()
             .await
-            .map_err(|e| Error::Connection(e.without_url().to_string()))?;
+            .map_err(|e| {
+                Error::Connection(crate::error::request_error_message(&e.without_url()))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -1103,14 +1254,25 @@ impl Client {
     /// # Parameters
     ///
     /// - `distinct_id`: User distinct ID. Empty values return an empty snapshot.
-    /// - `options`: Optional groups, properties, GeoIP override, local-only
-    ///   mode, and flag-key filtering.
+    /// - `options`: Optional groups, properties, device ID, GeoIP override,
+    ///   local-only mode, and flag-key filtering.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Connection`] or [`Error::Serialization`] when remote
-    /// evaluation is required and the `/flags` request fails before any local
-    /// results are available.
+    /// evaluation is required and the `/flags` request fails when local
+    /// evaluation produced no value and left no flag unresolved.
+    ///
+    /// When local evaluation produced values or left flags unresolved, a failed
+    /// `/flags` request returns the snapshot instead, so the values and
+    /// [`FeatureFlagEvaluations::unresolved_flags`] can be read. The snapshot's
+    /// `$feature_flag_called` events report the failure. To observe the failed
+    /// request itself, register a hook with
+    /// [`ClientOptionsBuilder::on_error`](crate::ClientOptionsBuilder::on_error),
+    /// which receives it as [`PostHogError::FeatureFlags`](crate::PostHogError::FeatureFlags).
+    ///
+    /// Returns [`Error::InvalidArgument`] when a known-absent key list in
+    /// `options` has more than 1000 keys.
     ///
     /// [`Event::with_flags`]: crate::Event::with_flags
     pub async fn evaluate_flags<S: Into<String>>(
@@ -1120,6 +1282,7 @@ impl Client {
     ) -> Result<FeatureFlagEvaluations, Error> {
         let distinct_id: String = distinct_id.into();
         let host = self.flag_event_host();
+        validate_known_absent_keys(&options)?;
         if distinct_id.is_empty() || self.options.is_disabled() {
             return Ok(FeatureFlagEvaluations::empty(host));
         }
@@ -1199,7 +1362,7 @@ impl Client {
                     super::retry::FeatureFlagsResponseStep::Done => return Ok(response),
                 },
                 Err(e) => {
-                    let err_msg = e.to_string();
+                    let err_msg = crate::error::request_error_message(&e);
                     match super::retry::feature_flags_after_transport_error(
                         &self.options,
                         attempt,
@@ -1250,6 +1413,10 @@ impl Client {
         if let Some(flag_keys) = &options.flag_keys {
             payload["flag_keys_to_evaluate"] = json!(flag_keys);
         }
+        if let Some(device_id) = options.device_id.as_deref().filter(|id| !id.is_empty()) {
+            payload["device_id"] = json!(device_id);
+        }
+        add_known_absent_keys(&mut payload, options);
 
         let response = self
             .send_feature_flags_request(&flags_endpoint, &payload)
@@ -1448,11 +1615,12 @@ mod teardown_tests {
             .build()
             .unwrap();
         let client = Arc::new(client(options).await);
+        client.transport.as_ref().unwrap().tick();
         *client_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&client));
 
         client.capture(Event::new("shutdown-in-callback", "user-1"));
         shutdown_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("client shutdown blocked its transport worker");
         client_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
 
@@ -1487,6 +1655,7 @@ mod teardown_tests {
             .build()
             .unwrap();
         let client = Arc::new(client(options).await);
+        client.transport.as_ref().unwrap().tick();
         *client_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&client));
         let email_in_flight = client
             .email_tracker
@@ -1495,7 +1664,7 @@ mod teardown_tests {
 
         client.capture(Event::new("shutdown-in-callback", "user-1"));
         shutdown_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("shutdown from the transport worker waited for an email request");
 
         drop(email_in_flight);
@@ -1526,6 +1695,9 @@ mod teardown_tests {
             .unwrap();
         let client = client(options).await;
         let transport = Arc::clone(client.transport.as_ref().unwrap());
+        // Wait for the worker to finish HTTP/TLS client initialization before
+        // starting the drop timeout.
+        transport.tick();
         *client_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(client);
 
         client_slot
@@ -1535,7 +1707,7 @@ mod teardown_tests {
             .unwrap()
             .capture(Event::new("drop-in-callback", "user-1"));
         dropped_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("client drop blocked its transport worker");
 
         // Reap the worker from an external thread and verify repeated close is safe.
@@ -1565,6 +1737,8 @@ mod minimal_gate_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
+            #[cfg(feature = "laravel-testing")]
+            recorder: None,
         };
         client
             .flag_event_host
@@ -1648,6 +1822,8 @@ mod local_payload_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
+            #[cfg(feature = "laravel-testing")]
+            recorder: None,
         };
         client
             .flag_event_host

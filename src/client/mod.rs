@@ -54,15 +54,18 @@ impl CaptureCompression {
 mod blocking;
 mod capture;
 #[cfg(feature = "stateful")]
-#[allow(dead_code)] // Composed by the stateful delivery coordinator.
 mod event_store;
 mod retry;
+#[cfg(feature = "stateful")]
+pub mod stateful;
 pub(crate) use retry::parse_retry_after;
 mod transport;
 #[cfg(not(feature = "async-client"))]
 pub use blocking::client;
 #[cfg(not(feature = "async-client"))]
 pub use blocking::Client;
+#[cfg(feature = "async-client")]
+pub(crate) use transport::TransportHandle;
 
 #[cfg(feature = "async-client")]
 mod async_client;
@@ -70,6 +73,8 @@ mod async_client;
 pub use async_client::client;
 #[cfg(feature = "async-client")]
 pub use async_client::Client;
+#[cfg(feature = "laravel-testing")]
+pub(crate) use async_client::{recording_client, Recorder};
 
 type BeforeSendFn = dyn FnMut(Event) -> Option<Event> + Send + 'static;
 type SharedBeforeSendHook = Arc<Mutex<Box<BeforeSendFn>>>;
@@ -110,16 +115,16 @@ const SDK_USERAGENT_NAME: &str = "posthog-rs";
 /// and `User-Agent` headers, and as the default `$lib` and `$lib_version`.
 /// An SDK that wraps this one replaces it with its own, so its events and
 /// requests are attributed to it rather than to this crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SdkIdentity {
-    pub(crate) name: &'static str,
-    pub(crate) version: &'static str,
+    pub(crate) name: std::borrow::Cow<'static, str>,
+    pub(crate) version: std::borrow::Cow<'static, str>,
 }
 
 impl SdkIdentity {
     pub(crate) const DEFAULT: SdkIdentity = SdkIdentity {
-        name: SDK_USERAGENT_NAME,
-        version: CRATE_VERSION,
+        name: std::borrow::Cow::Borrowed(SDK_USERAGENT_NAME),
+        version: std::borrow::Cow::Borrowed(CRATE_VERSION),
     };
 
     /// `<name>/<version>`, the `PostHog-Sdk-Info` and `User-Agent` value.
@@ -254,7 +259,12 @@ pub struct ClientOptions {
     ///
     /// [`Client::emails`] needs a Project Secret API Key with the
     /// `transactional_email:write` scope to send email, or
-    /// `transactional_email:read` to read an email's status.
+    /// `transactional_email:read` to read an email's status. The client also
+    /// sends this key to `host` when `enable_local_evaluation` loads flag
+    /// definitions and when you call [`Client::get_remote_config_payload`].
+    /// When `host` is a proxy that must not see the key, send email from its
+    /// own client whose `host` is PostHog's, and leave `secret_key` off the
+    /// proxy client.
     #[builder(setter(into, strip_option), default)]
     pub(crate) secret_key: Option<String>,
 
@@ -262,7 +272,12 @@ pub struct ClientOptions {
     /// [`Client::emails`]. Needed only when `host` is not PostHog Cloud, such
     /// as a reverse proxy: email requests carry the secret key, so they never
     /// go to a custom `host`. Without it, a PostHog Cloud `host` such as
-    /// `https://eu.i.posthog.com` sends email to its region's app host.
+    /// `https://eu.i.posthog.com` sends email to its region's app host, and
+    /// any other `host` fails each email request with `missing_app_host`.
+    ///
+    /// From 1.1.2, email requests go to `/api/messaging/` on this host. A
+    /// self-hosted PostHog serves it from its 2026-11-18 version, and an older
+    /// one answers `404`.
     #[builder(setter(into, strip_option), default)]
     pub(crate) app_host: Option<String>,
 
@@ -272,9 +287,13 @@ pub struct ClientOptions {
     pub(crate) email_request_timeout_seconds: u64,
 
     /// Maximum number of retries of an email request after a network error,
-    /// a rate limit, a send with the same idempotency key in flight, or an
-    /// unavailable service. Defaults to `2`. Set to `0` when a job runner
-    /// already retries the send. A send can override it.
+    /// a rate limit other than `quota_limited`, a send with the same
+    /// idempotency key in flight, or an unavailable service. Defaults to `2`.
+    /// Retry `n`, counting from 0, waits about `2^n` seconds, at most 30, so
+    /// 1 and then 2 seconds by default, or the server's `Retry-After` when
+    /// that is longer. A `Retry-After` over 30 seconds fails at once.
+    /// Set to `0` when a job runner already retries the send. A send can
+    /// override it with `max_retries`.
     #[builder(default = "2")]
     pub(crate) email_request_max_retries: u32,
 
@@ -428,7 +447,7 @@ pub struct ClientOptions {
 /// Built once from [`ClientOptions`] and threaded through every event-producing
 /// path so each default is applied in exactly one place with caller-wins
 /// (`entry().or_insert`) semantics.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CaptureDefaults {
     pub(crate) disable_geoip: bool,
     pub(crate) is_server: bool,
@@ -441,7 +460,7 @@ impl ClientOptions {
         CaptureDefaults {
             disable_geoip: self.disable_geoip,
             is_server: self.is_server,
-            identity: self.sdk_identity,
+            identity: self.sdk_identity.clone(),
         }
     }
 
@@ -521,7 +540,10 @@ impl ClientOptionsBuilder {
     /// bindings in `posthog-rs-ffi`. Not part of the supported API.
     #[doc(hidden)]
     pub fn sdk_identity(&mut self, name: &'static str, version: &'static str) -> &mut Self {
-        self.sdk_identity = Some(SdkIdentity { name, version });
+        self.sdk_identity = Some(SdkIdentity {
+            name: name.into(),
+            version: version.into(),
+        });
         self
     }
 

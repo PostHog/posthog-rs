@@ -40,9 +40,11 @@ impl<'a> Emails<'a> {
     /// code rendered, or schedules it with `scheduled_at`.
     ///
     /// `Ok` means PostHog queued or scheduled the email, not that it was
-    /// delivered. Network errors, rate limits, a send with the same
-    /// idempotency key still in flight and an unavailable service are retried
-    /// with the same idempotency key.
+    /// delivered. Network errors, rate limits other than `quota_limited`, a
+    /// send with the same idempotency key still in flight and an unavailable
+    /// service are retried with the same idempotency key, up to the email's
+    /// `max_retries` or the client's `email_request_max_retries`. The result's
+    /// `id` is the message ID that [`get`](Self::get) takes.
     ///
     /// A [`CodeEmail`](crate::CodeEmail) with attachments first asks PostHog
     /// which files it lacks, uploads those straight to PostHog's file store,
@@ -59,7 +61,7 @@ impl<'a> Emails<'a> {
     /// the email without confirming its time: the error's
     /// [`message_id`](EmailError::message_id) names the email. When PostHog
     /// refuses `scheduled_at`, the send fails: the client never sends the
-    /// email now instead.
+    /// email now instead. Branch on [`EmailError::code`], never on the message.
     ///
     /// # Examples
     ///
@@ -76,25 +78,26 @@ impl<'a> Emails<'a> {
     ///     .unwrap();
     /// let posthog = posthog::client(options).await;
     ///
-    /// // A template made in PostHog.
+    /// // Content your code rendered, such as React Email output.
     /// let sent = posthog
+    ///     .emails()
+    ///     .send(
+    ///         CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
+    ///             .html(rendered_html)
+    ///             .distinct_id("user_123")
+    ///             .idempotency_key("password-reset:reset_456"),
+    ///     )
+    ///     .await?;
+    /// println!("queued {}", sent.id);
+    ///
+    /// // A template made in PostHog.
+    /// posthog
     ///     .emails()
     ///     .send(
     ///         TemplateEmail::new("jane@example.com", "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b")
     ///             .template_data(json!({ "name": "Jane" }))
     ///             .distinct_id("user_123")
     ///             .idempotency_key("welcome:user_123"),
-    ///     )
-    ///     .await?;
-    /// println!("queued {}", sent.id);
-    ///
-    /// // Content your code rendered, such as React Email output.
-    /// posthog
-    ///     .emails()
-    ///     .send(
-    ///         CodeEmail::new("jane@example.com", "password-reset", "Reset your password")
-    ///             .html(rendered_html)
-    ///             .distinct_id("user_123"),
     ///     )
     ///     .await?;
     /// # Ok(())
@@ -224,15 +227,20 @@ impl<'a> Emails<'a> {
     }
 
     /// Reads the status of an email that [`send`](Self::send) queued or
-    /// scheduled, for 30 days after the send. A key with only `transactional_email:read` can read
-    /// statuses but not send.
+    /// scheduled, for 30 days after the send. A key with only
+    /// `transactional_email:read` can read statuses but not send. The
+    /// [`EmailStatus`](crate::EmailStatus) holds an
+    /// [`EmailDeliveryStatus`](crate::EmailDeliveryStatus), and its `as_str()`
+    /// gives the status as PostHog sends it.
     ///
     /// # Errors
     ///
     /// Returns an [`EmailError`] when `message_id` is not a message ID, the
     /// client can't reach PostHog, or PostHog answered with an error. The code
     /// is `not_found` when no email of this project has the ID, when the email
-    /// is older than 30 days, or for a few seconds after the send.
+    /// is older than 30 days, or for a few seconds after the send. The client
+    /// doesn't retry `not_found`: right after a send, wait a few seconds and
+    /// call again before you treat the email as missing.
     pub async fn get(&self, message_id: &str) -> Result<EmailStatus, EmailError> {
         let path = shared::status_path(message_id)?;
         let _in_flight = self

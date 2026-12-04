@@ -59,8 +59,9 @@ impl OnErrorHook {
     }
 }
 
-/// A delivery, network, or storage failure, passed by reference to each
-/// registered `on_error` hook.
+/// A delivery, feature flag, local evaluation, remote configuration, storage,
+/// or initialization failure, passed by reference to each registered `on_error`
+/// hook.
 ///
 /// `#[non_exhaustive]`: new variants may be added as more surfaces gain hook
 /// coverage, so a `match` must include a wildcard arm.
@@ -83,6 +84,71 @@ pub enum PostHogError<'a> {
     /// usable, and what could not be persisted may be lost when the process
     /// exits.
     Storage(StorageFailure<'a>),
+    /// A stateful client could not be enabled. The returned client is disabled.
+    #[cfg(feature = "stateful")]
+    Initialization(InitializationFailure),
+    /// A stateful remote-configuration request failed. Cached settings remain usable.
+    #[cfg(feature = "stateful")]
+    RemoteConfig(RemoteConfigFailure),
+    /// A screenshot failed encoding, validation or terminal delivery.
+    #[cfg(feature = "session-replay")]
+    Replay(ReplayFailure),
+}
+
+/// A sanitized screenshot failure; never contains pixels, tokens or attribution.
+#[cfg(feature = "session-replay")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ReplayFailure {
+    pub(crate) message: &'static str,
+    pub(crate) status: Option<u16>,
+}
+#[cfg(feature = "session-replay")]
+impl ReplayFailure {
+    pub fn message(&self) -> &str {
+        self.message
+    }
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+}
+
+/// A remote-configuration diagnostic without tokens, URLs or response bodies.
+#[cfg(feature = "stateful")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RemoteConfigFailure {
+    pub(crate) message: &'static str,
+    pub(crate) status: Option<u16>,
+}
+
+#[cfg(feature = "stateful")]
+impl RemoteConfigFailure {
+    /// Sanitized description of the load failure.
+    pub fn message(&self) -> &str {
+        self.message
+    }
+
+    /// Unsuccessful HTTP status, if the request received one.
+    pub fn status(&self) -> Option<u16> {
+        self.status
+    }
+}
+
+/// A sanitized initialization diagnostic. It never contains the project token.
+#[cfg(feature = "stateful")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct InitializationFailure {
+    pub(crate) message: &'static str,
+}
+
+#[cfg(feature = "stateful")]
+impl InitializationFailure {
+    /// The configuration or local startup problem that disabled the client.
+    pub fn message(&self) -> &str {
+        self.message
+    }
 }
 
 /// The persistence operation that failed.

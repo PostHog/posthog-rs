@@ -16,7 +16,7 @@ jobs:
     steps:
       - name: Get GitHub App token
         id: releaser
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_APP_ID }}
           private-key: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_PRIVATE_KEY }}
@@ -37,7 +37,7 @@ jobs:
       - name: Generate references
         id: changes
         run: |
-          rustup toolchain install nightly-2026-06-12 --profile minimal
+          rustup toolchain install nightly-2026-11-30 --profile minimal
           python3 scripts/generate_markdown.py --sdk-specs .sdk-specs
           git add references
           git diff --cached --quiet || echo "changed=true" >> "$GITHUB_OUTPUT"
