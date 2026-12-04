@@ -761,7 +761,7 @@ impl Exception {
         Self {
             items: vec![ExceptionItem {
                 exception_type: "Panic".to_string(),
-                value: panic_message(panic_info),
+                value: withheld_panic_message().unwrap_or_else(|| panic_message(panic_info)),
                 mechanism: ExceptionMechanism {
                     mechanism_type: "panic".to_string(),
                     handled: false,
@@ -1531,6 +1531,10 @@ fn is_internal_capture_frame(function: &str) -> bool {
         || function.contains("build_exception_event")
         || function.contains("Client::capture_exception")
         || function.contains("global::capture_exception")
+}
+
+fn withheld_panic_message() -> Option<String> {
+    crate::RequestContext::with_current(|context| context.withheld_panic_message.clone()).flatten()
 }
 
 /// The panic payload as a string, falling back to a generic message.

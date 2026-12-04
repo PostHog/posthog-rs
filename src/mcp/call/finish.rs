@@ -130,8 +130,7 @@ fn failure_events(
     let failure = if core.options.capture_error_messages {
         failure
     } else {
-        let placeholder = format!("Tool {} returned an error", tool_name(call));
-        withheld = failure.clone().withhold_message(placeholder);
+        withheld = failure.withhold_message(withheld_message(call));
         &withheld
     };
     let mut events = vec![tool_call_event(call, duration_ms, Some(failure), response)];
@@ -139,6 +138,11 @@ fn failure_events(
         events.push(exception_event(call, failure));
     }
     events
+}
+
+/// What a call whose error messages are not captured sends in place of one.
+pub(super) fn withheld_message(call: &PreparedCall) -> String {
+    format!("Tool {} returned an error", tool_name(call))
 }
 
 fn tool_call_event(

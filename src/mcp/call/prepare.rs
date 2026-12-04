@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
+use super::finish::withheld_message;
 use super::intent::{self, Intent, INFERRED};
 use super::model::{self, Model};
 use super::scope::RequestScope;
@@ -112,7 +113,7 @@ pub(crate) fn prepare_call(
         .capture_parameters
         .then(|| captured_parameters(name, dispatch_arguments.as_ref(), facts.is_none()));
 
-    PreparedCall {
+    let mut call = PreparedCall {
         tool_name: name.to_string(),
         sent_arguments: sent.cloned(),
         intent: call_intent(core, scope, &info, access.read),
@@ -128,7 +129,10 @@ pub(crate) fn prepare_call(
         on_connection,
         handle_free,
         tool_scope,
-    }
+    };
+    call.tool_scope.context.withheld_panic_message =
+        (!core.options.capture_error_messages).then(|| withheld_message(&call));
+    call
 }
 
 /// Ownership comes from what the agent was shown, when this server listed

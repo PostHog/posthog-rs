@@ -72,9 +72,14 @@ impl Failure {
 
     /// Sends `placeholder` as the message, for a call whose message is not
     /// captured.
-    pub(crate) fn withhold_message(mut self, placeholder: String) -> Self {
-        self.withheld = Some(placeholder);
-        self
+    pub(crate) fn withhold_message(&self, placeholder: String) -> Self {
+        Self {
+            exception_type: self.exception_type.clone(),
+            message: String::new(),
+            withheld: Some(placeholder),
+            explicit_type: self.explicit_type.clone(),
+            ..*self
+        }
     }
 
     pub(crate) fn with_explicit_type(mut self, explicit_type: Option<String>) -> Self {
