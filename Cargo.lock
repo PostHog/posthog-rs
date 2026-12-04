@@ -3357,6 +3357,7 @@ name = "posthog-rs-ffi"
 version = "0.2.8"
 dependencies = [
  "chrono",
+ "flate2",
  "httpmock",
  "posthog",
  "serde",

@@ -98,14 +98,37 @@ jobs:
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
-        run: cargo build --locked --release -p posthog-rs-ffi --target "$TARGET"
+        run: |
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
+          fi
+          cargo build --locked --release -p posthog-rs-ffi --target "$TARGET"
 
       - name: List the system libraries the static library needs
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          if [[ "$TARGET" == *apple-darwin ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=13.0
+          fi
           cargo rustc --locked --release -p posthog-rs-ffi --lib --target "$TARGET" --crate-type staticlib -- --print native-static-libs 2>&1 \
             | sed -n 's/.*native-static-libs: //p' | tail -1 | tr -d '\r' > "../../target/$TARGET/release/native-static-libs.txt"
+          if [[ "$TARGET" == *windows* ]]; then
+            # windows-targets < 0.53 (via dirs-sys 0.4) emits a crate-internal
+            # umbrella import library (windows.<ver>.lib) that is not part of
+            # the Windows SDK. Replace it with the real SDK libraries dirs-sys
+            # calls (SHGetKnownFolderPath -> shell32, CoTaskMemFree -> ole32).
+            read -ra libs < "../../target/$TARGET/release/native-static-libs.txt"
+            filtered=()
+            for lib in "${libs[@]}"; do
+              if [[ "$lib" =~ ^windows\.[0-9]+\.[0-9]+\.[0-9]+\.lib$ ]]; then
+                filtered+=(shell32.lib ole32.lib)
+              else
+                filtered+=("$lib")
+              fi
+            done
+            printf '%s\n' "${filtered[*]}" > "../../target/$TARGET/release/native-static-libs.txt"
+          fi
           cat "../../target/$TARGET/release/native-static-libs.txt"
 
       - name: Link and run from C and C++
