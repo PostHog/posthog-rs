@@ -111,6 +111,14 @@ fn failure_events(
     failure: &Failure,
     response: Option<&Value>,
 ) -> Vec<OutgoingEvent> {
+    let withheld;
+    let failure = if core.options.capture_error_messages {
+        failure
+    } else {
+        let placeholder = format!("Tool {} returned an error", tool_name(call));
+        withheld = failure.clone().withhold_message(placeholder);
+        &withheld
+    };
     let mut events = vec![tool_call_event(call, duration_ms, Some(failure), response)];
     if core.options.exception_autocapture && failure.needs_exception() {
         events.push(exception_event(call, failure));

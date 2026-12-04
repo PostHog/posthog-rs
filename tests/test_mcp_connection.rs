@@ -988,3 +988,75 @@ async fn a_missing_capability_report_carries_its_text_as_intent() {
     assert!(!event.properties().contains_key("$mcp_parameters"));
     assert!(recorder.named("$mcp_tool_call").await.is_empty());
 }
+
+#[tokio::test]
+async fn a_payload_option_that_is_off_leaves_that_payload_off_every_event() {
+    let cases = [
+        ("capture_parameters", "$mcp_parameters", "$mcp_response"),
+        ("capture_responses", "$mcp_response", "$mcp_parameters"),
+    ];
+    for (option, absent, kept) in cases {
+        let recorder = Recorder::new().await;
+        let mut builder = McpOptionsBuilder::default();
+        match option {
+            "capture_parameters" => builder.capture_parameters(false),
+            _ => builder.capture_responses(false),
+        };
+        let client = connect(&recorder, TestServer::new(), builder.build().unwrap()).await;
+
+        call(&client, "get_user", json!({ "id": 7 })).await;
+        call(&client, "fetch_page", json!({ "url": "https://a.test" })).await;
+
+        let events = recorder.events().await;
+        assert!(events
+            .iter()
+            .any(|event| event.event_name() == "$mcp_initialize"));
+        for event in &events {
+            assert!(
+                !event.properties().contains_key(absent),
+                "{}: {}",
+                option,
+                absent
+            );
+        }
+        let calls = recorder.named("$mcp_tool_call").await;
+        assert!(calls
+            .iter()
+            .all(|call| call.properties().contains_key(kept)));
+    }
+}
+
+#[tokio::test]
+async fn failures_keep_their_type_and_lose_their_message_when_error_messages_are_off() {
+    let options = McpOptionsBuilder::default()
+        .capture_error_messages(false)
+        .build()
+        .unwrap();
+    let cases = [
+        ("fetch_page", "Error"),
+        ("query", "McpError"),
+        ("explode", "Panic"),
+    ];
+    for (tool, error_type) in cases {
+        let recorder = Recorder::new().await;
+        let client = connect(&recorder, TestServer::new(), options.clone()).await;
+
+        let request = CallToolRequestParams::new(tool.to_string())
+            .with_arguments(serde_json::from_value(json!({})).unwrap());
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            client.call_tool(request),
+        )
+        .await;
+
+        let placeholder = format!("Tool {tool} returned an error");
+        let event = recorder.only("$mcp_tool_call").await;
+        assert_eq!(property(&event, "$mcp_is_error"), &json!(true), "{tool}");
+        assert_eq!(text_property(&event, "$mcp_error_type"), error_type);
+        assert_eq!(text_property(&event, "$mcp_error_message"), placeholder);
+        let exception = recorder.only("$exception").await;
+        let first = &property(&exception, "$exception_list")[0];
+        assert_eq!(first["type"], error_type);
+        assert_eq!(first["value"], placeholder);
+    }
+}

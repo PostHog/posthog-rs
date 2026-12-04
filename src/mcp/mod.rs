@@ -85,6 +85,28 @@
 //! # let _ = (options, call);
 //! # Ok::<(), posthog::Error>(())
 //! ```
+//!
+//! # Turn off payload capture
+//!
+//! Each call's arguments, result and failure message are sent by default, after
+//! redaction. [`McpOptionsBuilder::capture_parameters`] and
+//! [`McpOptionsBuilder::capture_responses`] turn off `$mcp_parameters` and
+//! `$mcp_response`, and [`McpOptionsBuilder::capture_error_messages`] makes
+//! `$mcp_error_message` and the `$exception` value read `Tool <name> returned
+//! an error`. The error type and status are still sent. An option that is off
+//! skips the work of building its payload.
+//!
+//! ```
+//! use posthog::mcp::McpOptionsBuilder;
+//!
+//! let options = McpOptionsBuilder::default()
+//!     .capture_parameters(false)
+//!     .capture_responses(false)
+//!     .capture_error_messages(false)
+//!     .build()
+//!     .unwrap();
+//! # let _ = options;
+//! ```
 
 mod analytics;
 mod bounds;
