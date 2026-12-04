@@ -96,6 +96,11 @@
 //! an error`. The error type and status are still sent. An option that is off
 //! skips the work of building its payload.
 //!
+//! Two things still carry failure text with error messages off. An `isError`
+//! result's content is part of `$mcp_response`, so turn responses off too. A
+//! tool panic the client's panic hook reports (`capture_panics`) is sent by
+//! that hook as its own `$exception`, with the panic message.
+//!
 //! ```
 //! use posthog::mcp::McpOptionsBuilder;
 //!
