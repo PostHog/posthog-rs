@@ -27,6 +27,10 @@ pub struct RequestContext {
     pub(crate) distinct_id: Option<String>,
     pub(crate) properties: HashMap<String, Value>,
     pub(crate) options: HashMap<String, Value>,
+    /// What the panic hook sends as the message of a panic in this scope, for
+    /// a tool call whose error messages are not captured.
+    #[cfg_attr(not(feature = "error-tracking"), allow(dead_code))]
+    pub(crate) withheld_panic_message: Option<String>,
     #[cfg(feature = "async-client")]
     pub(crate) held: Option<HeldEvents>,
     /// The anonymous visitor's distinct ID from the posthog-js cookie. Only
