@@ -282,10 +282,14 @@ impl ServiceProvider for PostHogServiceProvider {
             Ok(PostHogFeatureStore::new(app.resolve::<Client>().await?))
         });
 
-        // The client sends queued events on its own every 5 seconds and retries
-        // a failed batch once its backoff or `Retry-After` allows, which a
-        // forced flush would ignore. So the tick is for when the server or
-        // worker stops: Laravel has no shutdown-only tick, so it runs yearly.
+        // This tick only exists to flush when the server or worker stops.
+        // Laravel Rust 0.1 has no shutdown-only hook: a tick must have an
+        // interval, and `run_on_shutdown` runs it once more on exit. The
+        // 365-day interval keeps it from ever firing periodically, because a
+        // forced flush retries failed batches before their backoff or
+        // `Retry-After` allows. The client already sends queued events every
+        // 5 seconds and retries due batches on its own. Replace this with a
+        // shutdown-only hook once Laravel Rust has one.
         app.ticks()
             .every(365.days(), flush)
             .name("posthog:flush")
