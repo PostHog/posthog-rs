@@ -8,7 +8,7 @@ on:
         description: "Package name to upgrade"
         required: true
         options:
-          - posthog-rs
+          - posthog
       package_version:
         description: "Package version to upgrade to"
         required: true

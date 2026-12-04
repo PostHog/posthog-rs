@@ -22,6 +22,7 @@ use super::types::{
     SendEmailResult, SendOptions, TemplateEmail,
 };
 use crate::client::ClientOptions;
+use crate::error::{is_missing_tls, MISSING_TLS_MESSAGE};
 
 pub(crate) const SEND_PATH: &str = "/api/messaging/send/email/";
 const UPLOADS_PATH: &str = "/api/messaging/attachments/uploads/";
@@ -125,6 +126,7 @@ pub(crate) fn prepare_send(email: SendEmail) -> Result<PreparedSend, EmailError>
             (email.to, body, email.options, Vec::new())
         }
         SendEmail::Code(email) => {
+            refuse_category(&email)?;
             check_recipient(&email.to, &email.options)?;
             check_attachments(&email)?;
             let body = code_body(&email)?;
@@ -337,6 +339,25 @@ fn template_body(email: &TemplateEmail) -> Result<Map<String, Value>, EmailError
     Ok(body)
 }
 
+fn refuse_category(email: &CodeEmail) -> Result<(), EmailError> {
+    if email.category.is_none() {
+        return Ok(());
+    }
+    Err(EmailError::invalid(
+        "invalid_form",
+        "Email sent from code is transactional only, so no email was sent.",
+        "category",
+    )
+    .with_details(
+        Some(
+            "PostHog sends email from code as transactional email, which skips marketing opt-outs."
+                .into(),
+        ),
+        Some("Send marketing email through a PostHog workflow, where opt-outs apply.".into()),
+        None,
+    ))
+}
+
 fn code_body(email: &CodeEmail) -> Result<Map<String, Value>, EmailError> {
     let key = &email.template_key;
     if key.is_empty()
@@ -385,6 +406,11 @@ fn code_body(email: &CodeEmail) -> Result<Map<String, Value>, EmailError> {
             .iter()
             .map(EmailAttachment::to_reference_json);
         body.insert("attachments".into(), Value::Array(references.collect()));
+    }
+    for (field, map) in [("headers", &email.headers), ("tags", &email.tags)] {
+        if !map.is_empty() {
+            body.insert(field.into(), Value::Object(map.clone()));
+        }
     }
     if let Some(sensitive) = email.sensitive {
         body.insert("sensitive".into(), Value::Bool(sensitive));
@@ -487,6 +513,9 @@ impl Upload {
     /// drops the URL from the source, because a presigned URL's query signs the
     /// upload.
     pub(crate) fn request_error(&self, error: reqwest::Error) -> EmailError {
+        if is_missing_tls(&error) {
+            return missing_tls_error().with_field(Some(self.field()));
+        }
         let (code, failed) = if error.is_builder() {
             ("unexpected_error", "could not be built")
         } else {
@@ -721,6 +750,9 @@ pub(crate) fn connect(options: &ClientOptions, key_needed: &str) -> Result<Conne
 
 /// A failed request with no answer from PostHog.
 pub(crate) fn request_error(error: reqwest::Error) -> EmailError {
+    if is_missing_tls(&error) {
+        return missing_tls_error();
+    }
     if error.is_builder() {
         return EmailError::new(
             "unexpected_error",
@@ -729,6 +761,14 @@ pub(crate) fn request_error(error: reqwest::Error) -> EmailError {
         .with_source(error);
     }
     EmailError::new("network_error", "The request to PostHog failed.").with_source(error)
+}
+
+/// Not a `network_error`, so it isn't retried: it can never succeed.
+fn missing_tls_error() -> EmailError {
+    EmailError::new(
+        "missing_tls",
+        format!("No email was sent: {MISSING_TLS_MESSAGE}"),
+    )
 }
 
 pub(crate) fn upload_client_error(error: reqwest::Error) -> EmailError {
@@ -1516,6 +1556,35 @@ mod tests {
             retry_delay(&EmailError::new("unexpected_error", "x"), 0, 2),
             None
         );
+    }
+
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
+    #[test]
+    fn missing_tls_is_reported_and_not_retried() {
+        let error = request_error(crate::error::missing_tls_error());
+
+        assert_eq!(error.code(), "missing_tls");
+        assert!(error.message().contains("`tls`"), "{}", error.message());
+        assert_eq!(retry_delay(&error, 0, 2), None);
+    }
+
+    #[cfg(not(any(feature = "tls", feature = "tls-no-provider")))]
+    #[test]
+    fn missing_tls_upload_is_reported_for_its_file_and_not_retried() {
+        let slot = json!({"method": "PUT", "url": "https://files.example/upload", "headers": {}});
+        let upload = upload(
+            1,
+            &EmailAttachment::new("invoice.pdf", b"pdf".to_vec()),
+            slot.as_object().unwrap(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let error = upload.request_error(crate::error::missing_tls_error());
+
+        assert_eq!(error.code(), "missing_tls");
+        assert_eq!(error.field(), Some("attachments__1"));
+        assert_eq!(retry_delay(&error, 0, 2), None);
     }
 
     #[test]

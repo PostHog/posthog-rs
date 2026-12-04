@@ -118,10 +118,14 @@
 //! - `async-client` (default): the async [`Client`]. Without it, [`client`]
 //!   returns the blocking client.
 //! - `error-tracking` (default): exception capture.
-//! - `tls` (default): HTTPS with reqwest's default Rustls crypto provider.
+//! - `tls` (default): HTTPS with reqwest's default Rustls crypto provider,
+//!   `aws-lc-rs`, which offers the X25519MLKEM768 post-quantum hybrid key
+//!   exchange.
 //! - `tls-no-provider`: HTTPS with a Rustls `CryptoProvider` that the
 //!   application installs before it creates a client. Creating a client
-//!   first panics.
+//!   first panics. Post-quantum key exchange depends on that provider: Rustls'
+//!   `ring` provider has no ML-KEM, so connections made with it are not
+//!   post-quantum.
 //!
 //! With `default-features = false`, enable `tls` or `tls-no-provider` to send to
 //! an HTTPS host.
@@ -142,6 +146,8 @@ mod event;
 mod feature_flag_evaluations;
 mod feature_flags;
 mod global;
+#[cfg(feature = "laravel")]
+pub mod laravel;
 mod local_evaluation;
 mod request_context;
 #[cfg(feature = "async-client")]
@@ -156,6 +162,8 @@ pub mod mcp;
 // Public interface - any change to this is breaking!
 // Client
 pub use client::client;
+#[cfg(feature = "stateful")]
+pub use client::stateful;
 pub use client::BeforeSendHook;
 pub use client::CaptureCompression;
 pub use client::CaptureSummary;
@@ -202,7 +210,7 @@ pub use feature_flags::{
     match_feature_flag, match_feature_flag_with_context, match_property_with_context,
     CohortDefinition, EvaluationContext, FeatureFlag, FeatureFlagCondition, FeatureFlagFilters,
     FeatureFlagsResponse, FlagDetail, FlagMetadata, FlagReason, FlagValue, InconclusiveMatchError,
-    MultivariateFilter, MultivariateVariant, Property,
+    MultivariateFilter, MultivariateVariant, Property, UnresolvedFlagReason,
 };
 
 // Local Evaluation

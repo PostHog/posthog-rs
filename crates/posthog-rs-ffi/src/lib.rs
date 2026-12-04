@@ -806,6 +806,7 @@ fn evaluate_flags_options(options_json: Option<Value>) -> Result<EvaluateFlagsOp
         object_field(&mut object, "only_evaluate_locally")?.unwrap_or(false);
     options.disable_geoip = object_field(&mut object, "disable_geoip")?;
     options.flag_keys = object_field(&mut object, "flag_keys")?;
+    options.device_id = object_field(&mut object, "device_id")?;
     if let Some(key) = object.keys().next() {
         return Err(FfiError::new(
             PostHogStatus::POSTHOG_STATUS_INVALID_JSON,
@@ -827,8 +828,9 @@ fn evaluate_flags_options(options_json: Option<Value>) -> Result<EvaluateFlagsOp
 /// `options_json` may be `NULL` or a JSON object with any of these fields:
 /// `groups` (`{"company": "acme"}`), `person_properties` (`{"plan": "pro"}`),
 /// `group_properties` (`{"company": {"size": 10}}`), `only_evaluate_locally`
-/// (bool), `disable_geoip` (bool) and `flag_keys` (`["beta"]`). Omit a field
-/// to use its default. `null` and unknown fields are rejected.
+/// (bool), `disable_geoip` (bool), `flag_keys` (`["beta"]`) and `device_id`
+/// (`"device-1"`, for flags that bucket on a device ID). Omit a field to use
+/// its default. `null` and unknown fields are rejected.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_evaluate_flags(
     client: *const PostHogClient,
@@ -852,9 +854,10 @@ pub unsafe extern "C" fn posthog_evaluate_flags(
         let options = evaluate_flags_options(options_json)?;
         // A failed request still comes with a snapshot of the flags evaluated
         // locally, so reads return defaults and their events report the failure.
+        // Invalid options return an error without a snapshot.
         let (flags, request_error) = client
             .client
-            .evaluate_flags_with_request_error(distinct_id, options);
+            .evaluate_flags_with_request_error(distinct_id, options)?;
         flags_out.write(Box::into_raw(Box::new(PostHogFlags { flags })));
         if let Some(error) = request_error {
             // The inputs were already checked, so this is the server's fault,
@@ -1024,6 +1027,7 @@ mod tests {
             "only_evaluate_locally",
             "disable_geoip",
             "flag_keys",
+            "device_id",
         ] {
             let error = evaluate_flags_options(Some(serde_json::json!({ key: null }))).unwrap_err();
             assert_eq!(
