@@ -29,6 +29,10 @@ pub struct RequestContext {
     pub(crate) options: HashMap<String, Value>,
     #[cfg(feature = "async-client")]
     pub(crate) held: Option<HeldEvents>,
+    /// The anonymous visitor's distinct ID from the posthog-js cookie. Only
+    /// events for this ID are personless.
+    #[cfg(feature = "laravel")]
+    pub(crate) anonymous_distinct_id: Option<String>,
 }
 
 /// Events captured in a scope whose session is known only when the scope
@@ -227,6 +231,22 @@ impl RequestContext {
         }
     }
 
+    #[cfg(feature = "laravel")]
+    fn is_anonymous(&self, distinct_id: &str) -> bool {
+        self.anonymous_distinct_id.as_deref() == Some(distinct_id)
+    }
+
+    #[cfg(not(feature = "laravel"))]
+    fn is_anonymous(&self, _: &str) -> bool {
+        false
+    }
+
+    /// Runs `run` inside this context, for code that can't await.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn sync_scope<R>(self, run: impl FnOnce() -> R) -> R {
+        CURRENT.sync_scope(self, run)
+    }
+
     /// Context exists only while the future is polled, including error and cancellation paths.
     #[cfg(feature = "async-client")]
     pub async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
@@ -259,6 +279,9 @@ impl RequestContext {
         for (key, value) in &self.options {
             event.insert_option_default(key.clone(), value.clone());
         }
+        if self.is_anonymous(event.distinct_id()) {
+            event.insert_option_default("process_person_profile", Value::Bool(false));
+        }
         event.request_context_applied = true;
     }
 
@@ -275,21 +298,120 @@ impl RequestContext {
             fill_property(&mut properties, key.clone(), value.clone());
         }
         options.properties = properties.into_iter().collect();
-        for (key, value) in self.options.iter().filter(|(_, value)| !value.is_null()) {
+        let mut defaults: Vec<(String, Value)> = self
+            .options
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if options
+            .distinct_id
+            .as_deref()
+            .is_some_and(|id| self.is_anonymous(id))
+        {
+            defaults.push(("process_person_profile".into(), Value::Bool(false)));
+        }
+        for (key, value) in defaults.into_iter().filter(|(_, value)| !value.is_null()) {
             // The last entry for a key wins; a missing or null last value counts as unset, as on events.
             let unset = options
                 .options
                 .iter()
                 .rev()
-                .find(|(set_key, _)| set_key == key)
+                .find(|(set_key, _)| *set_key == key)
                 .map_or(true, |(_, set_value)| set_value.is_null());
             if unset {
-                options.options.retain(|(set_key, _)| set_key != key);
-                options.options.push((key.clone(), value.clone()));
+                options.options.retain(|(set_key, _)| *set_key != key);
+                options.options.push((key, value));
             }
         }
         options
     }
+}
+
+/// The context of an incoming HTTP request: its tracing headers when
+/// `capture_tracing_headers` is set, its method and path, if given, and then the
+/// identity, properties, and options of an application context, which win.
+#[cfg(any(feature = "tower", feature = "laravel"))]
+pub(crate) fn from_http_request(
+    headers: &http::HeaderMap,
+    method: &str,
+    path: Option<&str>,
+    application: Option<&RequestContext>,
+    capture_tracing_headers: bool,
+) -> RequestContext {
+    let mut context = RequestContext::new();
+    if capture_tracing_headers {
+        if let Some(value) = header_value(headers, "x-posthog-distinct-id") {
+            context = context.distinct_id(value);
+        }
+        if let Some(value) = header_value(headers, "x-posthog-session-id") {
+            context = context.session_id(value);
+        }
+    }
+    context
+        .properties
+        .insert("$request_method".into(), method.into());
+    if let Some(path) = path {
+        context
+            .properties
+            .insert("$request_path".into(), path.into());
+    }
+    if let Some(application) = application {
+        if let Some(identity) = application.get_distinct_id() {
+            context.distinct_id = Some(identity.to_string());
+        }
+        context.properties.extend(application.properties.clone());
+        context.options.extend(application.options.clone());
+    }
+    context
+}
+
+/// A context's identity, properties, and options as JSON, for a framework that
+/// carries values to its jobs and tasks, such as Laravel's hidden context.
+#[cfg(feature = "laravel")]
+pub(crate) fn to_json(context: &RequestContext) -> Value {
+    serde_json::json!({
+        "distinct_id": context.distinct_id,
+        "properties": context.properties,
+        "options": context.options,
+        "anonymous_distinct_id": context.anonymous_distinct_id,
+    })
+}
+
+#[cfg(feature = "laravel")]
+pub(crate) fn from_json(value: Value) -> Option<RequestContext> {
+    let Value::Object(mut object) = value else {
+        return None;
+    };
+    let map = |value: Option<Value>| match value {
+        Some(Value::Object(map)) => map.into_iter().collect(),
+        _ => HashMap::new(),
+    };
+    Some(RequestContext {
+        distinct_id: object
+            .remove("distinct_id")
+            .and_then(|value| value.as_str().map(str::to_string)),
+        properties: map(object.remove("properties")),
+        options: map(object.remove("options")),
+        anonymous_distinct_id: object
+            .remove("anonymous_distinct_id")
+            .and_then(|value| value.as_str().map(str::to_string)),
+        ..RequestContext::default()
+    })
+}
+
+#[cfg(any(feature = "tower", feature = "laravel"))]
+fn header_value(headers: &http::HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(name).iter().find_map(|header| {
+        let value = header.to_str().ok()?;
+        let value: String = value
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(1000)
+            .collect();
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
 }
 
 /// The current context's distinct id, if it has one that is not blank.

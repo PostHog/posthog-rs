@@ -54,7 +54,15 @@ pub struct Client {
     email_tracker: EmailTracker,
     /// The client that uploads email attachments, built on the first upload.
     email_upload_client: OnceLock<HttpClient>,
+    /// Receives captured events in place of the transport, for a test fake.
+    #[cfg(feature = "laravel-testing")]
+    recorder: Option<Recorder>,
 }
+
+/// Receives each captured event, with its context applied, in place of the
+/// transport.
+#[cfg(feature = "laravel-testing")]
+pub(crate) type Recorder = Arc<dyn Fn(Event) + Send + Sync>;
 
 struct BlockingHttpClient(Option<reqwest::blocking::Client>);
 
@@ -175,7 +183,22 @@ pub async fn client<C: Into<ClientOptions>>(options: C) -> Client {
         ai_transport: OnceLock::new(),
         email_tracker: EmailTracker::default(),
         email_upload_client: OnceLock::new(),
+        #[cfg(feature = "laravel-testing")]
+        recorder: None,
     }
+}
+
+/// A disabled client whose captured events go to `recorder`, for a test fake.
+#[cfg(feature = "laravel-testing")]
+pub(crate) async fn recording_client(recorder: Recorder) -> Client {
+    let options = super::ClientOptionsBuilder::default()
+        .api_key("phc_test_fake".to_string())
+        .disabled(true)
+        .build()
+        .expect("every required option is set");
+    let mut client = client(options).await;
+    client.recorder = Some(recorder);
+    client
 }
 
 impl Client {
@@ -212,11 +235,52 @@ impl Client {
     /// endpoint still accepts AI events for now, but large ones need `capture_ai`.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture(&self, event: Event) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(event) = self.record(event) else {
+            return;
+        };
         if let Some(transport) = &self.transport {
             if let Some(event) = crate::request_context::hold_in_current(event, transport) {
                 transport.enqueue(event);
             }
         }
+    }
+
+    /// Whether captured events go anywhere: to the transport, or to a test
+    /// fake's recorder.
+    fn builds_events(&self) -> bool {
+        #[cfg(feature = "laravel-testing")]
+        if self.recorder.is_some() {
+            return true;
+        }
+        !self.options.is_disabled()
+    }
+
+    /// Hands the event, with the current context applied and its groups in
+    /// `$groups`, as it would be sent, to the recorder, if the client has one.
+    /// Gives the event back otherwise.
+    #[cfg(feature = "laravel-testing")]
+    fn record(&self, mut event: Event) -> Option<Event> {
+        let Some(recorder) = &self.recorder else {
+            return Some(event);
+        };
+        crate::request_context::apply_current_context(&mut event);
+        event.merge_groups_into_properties();
+        recorder(event);
+        None
+    }
+
+    /// Records each event, if the client has a recorder. Gives the events back
+    /// otherwise.
+    #[cfg(feature = "laravel-testing")]
+    fn record_all(&self, events: Vec<Event>) -> Option<Vec<Event>> {
+        if self.recorder.is_none() {
+            return Some(events);
+        }
+        for event in events {
+            self.record(event);
+        }
+        None
     }
 
     /// Captures an event the SDK already finalized, such as an MCP event after
@@ -255,6 +319,10 @@ impl Client {
     /// hook, one aggregate warning per batch.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture_ai(&self, event: Event) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(event) = self.record(event) else {
+            return;
+        };
         if let Some(transport) = self.ai_transport() {
             if let Some(event) = crate::request_context::hold_in_current(event, transport) {
                 transport.enqueue(event);
@@ -672,7 +740,7 @@ impl Client {
     where
         E: StdError + ?Sized,
     {
-        if self.options.is_disabled() {
+        if !self.builds_events() {
             trace!("Client is disabled, skipping exception capture");
             return Ok(());
         }
@@ -683,6 +751,47 @@ impl Client {
             self.options.error_tracking(),
         )?);
         Ok(())
+    }
+
+    /// Captures an exception for a framework integration's error boundary,
+    /// such as an error handler that can't await.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn capture_boundary_exception<E>(
+        &self,
+        error: &E,
+        boundary: crate::error_tracking::CaptureBoundary,
+    ) -> Result<(), Error>
+    where
+        E: StdError + ?Sized,
+    {
+        if let Some(event) = self.boundary_exception_event(error, boundary)? {
+            self.capture(event);
+        }
+        Ok(())
+    }
+
+    /// The `$exception` event of a framework integration's error boundary, in
+    /// the current context and trace, for an integration that captures it
+    /// later. `None` when the client captures nothing.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn boundary_exception_event<E>(
+        &self,
+        error: &E,
+        boundary: crate::error_tracking::CaptureBoundary,
+    ) -> Result<Option<Event>, Error>
+    where
+        E: StdError + ?Sized,
+    {
+        if !self.builds_events() {
+            return Ok(None);
+        }
+        crate::error_tracking::build_exception_event_at(
+            error,
+            CaptureExceptionOptions::default(),
+            self.options.error_tracking(),
+            Some(boundary),
+        )
+        .map(Some)
     }
 
     /// Capture a collection of events.
@@ -704,6 +813,10 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_batch(&self, events: Vec<Event>, historical_migration: bool) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return;
+        };
         if let Some(transport) = &self.transport {
             let events = if historical_migration {
                 events
@@ -732,6 +845,10 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_ai_batch(&self, events: Vec<Event>) {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return;
+        };
         if let Some(transport) = self.ai_transport() {
             let events = crate::request_context::hold_all_in_current(events, transport);
             transport.enqueue_batch(events, false);
@@ -805,6 +922,10 @@ impl Client {
         &self,
         events: Vec<Event>,
     ) -> Result<CaptureSummary, Error> {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return Ok(CaptureSummary::default());
+        };
         let mut events = events;
         for event in &mut events {
             crate::request_context::apply_current_context(event);
@@ -853,6 +974,10 @@ impl Client {
         events: Vec<Event>,
         historical_migration: bool,
     ) -> Result<CaptureSummary, Error> {
+        #[cfg(feature = "laravel-testing")]
+        let Some(events) = self.record_all(events) else {
+            return Ok(CaptureSummary::default());
+        };
         let mut events = events;
         for event in &mut events {
             crate::request_context::apply_current_context(event);
@@ -1612,6 +1737,8 @@ mod minimal_gate_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
+            #[cfg(feature = "laravel-testing")]
+            recorder: None,
         };
         client
             .flag_event_host
@@ -1695,6 +1822,8 @@ mod local_payload_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
+            #[cfg(feature = "laravel-testing")]
+            recorder: None,
         };
         client
             .flag_event_host

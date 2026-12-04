@@ -4,6 +4,65 @@
 # Test-only harness features are omitted.
 
 pub mod posthog
+pub mod posthog::laravel
+pub struct posthog::laravel::IdentifyUser<U>(_)
+impl<U> posthog::laravel::IdentifyUser<U>
+pub const fn posthog::laravel::IdentifyUser<U>::new() -> Self
+impl<U: laravel::auth::Authenticatable> laravel::http::middleware::pipeline::Middleware for posthog::laravel::IdentifyUser<U>
+pub async fn posthog::laravel::IdentifyUser<U>::handle(&self, laravel::http::request::Request, laravel::http::middleware::pipeline::Next) -> laravel::error::Result<laravel::http::response::Response>
+impl<U> core::clone::Clone for posthog::laravel::IdentifyUser<U>
+pub fn posthog::laravel::IdentifyUser<U>::clone(&self) -> Self
+impl<U> core::default::Default for posthog::laravel::IdentifyUser<U>
+pub fn posthog::laravel::IdentifyUser<U>::default() -> Self
+impl<U> core::fmt::Debug for posthog::laravel::IdentifyUser<U>
+pub fn posthog::laravel::IdentifyUser<U>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<U> core::marker::Copy for posthog::laravel::IdentifyUser<U>
+#[non_exhaustive] pub struct posthog::laravel::PostHogConfig
+pub posthog::laravel::PostHogConfig::capture_exceptions: bool
+pub posthog::laravel::PostHogConfig::capture_ip: bool
+pub posthog::laravel::PostHogConfig::capture_jobs: bool
+pub posthog::laravel::PostHogConfig::capture_requests: bool
+pub posthog::laravel::PostHogConfig::cookie_fallback: bool
+pub posthog::laravel::PostHogConfig::enabled: bool
+pub posthog::laravel::PostHogConfig::host: core::option::Option<alloc::string::String>
+pub posthog::laravel::PostHogConfig::project_token: core::option::Option<alloc::string::String>
+pub posthog::laravel::PostHogConfig::session_idle_timeout: u64
+pub posthog::laravel::PostHogConfig::tracing_headers: bool
+pub struct posthog::laravel::PostHogFake
+impl posthog::laravel::PostHogFake
+pub fn posthog::laravel::PostHogFake::assert_captured(&self, &str)
+pub fn posthog::laravel::PostHogFake::assert_not_captured(&self, &str)
+pub fn posthog::laravel::PostHogFake::assert_nothing_captured(&self)
+pub fn posthog::laravel::PostHogFake::captured(&self, &str) -> alloc::vec::Vec<serde_json::value::Value>
+pub fn posthog::laravel::PostHogFake::events(&self) -> alloc::vec::Vec<serde_json::value::Value>
+pub fn posthog::laravel::PostHogFake::install(&self, &mut laravel::container::registrar::Registrar)
+pub fn posthog::laravel::PostHogFake::new() -> Self
+impl core::fmt::Debug for posthog::laravel::PostHogFake
+pub fn posthog::laravel::PostHogFake::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct posthog::laravel::PostHogFeatureStore
+impl laravel::feature::store::FeatureStore for posthog::laravel::PostHogFeatureStore
+pub async fn posthog::laravel::PostHogFeatureStore::add(&self, &str, &laravel::feature::ScopeKey, &str) -> laravel::error::Result<core::option::Option<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::defined_for(&self, &laravel::feature::ScopeKey) -> laravel::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::forget(&self, &str, &laravel::feature::ScopeKey) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::get_many(&self, &[&str], &[laravel::feature::ScopeKey]) -> laravel::error::Result<laravel::feature::store::StoredValues>
+pub async fn posthog::laravel::PostHogFeatureStore::purge(&self, &[&str]) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::set(&self, &str, &laravel::feature::ScopeKey, &str) -> laravel::error::Result<()>
+pub async fn posthog::laravel::PostHogFeatureStore::stored_names(&self) -> laravel::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub async fn posthog::laravel::PostHogFeatureStore::update_all(&self, &str, &str) -> laravel::error::Result<()>
+pub struct posthog::laravel::PostHogServiceProvider
+impl posthog::laravel::PostHogServiceProvider
+pub const fn posthog::laravel::PostHogServiceProvider::new() -> Self
+pub fn posthog::laravel::PostHogServiceProvider::with_groups(self, impl core::ops::function::Fn(&laravel::http::request::Request) -> std::collections::hash::map::HashMap<alloc::string::String, alloc::string::String> + core::marker::Send + core::marker::Sync + 'static) -> Self
+impl core::default::Default for posthog::laravel::PostHogServiceProvider
+pub fn posthog::laravel::PostHogServiceProvider::default() -> Self
+impl core::fmt::Debug for posthog::laravel::PostHogServiceProvider
+pub fn posthog::laravel::PostHogServiceProvider::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl laravel::foundation::provider::ServiceProvider for posthog::laravel::PostHogServiceProvider
+pub async fn posthog::laravel::PostHogServiceProvider::boot(&self, &laravel::container::services::Container) -> laravel::error::Result<()>
+pub fn posthog::laravel::PostHogServiceProvider::config(&self, &mut laravel::config::Config, &laravel::config::env::Env)
+pub fn posthog::laravel::PostHogServiceProvider::register(&self, &mut laravel::container::registrar::Registrar)
+pub const posthog::laravel::FEATURE_STORE: &str
+pub async fn posthog::laravel::with_context<F: core::future::future::Future>(F) -> <F as core::future::future::Future>::Output
 pub mod posthog::mcp
 #[non_exhaustive] pub enum posthog::mcp::McpOptionsBuilderError
 pub posthog::mcp::McpOptionsBuilderError::UninitializedField(&'static str)
@@ -91,7 +150,7 @@ pub fn posthog::mcp::McpAnalytics::list_tools(&self, alloc::vec::Vec<rmcp::model
 pub fn posthog::mcp::McpAnalytics::list_tools_for_request(&self, alloc::vec::Vec<rmcp::model::tool::Tool>, &http::header::map::HeaderMap) -> alloc::vec::Vec<rmcp::model::tool::Tool>
 pub fn posthog::mcp::McpAnalytics::start_tool_call(&self, posthog::mcp::ToolCallRequest) -> posthog::mcp::StartedToolCall
 impl posthog::mcp::McpAnalytics
-pub fn posthog::mcp::McpAnalytics::new(alloc::sync::Arc<posthog::Client>, posthog::mcp::McpOptions) -> Self
+pub fn posthog::mcp::McpAnalytics::new(alloc::rcs::arc::Arc<posthog::Client>, posthog::mcp::McpOptions) -> Self
 impl core::fmt::Debug for posthog::mcp::McpAnalytics
 pub fn posthog::mcp::McpAnalytics::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct posthog::mcp::McpOptions
@@ -154,12 +213,12 @@ pub fn posthog::mcp::ToolCallRequest::server(self, rmcp::model::Implementation) 
 pub fn posthog::mcp::ToolCallRequest::started_at(self, std::time::Instant) -> Self
 pub fn posthog::mcp::ToolCallRequest::tool(self, posthog::mcp::ToolRegistration) -> Self
 pub fn posthog::mcp::ToolCallRequest::transport_session(self, posthog::mcp::TransportSession) -> Self
-pub fn posthog::mcp::instrument<H: rmcp::handler::server::ServerHandler>(H, alloc::sync::Arc<posthog::Client>) -> posthog::mcp::Instrumented<H>
-pub type posthog::mcp::EventOptionsCallback = alloc::sync::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<serde_json::map::Map<alloc::string::String, serde_json::value::Value>> + core::marker::Send + core::marker::Sync)>
-pub type posthog::mcp::FeedbackHandler = alloc::sync::Arc<(dyn core::ops::function::Fn(posthog::mcp::FeedbackReport) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<alloc::string::String>> + core::marker::Send)>> + core::marker::Send + core::marker::Sync)>
-pub type posthog::mcp::IdentifyCallback = alloc::sync::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<posthog::mcp::Identity> + core::marker::Send + core::marker::Sync)>
-pub type posthog::mcp::IntentFallback = alloc::sync::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync)>
-pub type posthog::mcp::SessionResolver = alloc::sync::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync)>
+pub fn posthog::mcp::instrument<H: rmcp::handler::server::ServerHandler>(H, alloc::rcs::arc::Arc<posthog::Client>) -> posthog::mcp::Instrumented<H>
+pub type posthog::mcp::EventOptionsCallback = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<serde_json::map::Map<alloc::string::String, serde_json::value::Value>> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::FeedbackHandler = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(posthog::mcp::FeedbackReport) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<alloc::string::String>> + core::marker::Send)>> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::IdentifyCallback = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<posthog::mcp::Identity> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::IntentFallback = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync)>
+pub type posthog::mcp::SessionResolver = alloc::rcs::arc::Arc<(dyn core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync)>
 pub mod posthog::stateful
 #[non_exhaustive] pub enum posthog::stateful::CaptureOutcome
 pub posthog::stateful::CaptureOutcome::Accepted

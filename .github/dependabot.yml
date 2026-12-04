@@ -26,6 +26,10 @@ updates:
         versions: [">=1.54.0"]
       - dependency-name: "uuid" # 1.85
         versions: [">=1.21.0"]
+      # A new Laravel Rust minor changes the `laravel` feature's public API, so
+      # move to it deliberately rather than in a grouped update.
+      - dependency-name: "laravel-rust"
+        versions: [">=0.2.0"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

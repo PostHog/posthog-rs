@@ -181,7 +181,31 @@ Point an MCP client at that command. Shows:
 - Instrumenting an `rmcp` server in one call
 - The `get_more_tools` virtual tool
 
-### 7. Transactional Email
+### 7. Laravel Rust
+
+A Laravel Rust application with `PostHogServiceProvider` and `IdentifyUser` registered. It needs Rust 1.99 or later:
+
+```bash
+cargo run --example laravel --features laravel -- key:generate --show
+export APP_ENV=local APP_KEY=base64:...  # the generated key
+export POSTHOG_PROJECT_TOKEN=phc_your_project_key
+cargo run --example laravel --features laravel -- serve
+```
+
+Then, from another terminal:
+
+```bash
+# An event with the tracing headers' identity and session, and the request's method and path
+curl -H "X-PostHog-Distinct-Id: visitor" -H "X-PostHog-Session-Id: session" http://127.0.0.1:8000/work
+# A 500 and a panic, each captured as an $exception; a 404, which isn't
+curl http://127.0.0.1:8000/fail; curl http://127.0.0.1:8000/panic; curl http://127.0.0.1:8000/missing
+```
+
+`GET /users/{user}` captures an event whose `$request_path` is the pattern `/users/{user}`, `GET /spawn` captures one from a spawned task in the request's context, and `GET /flag` reads the `new-checkout` flag from PostHog for the logged-in user when `FEATURE_STORE=posthog`.
+
+`POST /login/{id}` logs in a user, whose ID then wins over the header on later requests with the same cookies. Set `POSTHOG_TRACING_HEADERS`, `POSTHOG_CAPTURE_EXCEPTIONS`, or `POSTHOG_ENABLED` to `false` to turn each part off. Stop the server with Ctrl-C to flush the queued events.
+
+### 8. Transactional Email
 
 Sends one email, then reads its status:
 

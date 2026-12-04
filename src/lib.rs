@@ -142,6 +142,8 @@ mod event;
 mod feature_flag_evaluations;
 mod feature_flags;
 mod global;
+#[cfg(feature = "laravel")]
+pub mod laravel;
 mod local_evaluation;
 mod request_context;
 #[cfg(feature = "async-client")]

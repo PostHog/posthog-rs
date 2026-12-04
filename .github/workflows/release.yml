@@ -267,7 +267,7 @@ jobs:
         # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
         continue-on-error: true
         run: |
-          rustup toolchain install nightly-2026-06-12 --profile minimal
+          rustup toolchain install nightly-2026-11-30 --profile minimal
           git clone --depth 1 https://github.com/PostHog/sdk-specs "$RUNNER_TEMP/sdk-specs"
           python3 scripts/generate_markdown.py --sdk-specs "$RUNNER_TEMP/sdk-specs"
           # Stage the pages, so a new page shows in git status as a file, not as an untracked folder.

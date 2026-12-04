@@ -37,7 +37,7 @@ jobs:
       - name: Generate references
         id: changes
         run: |
-          rustup toolchain install nightly-2026-06-12 --profile minimal
+          rustup toolchain install nightly-2026-11-30 --profile minimal
           python3 scripts/generate_markdown.py --sdk-specs .sdk-specs
           git add references
           git diff --cached --quiet || echo "changed=true" >> "$GITHUB_OUTPUT"

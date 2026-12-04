@@ -73,6 +73,8 @@ mod async_client;
 pub use async_client::client;
 #[cfg(feature = "async-client")]
 pub use async_client::Client;
+#[cfg(feature = "laravel-testing")]
+pub(crate) use async_client::{recording_client, Recorder};
 
 type BeforeSendFn = dyn FnMut(Event) -> Option<Event> + Send + 'static;
 type SharedBeforeSendHook = Arc<Mutex<Box<BeforeSendFn>>>;
