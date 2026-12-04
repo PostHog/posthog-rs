@@ -52,8 +52,8 @@ fn is_no_like(value: &str) -> bool {
 }
 
 pub(super) fn parse(value: &str, idle_seconds: u64, now: DateTime<Utc>) -> Option<CookieIdentity> {
-    let decoded = percent_decode(value);
-    let cookie: Value = serde_json::from_str(decoded.as_deref().unwrap_or(value)).ok()?;
+    // Laravel's `Request::cookie` already percent-decoded the value.
+    let cookie: Value = serde_json::from_str(value).ok()?;
     let distinct_id = match cookie.get("distinct_id")? {
         Value::String(id) => id.trim().to_string(),
         Value::Number(id) => id.to_string(),
@@ -89,32 +89,9 @@ fn live_session(sesid: Option<&Value>, idle_seconds: u64, now: DateTime<Utc>) ->
     )
     .ok()?;
     let now = now.timestamp_millis();
-    let live =
-        (now - last_activity).abs() <= idle_ms && (now - started).abs() <= MAX_SESSION_AGE_MS;
+    let live = now.abs_diff(last_activity) <= idle_ms.unsigned_abs()
+        && now.abs_diff(started) <= MAX_SESSION_AGE_MS.unsigned_abs();
     live.then(|| session_id.to_string())
-}
-
-/// Decodes the `%XX` escapes posthog-js writes, or `None` when there are none.
-fn percent_decode(value: &str) -> Option<String> {
-    if !value.contains('%') {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                decoded.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        decoded.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8(decoded).ok()
 }
 
 #[cfg(test)]
@@ -187,14 +164,32 @@ mod tests {
     }
 
     #[test]
-    fn a_percent_encoded_cookie_is_decoded() {
-        let cookie = "%7B%22distinct_id%22%3A%22anon-1%22%7D";
+    fn a_percent_sign_in_the_value_is_kept() {
+        let cookie = r#"{"distinct_id":"customer%2Fwest"}"#;
         assert_eq!(
             parse(cookie, DEFAULT_SESSION_IDLE_SECONDS, at(0))
                 .unwrap()
                 .distinct_id,
-            "anon-1"
+            "customer%2Fwest"
         );
+    }
+
+    #[test]
+    fn extreme_session_timestamps_are_not_live() {
+        let now = 1_000_000_000_000;
+        for sesid in [
+            format!("[{},\"s\",{}]", i64::MIN, now),
+            format!("[{},\"s\",{}]", now, i64::MIN),
+            format!("[{},\"s\"]", i64::MAX),
+        ] {
+            let cookie = format!(r#"{{"distinct_id":"a","$sesid":{sesid}}}"#);
+            assert_eq!(
+                parse(&cookie, DEFAULT_SESSION_IDLE_SECONDS, at(now))
+                    .unwrap()
+                    .session_id,
+                None
+            );
+        }
     }
 
     #[test]

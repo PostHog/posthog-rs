@@ -87,7 +87,7 @@ fn request_context<B>(request: &Request<B>, capture_tracing_headers: bool) -> Re
     crate::request_context::from_http_request(
         request.headers(),
         request.method().as_str(),
-        request.uri().path(),
+        Some(request.uri().path()),
         request.extensions().get::<RequestContext>(),
         capture_tracing_headers,
     )

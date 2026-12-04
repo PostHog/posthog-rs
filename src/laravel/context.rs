@@ -13,11 +13,20 @@ use crate::RequestContext;
 /// them out of the logs.
 const KEY: &str = "posthog";
 
-/// Stores `context` in the current Laravel context, so work that Laravel
-/// carries the context to can rebuild it.
+/// The visitor's properties, which stay out of the Laravel context: Laravel
+/// stores it in queued jobs' payloads, as the PHP integration keeps request
+/// IPs out of its queue payload metadata.
+const VISITOR_PROPERTIES: [&str; 3] = ["$ip", "$user_agent", "$raw_user_agent"];
+
+/// Stores `context`, without the visitor's properties, in the current Laravel
+/// context, so work that Laravel carries the context to can rebuild it.
 pub(super) fn remember(context: &RequestContext) {
     if Context::current().is_some() {
-        laravel::context::add_hidden(KEY, crate::request_context::to_json(context));
+        let mut context = context.clone();
+        for key in VISITOR_PROPERTIES {
+            context.properties.remove(key);
+        }
+        laravel::context::add_hidden(KEY, crate::request_context::to_json(&context));
     }
 }
 

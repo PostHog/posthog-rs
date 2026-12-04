@@ -10,14 +10,13 @@ use crate::{Client, RequestContext};
 
 /// The `laravel_request` event: one per matched request.
 pub(super) fn request_event(
+    context: &RequestContext,
     route: &str,
     method: &str,
     status_code: u16,
     duration: Duration,
 ) -> crate::Event {
-    let mut event = RequestContext::current()
-        .unwrap_or_default()
-        .event("laravel_request");
+    let mut event = context.event("laravel_request");
     let _ = event.insert_prop("route", route);
     let _ = event.insert_prop("method", method);
     let _ = event.insert_prop("status_code", status_code);

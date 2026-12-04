@@ -13,6 +13,10 @@
 //! the failures Laravel reports as `$exception` events, and flushes queued
 //! events when the server or a queue worker stops. To identify logged-in
 //! users, add [`IdentifyUser`] to the `web` or `api` middleware group.
+//!
+//! This module follows Laravel Rust's beta: its API is made of Laravel Rust 0.1
+//! types, so a minor release of `posthog` may move it to a new Laravel Rust
+//! version, or change it, without a major release.
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
@@ -48,8 +52,9 @@ mod testing;
 pub use features::{PostHogFeatureStore, FEATURE_STORE};
 pub use testing::PostHogFake;
 
-/// The `$exception_source` of the failures that Laravel's error handler reports.
-const EXCEPTION_SOURCE: &str = "laravel.error_handler";
+/// The `$exception_source` of the failures that Laravel's error handler
+/// reports, as the PHP integration names them.
+const EXCEPTION_SOURCE: &str = "laravel.reportable";
 /// The `$exception_source` of the jobs that fail for good.
 const JOB_EXCEPTION_SOURCE: &str = "laravel.queue_job";
 
@@ -138,7 +143,7 @@ impl PostHogConfig {
 
 /// The groups of a request, such as `{ "company": "acme" }`, which every event
 /// captured in the request carries. Return no groups for a request without any.
-pub type GroupResolver = Arc<dyn Fn(&Request) -> HashMap<String, String> + Send + Sync>;
+pub(crate) type GroupResolver = Arc<dyn Fn(&Request) -> HashMap<String, String> + Send + Sync>;
 
 /// Registers PostHog with a Laravel application.
 ///
@@ -235,21 +240,30 @@ impl ServiceProvider for PostHogServiceProvider {
             client: Arc::clone(&built),
         };
         let api_middleware = route_middleware.clone();
+        // First in each group, so a failure in the group's other middleware
+        // already has the route's pattern.
         app.middleware()
             .web(|web| {
-                web.append(route_middleware);
+                web.prepend(route_middleware);
             })
             .api(|api| {
-                api.append(api_middleware);
+                api.prepend(api_middleware);
             });
 
         if config.capture_exceptions {
             let reporter = Arc::clone(&built);
-            app.errors().report_all(move |error| {
-                if let Some(client) = reporter.get() {
-                    capture_failure(client, error);
-                }
-            });
+            app.errors()
+                .report_all(move |error| {
+                    if let Some(client) = reporter.get() {
+                        capture_failure(client, error);
+                    }
+                })
+                .respond(|response, error, _| {
+                    if response.status().is_server_error() {
+                        send_rendered_failure(error);
+                    }
+                    response
+                });
             let jobs = Arc::clone(&built);
             app.events().listen(move |failed: Event<JobFailed>| {
                 let client = jobs.get().cloned();
@@ -268,8 +282,12 @@ impl ServiceProvider for PostHogServiceProvider {
             Ok(PostHogFeatureStore::new(app.resolve::<Client>().await?))
         });
 
+        // The client sends queued events on its own every 5 seconds and retries
+        // a failed batch once its backoff or `Retry-After` allows, which a
+        // forced flush would ignore. So the tick is for when the server or
+        // worker stops: Laravel has no shutdown-only tick, so it runs yearly.
         app.ticks()
-            .every(5.seconds(), flush)
+            .every(365.days(), flush)
             .name("posthog:flush")
             .run_on_shutdown();
 
@@ -304,26 +322,43 @@ fn capture_failure(client: &Arc<Client>, error: &laravel::Error) {
     let Some(boundary) = boundary(error, EXCEPTION_SOURCE, "generic", true) else {
         return;
     };
-    let mut failure = Some(Failure {
-        client: Arc::clone(client),
-        error: error.clone(),
-        context: RequestContext::current(),
-        boundary,
+    let context = RequestContext::current().or_else(context::recall);
+    // Built now, in the span and context the failure was reported in.
+    let Some(failure) = Failure::new(client, error, context, boundary) else {
+        return;
+    };
+    let mut failure = Some(failure);
+    let earlier = REQUEST_FAILURES.try_with(|pending| {
+        pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(failure.take().expect("the failure is taken once"))
     });
-    let deferred = REQUEST_FAILURES
-        .try_with(|failures| {
-            if let Some(failure) = failure.take() {
-                failures
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(failure);
-            }
-        })
-        .is_ok();
-    if !deferred {
-        if let Some(failure) = failure {
-            failure.send();
-        }
+    // Laravel renders a failure right after it reports it, so an earlier
+    // failure that wasn't rendered was handled. Outside a request, nothing
+    // renders the failure.
+    if let Some(sent) = earlier.ok().flatten().or(failure) {
+        sent.send();
+    }
+}
+
+/// Marks the failure Laravel's error handler rendered as a `5xx` response as
+/// unhandled: it escaped the request's code, as the PHP and Python
+/// integrations treat a failure that reaches the framework's handler.
+fn send_rendered_failure(error: &laravel::Error) {
+    let rendered = REQUEST_FAILURES.try_with(|pending| {
+        let mut pending = pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending
+            .as_ref()
+            .is_some_and(|failure| same_failure(&failure.error, error))
+            .then(|| pending.take())
+            .flatten()
+    });
+    if let Some(mut failure) = rendered.ok().flatten() {
+        failure.mark_unhandled();
+        failure.send();
     }
 }
 
@@ -333,38 +368,83 @@ struct Failure {
     client: Arc<Client>,
     error: laravel::Error,
     context: Option<RequestContext>,
-    boundary: CaptureBoundary,
+    event: crate::Event,
 }
 
 impl Failure {
+    fn new(
+        client: &Arc<Client>,
+        error: &laravel::Error,
+        context: Option<RequestContext>,
+        boundary: CaptureBoundary,
+    ) -> Option<Self> {
+        let build = || {
+            let error: Box<dyn StdError + Send + Sync> = error.clone().into();
+            client.boundary_exception_event(&*error, boundary)
+        };
+        let event = match context.clone() {
+            Some(context) => context.sync_scope(build),
+            None => build(),
+        };
+        match event {
+            Ok(event) => event.map(|event| Self {
+                client: Arc::clone(client),
+                error: error.clone(),
+                context,
+                event,
+            }),
+            Err(capture) => {
+                tracing::warn!("PostHog could not capture a Laravel failure: {capture}");
+                None
+            }
+        }
+    }
+
+    fn mark_unhandled(&mut self) {
+        let Some(mut exceptions) = self.event.properties().get("$exception_list").cloned() else {
+            return;
+        };
+        if let Some(mechanism) = exceptions
+            .get_mut(0)
+            .and_then(|exception| exception.get_mut("mechanism"))
+        {
+            mechanism["handled"] = false.into();
+            if mechanism["type"] == "generic" {
+                mechanism["type"] = "middleware".into();
+            }
+        }
+        self.event.set_prop("$exception_list", exceptions);
+    }
+
+    fn is_panic(&self) -> bool {
+        self.event.properties()["$exception_list"][0]["mechanism"]["type"] == "panic"
+    }
+
     fn send(self) {
         let Self {
             client,
-            error,
             context,
-            boundary,
+            event,
+            ..
         } = self;
-        let send = || send_failure(&client, &error, Some(boundary));
         match context {
-            Some(context) => context.sync_scope(send),
-            None => send(),
+            Some(context) => context.sync_scope(|| client.capture(event)),
+            None => client.capture(event),
         }
     }
 }
 
-type Failures = Arc<Mutex<Vec<Failure>>>;
+/// The latest failure reported during the current request, before its
+/// response. Only the latest can be the one Laravel renders.
+type PendingFailure = Arc<Mutex<Option<Failure>>>;
 
 tokio::task_local! {
-    /// The failures reported during the current request, before its response.
-    static REQUEST_FAILURES: Failures;
+    static REQUEST_FAILURES: PendingFailure;
 }
 
-/// Runs a request, then captures the failures reported during it. Laravel's
-/// error handler reports the error it renders as a `5xx` response last, so
-/// that failure escaped the application's code, as the PHP and Python
-/// integrations treat a failure that reaches the framework's handler, and is
-/// unhandled. Failures that code reported with `laravel::report` and carried
-/// on from are handled.
+/// Runs a request, then captures the failure reported last in it, if Laravel
+/// didn't render it. Failures that code reported with `laravel::report` and
+/// carried on from are handled.
 async fn capture_request_failures(
     response: impl std::future::Future<Output = Response>,
 ) -> Response {
@@ -376,29 +456,25 @@ async fn capture_request_failures(
     response
 }
 
-/// The failures of a request that haven't been sent yet. A request that is
+/// The failure of a request that hasn't been sent yet. A request that is
 /// dropped before its response, such as when the client disconnects, sends
-/// them when it drops: no response escaped, so they stay handled.
+/// it when it drops: no response escaped, so it stays handled.
 #[derive(Default)]
-struct PendingFailures(Failures);
+struct PendingFailures(PendingFailure);
 
 impl PendingFailures {
     fn send(&self, server_error: bool) {
-        let mut failures = std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        if server_error {
-            if let Some(rendered) = failures.last_mut() {
-                rendered.boundary.handled = false;
-                if rendered.boundary.mechanism_type == "generic" {
-                    rendered.boundary.mechanism_type = "middleware";
-                }
+        let failure = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut failure) = failure {
+            // Laravel renders a panic in an error renderer without its
+            // responders, so a panic still pending behind a `5xx` escaped.
+            if server_error && failure.is_panic() {
+                failure.mark_unhandled();
             }
-        }
-        for failure in failures {
             failure.send();
         }
     }
@@ -419,6 +495,9 @@ async fn capture_job_failure(client: Arc<Client>, failed: Event<JobFailed>) {
     context::scoped(async { send_failure(&client, &error, boundary) }).await;
 }
 
+/// At most this many job failures wait for the error handler's report.
+const MAX_JOB_FAILURES: usize = 32;
+
 /// The failures `JobFailed` captured, which the error handler reports again
 /// right after. Each is kept alive here, so its address identifies it until
 /// it's taken.
@@ -438,7 +517,7 @@ fn remember_job_failure(error: &laravel::Error) {
     let mut failures = JOB_FAILURES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if failures.len() >= MAX_PANIC_STACKS {
+    if failures.len() >= MAX_JOB_FAILURES {
         drop(failures.remove(0));
     }
     failures.push(error.clone());
@@ -504,7 +583,12 @@ fn send_failure(client: &Client, error: &laravel::Error, boundary: Option<Captur
     }
 }
 
-/// The type of the error Laravel makes of a caught panic.
+/// The type of the error Laravel makes of a caught panic. Laravel Rust 0.1
+/// doesn't export its `Panic` error or the panic's location, and keeps a trace
+/// only in debug mode, so a panic is recognized by this type name and matched
+/// to its recorded stack by its description (see [`describes`]). A Laravel
+/// release that changes either loses panics' stacks, which the integration
+/// tests catch.
 const PANIC_TYPE: &str = "laravel::errors::panic::Panic";
 
 /// At most this many panic stacks wait for their report; older ones are dropped.
@@ -599,7 +683,7 @@ fn describes(description: &str, recorded: &PanicStack) -> bool {
 /// posthog-js cookie. A `RequestContext` that a middleware placed in the
 /// request's extensions before this one wins over the headers.
 #[derive(Clone)]
-pub struct PostHogMiddleware {
+pub(crate) struct PostHogMiddleware {
     config: Arc<PostHogConfig>,
     groups: Option<GroupResolver>,
 }
@@ -613,12 +697,12 @@ impl fmt::Debug for PostHogMiddleware {
 }
 
 impl Middleware for PostHogMiddleware {
-    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let config = &self.config;
         let mut context = crate::request_context::from_http_request(
             request.headers(),
             request.method().as_str(),
-            request.path(),
+            None,
             None,
             config.tracing_headers,
         );
@@ -632,14 +716,12 @@ impl Middleware for PostHogMiddleware {
                     chrono::Utc::now(),
                 )
             }) {
+                if !cookie.identified {
+                    context.anonymous_distinct_id = Some(cookie.distinct_id.clone());
+                }
                 context = context.distinct_id(cookie.distinct_id);
                 if let Some(session_id) = cookie.session_id {
                     context = context.session_id(session_id);
-                }
-                if !cookie.identified {
-                    context
-                        .options
-                        .insert("process_person_profile".into(), false.into());
                 }
             }
         }
@@ -656,13 +738,10 @@ impl Middleware for PostHogMiddleware {
         if let Some(application) = request.extension::<RequestContext>() {
             if let Some(identity) = application.get_distinct_id() {
                 context.distinct_id = Some(identity.to_string());
-                // An application identity isn't the cookie's anonymous visitor.
-                context.options.remove("process_person_profile");
             }
             context.properties.extend(application.properties.clone());
             context.options.extend(application.options.clone());
         }
-        request.extensions_mut().insert(context.clone());
         context::remember(&context);
         Ok(context
             .scope(capture_request_failures(next.run(request)))
@@ -670,9 +749,11 @@ impl Middleware for PostHogMiddleware {
     }
 }
 
-/// Route middleware, in the `web` and `api` groups, that replaces
-/// `$request_path` with the matched route's pattern, such as `/users/{user}`,
-/// and captures `laravel_request` when the application turns it on.
+/// Route middleware, first in the `web` and `api` groups, that sets
+/// `$request_path` to the matched route's pattern, such as `/users/{user}`,
+/// and captures `laravel_request` when the application turns it on. Requests
+/// outside those groups have no `$request_path`, so the raw path, which may
+/// hold a token, is never sent.
 #[derive(Clone)]
 struct RouteMiddleware {
     capture_requests: bool,
@@ -695,12 +776,19 @@ impl Middleware for RouteMiddleware {
             .then(|| self.client.get().cloned())
             .flatten();
         let started = Instant::now();
-        let scoped = context.clone();
-        let response = scoped
+        let mut event_context = context.clone();
+        let response = context
             .scope(async move {
                 let response = next.run(request).await;
                 if let Some(client) = client {
+                    // The identity `IdentifyUser` remembered for the logged-in
+                    // user, after its scope ended.
+                    if let Some(remembered) = context::recall() {
+                        event_context.distinct_id = remembered.distinct_id;
+                        event_context.anonymous_distinct_id = remembered.anonymous_distinct_id;
+                    }
                     client.capture(autocapture::request_event(
+                        &event_context,
                         &route,
                         &method,
                         response.status().as_u16(),
@@ -772,11 +860,9 @@ impl<U: Authenticatable> Middleware for IdentifyUser<U> {
         let Some(distinct_id) = user_distinct_id::<U>(&request).await else {
             return Ok(next.run(request).await);
         };
-        let mut context = RequestContext::current()
+        let context = RequestContext::current()
             .unwrap_or_default()
             .distinct_id(distinct_id);
-        // A logged-in user isn't the cookie's anonymous visitor.
-        context.options.remove("process_person_profile");
         context::remember(&context);
         Ok(context.scope(next.run(request)).await)
     }

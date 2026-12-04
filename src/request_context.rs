@@ -29,6 +29,10 @@ pub struct RequestContext {
     pub(crate) options: HashMap<String, Value>,
     #[cfg(feature = "async-client")]
     pub(crate) held: Option<HeldEvents>,
+    /// The anonymous visitor's distinct ID from the posthog-js cookie. Only
+    /// events for this ID are personless.
+    #[cfg(feature = "laravel")]
+    pub(crate) anonymous_distinct_id: Option<String>,
 }
 
 /// Events captured in a scope whose session is known only when the scope
@@ -227,6 +231,16 @@ impl RequestContext {
         }
     }
 
+    #[cfg(feature = "laravel")]
+    fn is_anonymous(&self, distinct_id: &str) -> bool {
+        self.anonymous_distinct_id.as_deref() == Some(distinct_id)
+    }
+
+    #[cfg(not(feature = "laravel"))]
+    fn is_anonymous(&self, _: &str) -> bool {
+        false
+    }
+
     /// Runs `run` inside this context, for code that can't await.
     #[cfg(feature = "laravel")]
     pub(crate) fn sync_scope<R>(self, run: impl FnOnce() -> R) -> R {
@@ -265,6 +279,9 @@ impl RequestContext {
         for (key, value) in &self.options {
             event.insert_option_default(key.clone(), value.clone());
         }
+        if self.is_anonymous(event.distinct_id()) {
+            event.insert_option_default("process_person_profile", Value::Bool(false));
+        }
         event.request_context_applied = true;
     }
 
@@ -281,17 +298,29 @@ impl RequestContext {
             fill_property(&mut properties, key.clone(), value.clone());
         }
         options.properties = properties.into_iter().collect();
-        for (key, value) in self.options.iter().filter(|(_, value)| !value.is_null()) {
+        let mut defaults: Vec<(String, Value)> = self
+            .options
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        if options
+            .distinct_id
+            .as_deref()
+            .is_some_and(|id| self.is_anonymous(id))
+        {
+            defaults.push(("process_person_profile".into(), Value::Bool(false)));
+        }
+        for (key, value) in defaults.into_iter().filter(|(_, value)| !value.is_null()) {
             // The last entry for a key wins; a missing or null last value counts as unset, as on events.
             let unset = options
                 .options
                 .iter()
                 .rev()
-                .find(|(set_key, _)| set_key == key)
+                .find(|(set_key, _)| *set_key == key)
                 .map_or(true, |(_, set_value)| set_value.is_null());
             if unset {
-                options.options.retain(|(set_key, _)| set_key != key);
-                options.options.push((key.clone(), value.clone()));
+                options.options.retain(|(set_key, _)| *set_key != key);
+                options.options.push((key, value));
             }
         }
         options
@@ -299,13 +328,13 @@ impl RequestContext {
 }
 
 /// The context of an incoming HTTP request: its tracing headers when
-/// `capture_tracing_headers` is set, its method and path, and then the
+/// `capture_tracing_headers` is set, its method and path, if given, and then the
 /// identity, properties, and options of an application context, which win.
 #[cfg(any(feature = "tower", feature = "laravel"))]
 pub(crate) fn from_http_request(
     headers: &http::HeaderMap,
     method: &str,
-    path: &str,
+    path: Option<&str>,
     application: Option<&RequestContext>,
     capture_tracing_headers: bool,
 ) -> RequestContext {
@@ -321,9 +350,11 @@ pub(crate) fn from_http_request(
     context
         .properties
         .insert("$request_method".into(), method.into());
-    context
-        .properties
-        .insert("$request_path".into(), path.into());
+    if let Some(path) = path {
+        context
+            .properties
+            .insert("$request_path".into(), path.into());
+    }
     if let Some(application) = application {
         if let Some(identity) = application.get_distinct_id() {
             context.distinct_id = Some(identity.to_string());
@@ -342,6 +373,7 @@ pub(crate) fn to_json(context: &RequestContext) -> Value {
         "distinct_id": context.distinct_id,
         "properties": context.properties,
         "options": context.options,
+        "anonymous_distinct_id": context.anonymous_distinct_id,
     })
 }
 
@@ -360,6 +392,9 @@ pub(crate) fn from_json(value: Value) -> Option<RequestContext> {
             .and_then(|value| value.as_str().map(str::to_string)),
         properties: map(object.remove("properties")),
         options: map(object.remove("options")),
+        anonymous_distinct_id: object
+            .remove("anonymous_distinct_id")
+            .and_then(|value| value.as_str().map(str::to_string)),
         ..RequestContext::default()
     })
 }

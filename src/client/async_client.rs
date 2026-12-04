@@ -236,9 +236,9 @@ impl Client {
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture(&self, event: Event) {
         #[cfg(feature = "laravel")]
-        if self.record(event.clone()) {
+        let Some(event) = self.record(event) else {
             return;
-        }
+        };
         if let Some(transport) = &self.transport {
             if let Some(event) = crate::request_context::hold_in_current(event, transport) {
                 transport.enqueue(event);
@@ -256,16 +256,31 @@ impl Client {
         !self.options.is_disabled()
     }
 
-    /// Hands the event, with the current context applied, to the recorder, if
-    /// the client has one.
+    /// Hands the event, with the current context applied and its groups in
+    /// `$groups`, as it would be sent, to the recorder, if the client has one.
+    /// Gives the event back otherwise.
     #[cfg(feature = "laravel")]
-    fn record(&self, mut event: Event) -> bool {
+    fn record(&self, mut event: Event) -> Option<Event> {
         let Some(recorder) = &self.recorder else {
-            return false;
+            return Some(event);
         };
         crate::request_context::apply_current_context(&mut event);
+        event.merge_groups_into_properties();
         recorder(event);
-        true
+        None
+    }
+
+    /// Records each event, if the client has a recorder. Gives the events back
+    /// otherwise.
+    #[cfg(feature = "laravel")]
+    fn record_all(&self, events: Vec<Event>) -> Option<Vec<Event>> {
+        if self.recorder.is_none() {
+            return Some(events);
+        }
+        for event in events {
+            self.record(event);
+        }
+        None
     }
 
     /// Captures an event the SDK already finalized, such as an MCP event after
@@ -304,6 +319,10 @@ impl Client {
     /// hook, one aggregate warning per batch.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture_ai(&self, event: Event) {
+        #[cfg(feature = "laravel")]
+        let Some(event) = self.record(event) else {
+            return;
+        };
         if let Some(transport) = self.ai_transport() {
             if let Some(event) = crate::request_context::hold_in_current(event, transport) {
                 transport.enqueue(event);
@@ -745,16 +764,34 @@ impl Client {
     where
         E: StdError + ?Sized,
     {
-        if !self.builds_events() {
-            return Ok(());
+        if let Some(event) = self.boundary_exception_event(error, boundary)? {
+            self.capture(event);
         }
-        self.capture(crate::error_tracking::build_exception_event_at(
+        Ok(())
+    }
+
+    /// The `$exception` event of a framework integration's error boundary, in
+    /// the current context and trace, for an integration that captures it
+    /// later. `None` when the client captures nothing.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn boundary_exception_event<E>(
+        &self,
+        error: &E,
+        boundary: crate::error_tracking::CaptureBoundary,
+    ) -> Result<Option<Event>, Error>
+    where
+        E: StdError + ?Sized,
+    {
+        if !self.builds_events() {
+            return Ok(None);
+        }
+        crate::error_tracking::build_exception_event_at(
             error,
             CaptureExceptionOptions::default(),
             self.options.error_tracking(),
             Some(boundary),
-        )?);
-        Ok(())
+        )
+        .map(Some)
     }
 
     /// Capture a collection of events.
@@ -777,12 +814,9 @@ impl Client {
     )]
     pub fn capture_batch(&self, events: Vec<Event>, historical_migration: bool) {
         #[cfg(feature = "laravel")]
-        if self.recorder.is_some() {
-            for event in events {
-                self.record(event);
-            }
+        let Some(events) = self.record_all(events) else {
             return;
-        }
+        };
         if let Some(transport) = &self.transport {
             let events = if historical_migration {
                 events
@@ -811,6 +845,10 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_ai_batch(&self, events: Vec<Event>) {
+        #[cfg(feature = "laravel")]
+        let Some(events) = self.record_all(events) else {
+            return;
+        };
         if let Some(transport) = self.ai_transport() {
             let events = crate::request_context::hold_all_in_current(events, transport);
             transport.enqueue_batch(events, false);
@@ -884,6 +922,10 @@ impl Client {
         &self,
         events: Vec<Event>,
     ) -> Result<CaptureSummary, Error> {
+        #[cfg(feature = "laravel")]
+        let Some(events) = self.record_all(events) else {
+            return Ok(CaptureSummary::default());
+        };
         let mut events = events;
         for event in &mut events {
             crate::request_context::apply_current_context(event);
@@ -932,6 +974,10 @@ impl Client {
         events: Vec<Event>,
         historical_migration: bool,
     ) -> Result<CaptureSummary, Error> {
+        #[cfg(feature = "laravel")]
+        let Some(events) = self.record_all(events) else {
+            return Ok(CaptureSummary::default());
+        };
         let mut events = events;
         for event in &mut events {
             crate::request_context::apply_current_context(event);

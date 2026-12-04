@@ -39,6 +39,21 @@ fn button_color(_: &User) -> Option<ButtonColor> {
     Some(ButtonColor::Blue)
 }
 
+struct Team {
+    id: u64,
+}
+
+impl laravel::feature::HasFeatures for Team {
+    fn feature_key(&self) -> laravel::feature::ScopeKey {
+        laravel::feature::ScopeKey::new("Team", self.id)
+    }
+}
+
+#[laravel::feature::flag(name = "team-checkout")]
+fn team_checkout(_: &Team) -> bool {
+    false
+}
+
 #[laravel::feature::flag(name = "local-only")]
 fn local_only(_: &User) -> bool {
     true
@@ -239,6 +254,66 @@ fn configure_with(server: &MockServer, provider: PostHogServiceProvider) -> Appl
                     laravel::report(laravel::Error::new(500, PaymentFailed));
                     "ok"
                 });
+                route.get("/report-then-degrade", async || {
+                    laravel::report(laravel::Error::new(500, PaymentFailed));
+                    (laravel::http::StatusCode::INTERNAL_SERVER_ERROR, "degraded")
+                });
+                route.get("/report-twice", async |posthog: Inject<PostHogFake>| {
+                    laravel::report(laravel::Error::new(500, PaymentFailed));
+                    laravel::report(laravel::Error::new(500, PaymentFailed));
+                    posthog.captured("$exception").len().to_string()
+                });
+                route.get("/purchase", async |posthog: Inject<Client>| {
+                    posthog.capture(posthog::Event::new("purchase", "known-user"));
+                    "ok"
+                });
+                route.get(
+                    "/background-fail",
+                    async || -> laravel::Result<&'static str> {
+                        laravel::task::background(posthog::laravel::with_context(async {
+                            Err(laravel::Error::new(500, PaymentFailed))
+                        }))?;
+                        Ok("ok")
+                    },
+                );
+                route.get(
+                    "/flags-for-others",
+                    async || -> laravel::Result<&'static str> {
+                        use laravel::feature::HasFeatures;
+                        User { id: 42 }.features().active(new_checkout).await?;
+                        User { id: 99 }.features().active(new_checkout).await?;
+                        Ok("ok")
+                    },
+                );
+                route.get("/fake-paths", async |posthog: Inject<Client>| {
+                    let mut grouped = posthog::Event::new("grouped", "visitor");
+                    grouped.add_group("company", "acme");
+                    posthog.capture(grouped);
+                    let _ = posthog
+                        .capture_immediate(posthog::Event::new("immediate", "visitor"))
+                        .await;
+                    posthog.capture_ai(posthog::Event::new("$ai_generation", "visitor"));
+                    "ok"
+                });
+                #[cfg(feature = "laravel-opentelemetry")]
+                route.get("/report-in-span", async || {
+                    use opentelemetry::trace::{
+                        SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+                    };
+                    let span = SpanContext::new(
+                        TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+                        SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+                        TraceFlags::SAMPLED,
+                        false,
+                        TraceState::default(),
+                    );
+                    let guard = opentelemetry::Context::current()
+                        .with_remote_span_context(span)
+                        .attach();
+                    laravel::report(laravel::Error::new(500, PaymentFailed));
+                    drop(guard);
+                    "ok"
+                });
                 route.get("/report-then-hang", async || -> &'static str {
                     laravel::report(laravel::Error::new(500, PaymentFailed));
                     std::future::pending::<()>().await;
@@ -279,6 +354,14 @@ fn configure_with(server: &MockServer, provider: PostHogServiceProvider) -> Appl
                         .await
                         .map_err(|error| laravel::Error::msg(error.to_string()))?;
                         Ok("ok")
+                    },
+                );
+            });
+            routing.routes(|route| {
+                route.get(
+                    "/reset/{token}",
+                    async || -> laravel::Result<&'static str> {
+                        Err(laravel::Error::new(500, PaymentFailed))
                     },
                 );
             });
@@ -397,7 +480,7 @@ async fn failures_are_captured_with_the_request_context() {
     assert_eq!(event["event"], "$exception");
     assert_eq!(event["distinct_id"], "visitor");
     let properties = &event["properties"];
-    assert_eq!(properties["$exception_source"], "laravel.error_handler");
+    assert_eq!(properties["$exception_source"], "laravel.reportable");
     assert_eq!(properties["$request_path"], "/fail");
     let exception = &properties["$exception_list"][0];
     assert_eq!(exception["type"], "test_laravel::PaymentFailed");
@@ -727,7 +810,7 @@ async fn a_job_that_fails_inline_is_captured_by_the_error_handler() {
     assert_eq!(exceptions[0]["distinct_id"], "visitor");
     assert_eq!(
         exceptions[0]["properties"]["$exception_source"],
-        "laravel.error_handler"
+        "laravel.reportable"
     );
 }
 
@@ -846,9 +929,9 @@ async fn the_posthog_feature_store_reads_the_users_flags() {
         let user = User { id: 42 };
         assert!(user.features().active(new_checkout).await.unwrap());
         // User 7 has no mocked `/flags`, so its evaluation fails instead of
-        // reading user 42's.
+        // reading user 42's, and its `#[flag]` function decides.
         let other = User { id: 7 };
-        assert!(other.features().active(new_checkout).await.is_err());
+        assert!(!other.features().active(new_checkout).await.unwrap());
     })
     .await;
     // A new scope evaluates again, and another user is evaluated separately.
@@ -967,4 +1050,358 @@ async fn a_failure_reported_before_the_request_is_cancelled_is_still_captured() 
     assert_eq!(events.len(), 1, "{events:#?}");
     assert_eq!(events[0]["event"], "$exception");
     assert_eq!(events[0]["distinct_id"], "visitor");
+}
+
+fn flags_mock<'a>(server: &'a MockServer, distinct_id: &str) -> httpmock::Mock<'a> {
+    server.mock(|when, then| {
+        when.method(POST)
+            .path("/flags/")
+            .body_includes(format!("\"distinct_id\":\"{distinct_id}\""));
+        then.status(200).json_body(serde_json::json!({
+            "flags": {
+                "new-checkout": {"key": "new-checkout", "enabled": true, "variant": null},
+                "team-checkout": {"key": "team-checkout", "enabled": true, "variant": null}
+            }
+        }));
+    })
+}
+
+fn named<'a>(events: &'a [Value], name: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event["event"] == name)
+        .collect()
+}
+
+#[laravel::test]
+async fn an_explicit_identity_isnt_the_anonymous_cookie_visitor() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server)
+        .with_env("POSTHOG_COOKIE_FALLBACK", "true")
+        .create();
+
+    app.get("/purchase")
+        .cookie(
+            "ph_phc_test_posthog",
+            posthog_js_cookie("anon-123", "anonymous", "cookie-session"),
+        )
+        .await
+        .assert_ok();
+    flush(&app).await;
+
+    let event = &captured.events()[0];
+    assert_eq!(event["distinct_id"], "known-user");
+    assert!(
+        event["options"].get("process_person_profile").is_none(),
+        "{:#?}",
+        event
+    );
+}
+
+#[laravel::test]
+async fn request_autocapture_attributes_the_request_to_the_logged_in_user() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server)
+        .with_env("POSTHOG_CAPTURE_REQUESTS", "true")
+        .create();
+
+    app.get("/users/42")
+        .header("X-PostHog-Distinct-Id", "visitor")
+        .acting_as(&User { id: 42 })
+        .await
+        .assert_ok();
+    flush(&app).await;
+
+    let events = captured.events();
+    let request = named(&events, "laravel_request")[0];
+    assert_eq!(request["distinct_id"], "42");
+}
+
+#[cfg(feature = "laravel-opentelemetry")]
+#[laravel::test]
+async fn a_reported_failure_keeps_the_span_it_was_reported_in() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server).create();
+
+    app.get("/report-in-span").await.assert_ok();
+    flush(&app).await;
+
+    let properties = &captured.events()[0]["properties"];
+    assert_eq!(properties["$trace_id"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(properties["$span_id"], "00f067aa0ba902b7");
+}
+
+#[laravel::test]
+async fn a_reported_failure_stays_handled_when_the_handler_returns_a_500() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server).create();
+
+    app.get("/report-then-degrade").await.assert_server_error();
+    flush(&app).await;
+
+    let events = captured.events();
+    assert_eq!(events.len(), 1, "{:#?}", events);
+    let mechanism = &events[0]["properties"]["$exception_list"][0]["mechanism"];
+    assert_eq!(mechanism["type"], "generic");
+    assert_eq!(mechanism["handled"], true);
+}
+
+#[laravel::test]
+async fn only_the_latest_reported_failure_waits_for_the_response() {
+    let server = MockServer::start_async().await;
+    let posthog = PostHogFake::new();
+    let app = configure(&server)
+        .with_services({
+            let posthog = posthog.clone();
+            move |app| {
+                posthog.install(app);
+                app.instance(posthog);
+            }
+        })
+        .create();
+
+    app.get("/report-twice").await.assert_ok().assert_see("1");
+    assert_eq!(posthog.captured("$exception").len(), 2);
+}
+
+#[laravel::test]
+async fn the_cookie_value_is_decoded_once() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server)
+        .with_env("POSTHOG_COOKIE_FALLBACK", "true")
+        .create();
+
+    app.get("/work")
+        .cookie(
+            "ph_phc_test_posthog",
+            posthog_js_cookie("customer%2Fwest", "identified", "cookie-session"),
+        )
+        .await
+        .assert_ok();
+    flush(&app).await;
+
+    assert_eq!(captured.events()[0]["distinct_id"], "customer%2Fwest");
+}
+
+#[laravel::test]
+async fn a_route_outside_the_web_and_api_groups_keeps_its_raw_path_out() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server).create();
+
+    app.get("/reset/secret-token-999")
+        .await
+        .assert_server_error();
+    flush(&app).await;
+
+    let event = &captured.events()[0];
+    assert_eq!(event["event"], "$exception");
+    assert!(
+        !event.to_string().contains("secret-token-999"),
+        "{:#?}",
+        event
+    );
+}
+
+#[laravel::test]
+async fn a_failing_background_task_keeps_the_request_context() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = configure(&server).create();
+
+    app.get("/background-fail")
+        .header("X-PostHog-Distinct-Id", "visitor-bg")
+        .header("X-PostHog-Session-Id", "session-bg")
+        .await
+        .assert_ok();
+    app.scope(async || {}).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    flush(&app).await;
+
+    let events = captured.events();
+    let exception = named(&events, "$exception")[0];
+    assert_eq!(exception["distinct_id"], "visitor-bg");
+    assert_eq!(exception["session_id"], "session-bg");
+}
+
+#[laravel::test]
+async fn queued_jobs_carry_no_visitor_ip_or_user_agent() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let app = with_queue(configure(&server)).create();
+
+    app.get("/ship")
+        .header("X-PostHog-Distinct-Id", "visitor")
+        .header("user-agent", "posthoge2e-agent/1.0")
+        .with_ip([203, 0, 113, 7])
+        .await
+        .assert_ok();
+    app.command("queue:work --stop-when-empty")
+        .await
+        .assert_successful();
+    flush(&app).await;
+
+    let events = captured.events();
+    let shipped = named(&events, "order shipped")[0];
+    assert_eq!(shipped["distinct_id"], "visitor");
+    let properties = &shipped["properties"];
+    assert!(properties.get("$ip").is_none(), "{:#?}", properties);
+    assert!(properties.get("$user_agent").is_none(), "{:#?}", properties);
+    assert!(
+        properties.get("$raw_user_agent").is_none(),
+        "{:#?}",
+        properties
+    );
+}
+
+#[laravel::test]
+async fn the_fake_records_every_capture_path_as_it_would_be_sent() {
+    let server = MockServer::start_async().await;
+    let posthog = PostHogFake::new();
+    let app = configure(&server)
+        .with_services({
+            let posthog = posthog.clone();
+            move |app| posthog.install(app)
+        })
+        .create();
+
+    app.get("/fake-paths").await.assert_ok();
+
+    assert_eq!(
+        posthog.captured("grouped")[0]["properties"]["$groups"]["company"],
+        "acme"
+    );
+    posthog.assert_captured("immediate");
+    posthog.assert_captured("$ai_generation");
+}
+
+#[laravel::test]
+async fn bulk_loading_evaluates_users_concurrently() {
+    let server = MockServer::start_async().await;
+    let _captured = capture(&server);
+    server.mock(|when, then| {
+        when.method(POST).path("/flags/");
+        then.status(200)
+            .delay(Duration::from_millis(300))
+            .json_body(serde_json::json!({ "flags": {} }));
+    });
+    let app = configure(&server)
+        .with_env("FEATURE_STORE", "posthog")
+        .create();
+
+    let elapsed = app
+        .scope(async || {
+            let users: Vec<_> = (1..=4).map(|id| User { id }).collect();
+            let started = std::time::Instant::now();
+            laravel::feature::load(new_checkout, &users).await.unwrap();
+            started.elapsed()
+        })
+        .await;
+    assert!(elapsed < Duration::from_millis(900), "{:?}", elapsed);
+}
+
+#[laravel::test]
+async fn a_team_and_a_user_with_the_same_id_are_evaluated_separately() {
+    use laravel::feature::HasFeatures;
+
+    let server = MockServer::start_async().await;
+    let _captured = capture(&server);
+    let flags = flags_mock(&server, "42");
+    let app = configure(&server)
+        .with_env("FEATURE_STORE", "posthog")
+        .create();
+
+    app.scope(async || {
+        assert!(User { id: 42 }
+            .features()
+            .active(new_checkout)
+            .await
+            .unwrap());
+        assert!(Team { id: 42 }
+            .features()
+            .active(team_checkout)
+            .await
+            .unwrap());
+    })
+    .await;
+    assert_eq!(flags.calls(), 2);
+}
+
+#[laravel::test]
+async fn flags_use_the_request_groups_only_for_the_requests_own_identity() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let with_groups = server.mock(|when, then| {
+        when.method(POST)
+            .path("/flags/")
+            .body_includes("\"distinct_id\":\"42\"")
+            .body_includes("\"groups\":{\"company\":\"acme\"}");
+        then.status(200).json_body(serde_json::json!({
+            "flags": {"new-checkout": {"key": "new-checkout", "enabled": true, "variant": null}}
+        }));
+    });
+    let others = flags_mock(&server, "99");
+    let provider = PostHogServiceProvider::new()
+        .with_groups(|_| [("company".to_string(), "acme".to_string())].into());
+    let app = configure_with(&server, provider)
+        .with_env("FEATURE_STORE", "posthog")
+        .create();
+
+    app.get("/flags-for-others")
+        .header("X-PostHog-Session-Id", "session")
+        .acting_as(&User { id: 42 })
+        .await
+        .assert_ok();
+    flush(&app).await;
+
+    assert_eq!(with_groups.calls(), 1, "user 42's /flags has the groups");
+    assert_eq!(others.calls(), 1);
+    let events = captured.events();
+    let other = named(&events, "$feature_flag_called")
+        .into_iter()
+        .find(|event| event["distinct_id"] == "99")
+        .expect("user 99's flag was called");
+    assert!(other["properties"].get("$groups").is_none(), "{:#?}", other);
+    assert!(
+        other.get("session_id").is_none_or(Value::is_null),
+        "{:#?}",
+        other
+    );
+}
+
+#[laravel::test]
+async fn another_users_flags_dont_take_the_anonymous_cookie_visitor() {
+    let server = MockServer::start_async().await;
+    let captured = capture(&server);
+    let _user = flags_mock(&server, "42");
+    let _other = flags_mock(&server, "99");
+    let app = configure(&server)
+        .with_env("FEATURE_STORE", "posthog")
+        .with_env("POSTHOG_COOKIE_FALLBACK", "true")
+        .create();
+
+    app.get("/flags-for-others")
+        .cookie(
+            "ph_phc_test_posthog",
+            posthog_js_cookie("anon-123", "anonymous", "cookie-session"),
+        )
+        .await
+        .assert_ok();
+    flush(&app).await;
+
+    let events = captured.events();
+    let called = named(&events, "$feature_flag_called");
+    assert_eq!(called.len(), 2, "{:#?}", events);
+    for event in called {
+        assert!(
+            event["options"].get("process_person_profile").is_none(),
+            "{:#?}",
+            event
+        );
+    }
 }

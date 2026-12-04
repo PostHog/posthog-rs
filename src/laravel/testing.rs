@@ -35,8 +35,9 @@ use crate::Client;
 /// # }
 /// ```
 ///
-/// Each event has the request context applied, as it would be sent. Feature
-/// flags evaluate as missing, and nothing reaches PostHog.
+/// It records every capture, including AI and immediate ones. Each event has
+/// the request context applied and its groups in `$groups`, as it would be
+/// sent. Feature flags evaluate as missing, and nothing reaches PostHog.
 #[derive(Clone, Default)]
 pub struct PostHogFake {
     events: Arc<Mutex<Vec<Value>>>,

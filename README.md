@@ -171,6 +171,10 @@ The optional `laravel` feature integrates with [Laravel Rust](https://laravel.co
 the SDK keeps its own minimum. The `laravel-opentelemetry` feature adds trace IDs
 to exceptions too.
 
+The `laravel` and `laravel-opentelemetry` features follow Laravel Rust's beta: their
+API is made of Laravel Rust 0.1 types, so a minor release of `posthog` may move them
+to a new Laravel Rust version, or change them, without a major release.
+
 ```toml
 [dependencies]
 posthog = { version = "1", features = ["laravel"] }
@@ -217,15 +221,15 @@ change through `config.section_mut::<PostHogConfig>()`:
 ### Request context
 
 The provider registers one `posthog::Client`, which handlers, jobs, and services
-take as `Inject<posthog::Client>`. It adds `PostHogMiddleware` before the other
+take as `Inject<posthog::Client>`. It adds its middleware before the other
 global middleware, so every request runs inside a `RequestContext`, as
 `PostHogLayer` does. The context has:
 
 - the identity and session of the tracing headers, which are analytics context and
   never proof of who the user is;
-- `$request_method`, and `$request_path` set to the matched route's pattern, such
-  as `/users/{user}`, so paths don't carry IDs; unmatched requests keep their path
-  without the query string;
+- `$request_method`, and, for routes in the `web` and `api` groups,
+  `$request_path` set to the matched route's pattern, such as `/users/{user}`, so
+  paths don't carry IDs or tokens; other requests have no `$request_path`;
 - `$ip`, from Laravel's `request.ip()`, which follows the application's trusted
   proxies, and `$user_agent` and `$raw_user_agent`;
 - the groups that `PostHogServiceProvider::new().with_groups(|request| ...)` returns.
@@ -254,7 +258,8 @@ With `POSTHOG_COOKIE_FALLBACK=true`, a request with neither tracing header takes
 identity and live session from the project's posthog-js cookie, `ph_<token>_posthog`.
 The fallback skips a visitor whose `__ph_opt_in_out_<token>` consent cookie is
 no-like, ignores sessions idle longer than the timeout or older than 24 hours, and
-sends an anonymous visitor's events with `process_person_profile: false`. It's off
+sends an anonymous visitor's events with `process_person_profile: false`. Events
+for another distinct ID, such as the logged-in user's, aren't personless. It's off
 by default because the server can't see an opt-out that posthog-js keeps in local
 storage.
 
@@ -262,7 +267,9 @@ The middleware also keeps the context in Laravel's hidden context, which Laravel
 copies into queued jobs, `laravel::task::spawn`, `laravel::task::background`,
 and the producers of `Streamed::channel` bodies. Those run in a task of their
 own, so start their work with `posthog::laravel::with_context` to use the
-context of the request that dispatched them:
+context of the request that dispatched them. Laravel stores the hidden context in
+queued jobs' payloads, so it leaves out the visitor's `$ip`, `$user_agent`, and
+`$raw_user_agent`, as the PHP integration does:
 
 ```rust,ignore
 #[job]
@@ -283,7 +290,7 @@ impl ShipOrder {
 Laravel reports failures, the errors and panics with a `5xx` status, and passes
 them to its reporters. The provider registers one that captures each failure as
 an `$exception` event with the request context and `$exception_source` set to
-`laravel.error_handler`. Laravel's error handler still logs and renders the
+`laravel.reportable`, as the PHP integration does. Laravel's error handler still logs and renders the
 failure, and errors with a client status, such as a `404`, aren't captured.
 The event's type is the error's original type. The reporter runs after the
 failing code has returned, so an error's stack is the frame where it was
@@ -293,12 +300,15 @@ stack before Laravel catches it, and the event's mechanism is `panic`. With the
 SDK's own `capture_panics`, a panic is captured once. Errors that `with_errors` ignores with
 `dont_report` aren't captured either. Failures reported outside the application,
 such as in a task spawned without Laravel's context, are only logged by Laravel.
+A failing `laravel::task::background` task or queued job uses the context of the
+request that started it.
 
 A failure that escapes a request's code, so Laravel renders it as the `5xx`
 response, is unhandled, as the PHP and Python integrations report a failure
 that reaches the framework's handler: its mechanism is `middleware`, or `panic`
 for a panic, with `handled: false`. A failure the code reports with
-`laravel::report` and carries on from is handled, with mechanism `generic`.
+`laravel::report` and carries on from is handled, with mechanism `generic`, even
+when the handler then returns a `5xx` response of its own.
 
 A queued job that fails for good on a worker is captured once, from Laravel's
 `JobFailed` event, with the context of the request that dispatched it, mechanism
@@ -307,18 +317,26 @@ job on the `sync` connection runs inline, so its error reaches the handler that
 dispatched it.
 
 With the `laravel-opentelemetry` feature and Laravel's `opentelemetry` feature
-exporting traces, exceptions carry the active span's `$trace_id` and `$span_id`.
+exporting traces, exceptions carry the `$trace_id` and `$span_id` of the span
+active when the failure was reported.
 
 ### Feature flags
 
 With `FEATURE_STORE=posthog`, Laravel's `#[flag]` features read PostHog's feature
-flags for each user's `auth_id`. A boolean flag is the feature's `bool`, and a
-multivariate flag's variant is a JSON string, which a rich value such as an enum
-decodes. A flag that PostHog doesn't return, and every guest or application-wide
-feature, falls back to its `#[flag]` function, and nothing is stored. Flags that
-only PostHog defines are available through `user.features().find(name)`. PostHog's
-flags are read-only here: activating, forgetting, or purging a feature logs a
-warning and changes nothing.
+flags for each scope, with the ID in the scope's key as the distinct ID, as the
+PHP integration's Pennant driver does: a user's `auth_id`, or `42` for a
+`ScopeKey::new("Team", 42)`. Each scope is evaluated on its own, but a team and a
+user with the same ID are the same PostHog person, so give non-user scopes IDs no
+user has, such as `team-42`. The request's groups from `with_groups` are sent with
+the flags of the request's own identity, for group-targeted flags. A boolean flag
+is the feature's `bool`, and a multivariate flag's variant is a JSON string, which
+a rich value such as an enum decodes. A flag that PostHog doesn't return, and every
+guest or application-wide feature, falls back to its `#[flag]` function, and
+nothing is stored. When PostHog can't evaluate a scope's flags, such as during an
+outage, the store logs a warning and the `#[flag]` functions decide, so the request
+doesn't fail. Flags that only PostHog defines are available through
+`user.features().find(name)`. PostHog's flags are read-only here: activating,
+forgetting, or purging a feature logs a warning and changes nothing.
 
 ### Server events
 
@@ -330,14 +348,16 @@ the PHP integration, with the same names and properties:
 | `laravel_request` | `route` (the matched pattern), `method`, `status_code`, `duration_ms` |
 | `laravel_job` | `name`, `outcome` (`success` or `failed`), `attempts`, `duration_ms` |
 
-Only matched routes are captured. Laravel Rust 0.1 dispatches no login or logout
+Only routes matched in the `web` and `api` groups are captured, and their
+`distinct_id` is the logged-in user's when `IdentifyUser` runs. Laravel Rust 0.1 dispatches no login or logout
 events, so there are no auth events.
 
 ### Delivery
 
 The client sends queued events every 5 seconds or once 100 are queued, as the
-SDK does by default. The provider also flushes them every 5 seconds and when the
-server or a queue worker stops, after the requests or jobs in progress finish.
+SDK does by default, and retries a failed batch once its backoff or `Retry-After`
+allows. The provider flushes them when the server or a queue worker stops, after
+the requests or jobs in progress finish.
 Console commands don't run ticks or carry a request's context, so a command that
 captures events should scope a `RequestContext` itself and call
 `posthog.flush().await` before it returns.
@@ -364,6 +384,9 @@ let app = Application::configure()
 app.get("/checkout").await.assert_ok();
 posthog.assert_captured("checkout completed");
 ```
+
+The fake records every capture, including AI and immediate captures, with the
+request context applied and groups in `$groups`, as it would be sent.
 
 ## Transactional email
 

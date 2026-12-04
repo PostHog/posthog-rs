@@ -287,6 +287,7 @@ jobs:
   test:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    continue-on-error: ${{ matrix.unpinned == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -359,8 +360,11 @@ jobs:
               cargo test --locked --features laravel-opentelemetry --test test_laravel
               && cargo test --locked --features laravel-opentelemetry --lib laravel::
           # The laravel-rust requirement accepts every 0.1 beta, so test the newest one too.
+          # It builds unreviewed code, so it doesn't save a cache that other jobs restore,
+          # and an upstream beta release doesn't fail unrelated pull requests.
           - name: Unit test (laravel, newest 0.1)
             cache-key: laravel-newest
+            unpinned: true
             command: >-
               cargo update --package laravel-rust
               && cargo test --features laravel-opentelemetry --test test_laravel
@@ -378,6 +382,7 @@ jobs:
           rustup default stable
 
       - name: Cache cargo
+        if: matrix.unpinned != true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

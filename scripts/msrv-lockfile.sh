@@ -13,7 +13,8 @@ repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 sed -i.bak \
-    -e '/^# Needs Rust 1\.99; see the `laravel` feature\.$/d' \
+    -e '/^# Needs Rust 1\.99; see the `laravel` feature\. The feature follows Laravel Rust.s$/d' \
+    -e '/^# beta, so a minor release of `posthog` may move it to a new Laravel Rust version\.$/d' \
     -e '/^laravel-rust = /d' \
     -e '/^laravel = \[/d' \
     -e '/^laravel-opentelemetry = \[/d' \
@@ -30,6 +31,7 @@ fi
 cargo update --workspace --quiet
 cargo update --quiet --package zeroize --precise 1.8.2
 # `posthog` allows sha1 0.11, whose dependencies need a newer Cargo than 1.78.
-if grep -q '^version = "0\.11\.' <(grep -A1 '^name = "sha1"$' Cargo.lock); then
-    cargo update --quiet --package sha1@0.11.0 --precise 0.10.7
+sha1_version="$(grep -A1 '^name = "sha1"$' Cargo.lock | sed -n 's/^version = "\(0\.11\.[^"]*\)"$/\1/p')"
+if [[ -n "$sha1_version" ]]; then
+    cargo update --quiet --package "sha1@$sha1_version" --precise 0.10.7
 fi
