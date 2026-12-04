@@ -47,9 +47,11 @@ mod cookie;
 mod features;
 #[cfg(feature = "laravel-opentelemetry")]
 mod otel;
+#[cfg(feature = "laravel-testing")]
 mod testing;
 
 pub use features::{PostHogFeatureStore, FEATURE_STORE};
+#[cfg(feature = "laravel-testing")]
 pub use testing::PostHogFake;
 
 /// The `$exception_source` of the failures that Laravel's error handler

@@ -18,9 +18,11 @@ sed -i.bak \
     -e '/^laravel-rust = /d' \
     -e '/^laravel = \[/d' \
     -e '/^laravel-opentelemetry = \[/d' \
+    -e '/^# `PostHogFake`, for an application.s tests\. Enable it in `\[dev-dependencies\]`\.$/d' \
+    -e '/^laravel-testing = \[/d' \
     -e '/^opentelemetry = /d' \
     Cargo.toml
-sed -i.bak -e '/^laravel = \["posthog\/laravel"\]$/d' -e '/^laravel-opentelemetry = \["posthog\/laravel-opentelemetry"\]$/d' crates/posthog-rs/Cargo.toml
+sed -i.bak -e '/^laravel = \["posthog\/laravel"\]$/d' -e '/^laravel-opentelemetry = \["posthog\/laravel-opentelemetry"\]$/d' -e '/^laravel-testing = \["posthog\/laravel-testing"\]$/d' crates/posthog-rs/Cargo.toml
 rm -f Cargo.toml.bak crates/posthog-rs/Cargo.toml.bak
 
 if grep -n 'laravel\|opentelemetry' Cargo.toml crates/posthog-rs/Cargo.toml; then

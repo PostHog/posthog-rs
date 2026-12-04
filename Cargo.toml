@@ -98,6 +98,8 @@ tls-no-provider = ["reqwest/rustls-no-provider"]
 tower = ["async-client", "dep:http", "dep:tower-layer", "dep:tower-service"]
 laravel = ["async-client", "error-tracking", "dep:futures-util", "dep:http", "dep:laravel-rust"]
 laravel-opentelemetry = ["laravel", "laravel-rust/opentelemetry", "dep:opentelemetry"]
+# `PostHogFake`, for an application's tests. Enable it in `[dev-dependencies]`.
+laravel-testing = ["laravel"]
 mcp = [
     "async-client",
     "dep:rmcp",

@@ -62,6 +62,9 @@ jobs:
       - name: Clippy (laravel)
         run: cargo clippy --tests --examples --features laravel-opentelemetry -- -D warnings
 
+      - name: Clippy (laravel testing)
+        run: cargo clippy --tests --features laravel-opentelemetry,laravel-testing -- -D warnings
+
       - name: Clippy (stateful)
         run: cargo clippy --tests --features stateful -- -D warnings
 
@@ -112,7 +115,7 @@ jobs:
           - name: MSRV of the laravel feature
             toolchain: "1.99.0"
             cache-key: msrv-laravel
-            command: cargo check --locked --package posthog --lib --features laravel-opentelemetry
+            command: cargo check --locked --package posthog --lib --features laravel-opentelemetry,laravel-testing
           - name: MSRV (async client)
             toolchain: "1.78.0"
             cache-key: msrv-async-client
@@ -357,8 +360,9 @@ jobs:
           - name: Unit test (laravel)
             cache-key: laravel
             command: >-
-              cargo test --locked --features laravel-opentelemetry --test test_laravel
-              && cargo test --locked --features laravel-opentelemetry --lib laravel::
+              cargo test --locked --features laravel-opentelemetry,laravel-testing --test test_laravel
+              && cargo test --locked --features laravel-opentelemetry,laravel-testing --lib laravel::
+              && cargo test --locked --features laravel --test test_laravel
           # The laravel-rust requirement accepts every 0.1 beta, so test the newest one too.
           # It builds unreviewed code, so it doesn't save a cache that other jobs restore,
           # and an upstream beta release doesn't fail unrelated pull requests.
@@ -367,8 +371,8 @@ jobs:
             unpinned: true
             command: >-
               cargo update --package laravel-rust
-              && cargo test --features laravel-opentelemetry --test test_laravel
-              && cargo test --features laravel-opentelemetry --lib laravel::
+              && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
+              && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
           - name: E2E test
             cache-key: e2e
             command: cargo test --verbose --features e2e-test,tls --no-default-features

@@ -55,13 +55,13 @@ pub struct Client {
     /// The client that uploads email attachments, built on the first upload.
     email_upload_client: OnceLock<HttpClient>,
     /// Receives captured events in place of the transport, for a test fake.
-    #[cfg(feature = "laravel")]
+    #[cfg(feature = "laravel-testing")]
     recorder: Option<Recorder>,
 }
 
 /// Receives each captured event, with its context applied, in place of the
 /// transport.
-#[cfg(feature = "laravel")]
+#[cfg(feature = "laravel-testing")]
 pub(crate) type Recorder = Arc<dyn Fn(Event) + Send + Sync>;
 
 struct BlockingHttpClient(Option<reqwest::blocking::Client>);
@@ -183,13 +183,13 @@ pub async fn client<C: Into<ClientOptions>>(options: C) -> Client {
         ai_transport: OnceLock::new(),
         email_tracker: EmailTracker::default(),
         email_upload_client: OnceLock::new(),
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         recorder: None,
     }
 }
 
 /// A disabled client whose captured events go to `recorder`, for a test fake.
-#[cfg(feature = "laravel")]
+#[cfg(feature = "laravel-testing")]
 pub(crate) async fn recording_client(recorder: Recorder) -> Client {
     let options = super::ClientOptionsBuilder::default()
         .api_key("phc_test_fake".to_string())
@@ -235,7 +235,7 @@ impl Client {
     /// endpoint still accepts AI events for now, but large ones need `capture_ai`.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture(&self, event: Event) {
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         let Some(event) = self.record(event) else {
             return;
         };
@@ -249,7 +249,7 @@ impl Client {
     /// Whether captured events go anywhere: to the transport, or to a test
     /// fake's recorder.
     fn builds_events(&self) -> bool {
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         if self.recorder.is_some() {
             return true;
         }
@@ -259,7 +259,7 @@ impl Client {
     /// Hands the event, with the current context applied and its groups in
     /// `$groups`, as it would be sent, to the recorder, if the client has one.
     /// Gives the event back otherwise.
-    #[cfg(feature = "laravel")]
+    #[cfg(feature = "laravel-testing")]
     fn record(&self, mut event: Event) -> Option<Event> {
         let Some(recorder) = &self.recorder else {
             return Some(event);
@@ -272,7 +272,7 @@ impl Client {
 
     /// Records each event, if the client has a recorder. Gives the events back
     /// otherwise.
-    #[cfg(feature = "laravel")]
+    #[cfg(feature = "laravel-testing")]
     fn record_all(&self, events: Vec<Event>) -> Option<Vec<Event>> {
         if self.recorder.is_none() {
             return Some(events);
@@ -319,7 +319,7 @@ impl Client {
     /// hook, one aggregate warning per batch.
     #[instrument(skip(self, event), level = "debug")]
     pub fn capture_ai(&self, event: Event) {
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         let Some(event) = self.record(event) else {
             return;
         };
@@ -813,7 +813,7 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_batch(&self, events: Vec<Event>, historical_migration: bool) {
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         let Some(events) = self.record_all(events) else {
             return;
         };
@@ -845,7 +845,7 @@ impl Client {
         level = "debug"
     )]
     pub fn capture_ai_batch(&self, events: Vec<Event>) {
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         let Some(events) = self.record_all(events) else {
             return;
         };
@@ -922,7 +922,7 @@ impl Client {
         &self,
         events: Vec<Event>,
     ) -> Result<CaptureSummary, Error> {
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         let Some(events) = self.record_all(events) else {
             return Ok(CaptureSummary::default());
         };
@@ -974,7 +974,7 @@ impl Client {
         events: Vec<Event>,
         historical_migration: bool,
     ) -> Result<CaptureSummary, Error> {
-        #[cfg(feature = "laravel")]
+        #[cfg(feature = "laravel-testing")]
         let Some(events) = self.record_all(events) else {
             return Ok(CaptureSummary::default());
         };
@@ -1732,7 +1732,7 @@ mod minimal_gate_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
-            #[cfg(feature = "laravel")]
+            #[cfg(feature = "laravel-testing")]
             recorder: None,
         };
         client
@@ -1817,7 +1817,7 @@ mod local_payload_tests {
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
             email_upload_client: OnceLock::new(),
-            #[cfg(feature = "laravel")]
+            #[cfg(feature = "laravel-testing")]
             recorder: None,
         };
         client

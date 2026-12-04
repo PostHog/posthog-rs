@@ -13,7 +13,9 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::queue::{Driver, Queueable, Reservation, ReservedJob};
 use laravel::testing::prelude::*;
-use posthog::laravel::{IdentifyUser, PostHogConfig, PostHogFake, PostHogServiceProvider};
+#[cfg(feature = "laravel-testing")]
+use posthog::laravel::PostHogFake;
+use posthog::laravel::{IdentifyUser, PostHogConfig, PostHogServiceProvider};
 use posthog::{Client, RequestContext};
 use serde_json::Value;
 
@@ -258,6 +260,7 @@ fn configure_with(server: &MockServer, provider: PostHogServiceProvider) -> Appl
                     laravel::report(laravel::Error::new(500, PaymentFailed));
                     (laravel::http::StatusCode::INTERNAL_SERVER_ERROR, "degraded")
                 });
+                #[cfg(feature = "laravel-testing")]
                 route.get("/report-twice", async |posthog: Inject<PostHogFake>| {
                     laravel::report(laravel::Error::new(500, PaymentFailed));
                     laravel::report(laravel::Error::new(500, PaymentFailed));
@@ -855,6 +858,7 @@ async fn request_autocapture_is_off_by_default() {
         .all(|event| event["event"] != "laravel_request"));
 }
 
+#[cfg(feature = "laravel-testing")]
 #[laravel::test]
 async fn the_fake_records_events_without_sending_them() {
     let server = MockServer::start_async().await;
@@ -1150,6 +1154,7 @@ async fn a_reported_failure_stays_handled_when_the_handler_returns_a_500() {
     assert_eq!(mechanism["handled"], true);
 }
 
+#[cfg(feature = "laravel-testing")]
 #[laravel::test]
 async fn only_the_latest_reported_failure_waits_for_the_response() {
     let server = MockServer::start_async().await;
@@ -1259,6 +1264,7 @@ async fn queued_jobs_carry_no_visitor_ip_or_user_agent() {
     );
 }
 
+#[cfg(feature = "laravel-testing")]
 #[laravel::test]
 async fn the_fake_records_every_capture_path_as_it_would_be_sent() {
     let server = MockServer::start_async().await;

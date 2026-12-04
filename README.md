@@ -364,7 +364,21 @@ captures events should scope a `RequestContext` itself and call
 
 ### Testing
 
-`PostHogFake` records the events an application captures instead of sending them:
+`PostHogFake` records the events an application captures instead of sending them.
+It's behind the `laravel-testing` feature, so enable it for tests only:
+
+```toml
+[dependencies]
+posthog = { version = "1", features = ["laravel"] }
+
+[dev-dependencies]
+posthog = { version = "1", features = ["laravel", "laravel-testing"] }
+```
+
+Cargo's version 2 feature resolver, the default from edition 2021, keeps
+dev-dependency features out of normal builds, so release builds don't include
+the fake.
+
 
 ```rust,ignore
 use posthog::laravel::{PostHogFake, PostHogServiceProvider};

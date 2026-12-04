@@ -9,6 +9,8 @@ use crate::Client;
 
 /// Records the events the application captures, in place of sending them.
 ///
+/// Enable the `laravel-testing` feature in `[dev-dependencies]` to use it.
+///
 /// Install it in a test application with [`PostHogFake::install`], after
 /// [`PostHogServiceProvider`](super::PostHogServiceProvider), then read the
 /// captured events:
