@@ -615,7 +615,7 @@ mod tests {
     }
 
     /// Names that hold a credential, each with what must not be left of it.
-    fn secret_names() -> Vec<(String, &'static str)> {
+    fn credential_samples() -> Vec<(String, &'static str)> {
         let long = "s3cretS3cret".repeat(LONG_SECRET_LENGTH / 12);
         let key = "sk-proj-Ab1Cd2Ef3Gh4Ij5Kl6Mn7";
         vec![
@@ -654,7 +654,7 @@ mod tests {
             "eF5".repeat(20)
         );
         let only_in_names = [(glued, "Ab1C"), (plain, "cD4")];
-        for (name, secret) in secret_names().into_iter().chain(only_in_names) {
+        for (name, part) in credential_samples().into_iter().chain(only_in_names) {
             let asked = unmodelled(json!({ &name: { "method": &name } }));
             let method = asked.methods()[0].clone();
             let captured = asked.captured(true);
@@ -662,12 +662,15 @@ mod tests {
             let choices = InputChoices::read(&answers).unwrap().captured();
             for object in [&captured, &choices] {
                 let key = object.as_object().unwrap().keys().next().unwrap();
-                assert!(!key.contains(secret), "{} left in {}", secret, key);
+                assert!(!key.contains(part), "masking missed part of a key");
                 assert!(key.chars().count() <= MAX_NAME_LENGTH, "{}", key);
                 assert!(key.contains("redacted"), "{}", key);
             }
-            assert!(!captured.to_string().contains(secret), "{}", captured);
-            assert!(!method.contains(secret), "{} left in {}", secret, method);
+            assert!(
+                !captured.to_string().contains(part),
+                "masking missed part of a request"
+            );
+            assert!(!method.contains(part), "masking missed part of a method");
             assert!(method.chars().count() <= MAX_NAME_LENGTH, "{}", method);
             assert_eq!(
                 captured.as_object().unwrap().values().next().unwrap()["method"],
@@ -678,12 +681,12 @@ mod tests {
 
     #[test]
     fn a_long_secret_in_a_message_is_redacted_before_it_is_cut() {
-        for (name, secret) in secret_names() {
+        for (name, part) in credential_samples() {
             let long = name.replace("s3cretS3cret", "s3cretS3cret".repeat(20).as_str());
             for message in [name, long] {
                 let asked = captured(json!({ "confirm": form(&format!("Use {message} now")) }));
                 let message = asked["confirm"]["params"]["message"].as_str().unwrap();
-                assert!(!message.contains(secret), "{} left in {}", secret, message);
+                assert!(!message.contains(part), "masking missed part of a message");
                 assert!(message.starts_with("Use "), "{}", message);
                 assert!(message.chars().count() <= MAX_TEXT_LENGTH, "{}", message);
             }
