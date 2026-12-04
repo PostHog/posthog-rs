@@ -77,7 +77,10 @@ fn complete_failed_records_replace_cache_while_response_errors_merge_successes()
         client.reload_feature_flags();
         let update = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(update.errors_loading, partial);
-        assert_eq!(update.error, None);
+        #[allow(deprecated)]
+        {
+            assert_eq!(update.error, None);
+        }
         let flags = client.get_feature_flags().unwrap();
         assert_eq!(flags.len(), if partial { 5 } else { 2 });
         assert_eq!(flags.contains_key("variant"), partial);

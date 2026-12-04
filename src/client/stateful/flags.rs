@@ -141,6 +141,7 @@ fn task_for(
 /// `Snapshot::retarget_flags`) and no newer request exists, returns the
 /// follow-up request, reserved in the same update so a concurrent reload
 /// supersedes it. Analytics person properties alone start no follow-up.
+#[allow(deprecated)]
 fn install(
     access: &StateAccess,
     request: &Request,

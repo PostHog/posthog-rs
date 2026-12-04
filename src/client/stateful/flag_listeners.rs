@@ -5,11 +5,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::writer::StateAccess;
-use super::{Client, FeatureFlagLoadError, FeatureFlagResult, Snapshot};
+#[allow(deprecated)]
+use super::FeatureFlagLoadError;
+use super::{Client, FeatureFlagResult, Snapshot};
 
 /// Immutable notification data during a callback. Clone to retain an owned copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(deprecated)]
 pub struct FeatureFlagsUpdate {
     /// Enabled cached flags only. None means no usable cache. Some(empty) means
     /// the cache is available but contains no enabled flags. Use
@@ -17,11 +20,23 @@ pub struct FeatureFlagsUpdate {
     pub flags: Option<HashMap<String, FeatureFlagResult>>,
     /// True for load failure, computation errors or malformed payloads.
     pub errors_loading: bool,
+    /// Deprecated: use [`FeatureFlagsUpdate::errors_loading`] to detect load errors,
+    /// and [`Config::on_error`](super::Config::on_error) for error diagnostics.
+    #[deprecated(
+        note = "Use `FeatureFlagsUpdate::errors_loading` to detect load errors, and `Config::on_error` for error diagnostics."
+    )]
     pub error: Option<FeatureFlagLoadError>,
+    /// Deprecated: use [`FeatureFlagsUpdate::errors_loading`] to detect load errors
+    /// (including malformed payloads), and [`Config::on_error`](super::Config::on_error)
+    /// for payload error diagnostics.
+    #[deprecated(
+        note = "Use `FeatureFlagsUpdate::errors_loading` to detect load errors (including malformed payloads), and `Config::on_error` for error diagnostics."
+    )]
     pub invalid_payloads: bool,
 }
 
 impl FeatureFlagsUpdate {
+    #[allow(deprecated)]
     fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
         let completion = snapshot.flag_load.completed.as_ref();
         let cache = snapshot.flags.cache.as_ref();

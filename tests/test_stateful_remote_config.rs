@@ -286,7 +286,10 @@ fn false_hint_clears_restored_server_flags_and_notifies_current_and_late_subscri
     let completed = updates.last().unwrap();
     assert!(completed.flags.as_ref().unwrap().is_empty());
     assert!(!completed.errors_loading);
-    assert_eq!(completed.error, None);
+    #[allow(deprecated)]
+    {
+        assert_eq!(completed.error, None);
+    }
 
     let (late_tx, late_rx) = mpsc::channel();
     let _subscription = client.on_feature_flags(move |update| {

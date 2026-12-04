@@ -201,6 +201,7 @@ fn bootstrap_uses_final_reconciled_identity_before_preload() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn failed_preload_retains_bootstrap() {
     let server = Server::new(vec![(503, json!({}))]);
     let mut config = config(&server.host);
