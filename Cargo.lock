@@ -3298,7 +3298,7 @@ dependencies = [
 
 [[package]]
 name = "posthog"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "axum",
  "backtrace",
@@ -3347,14 +3347,14 @@ dependencies = [
 
 [[package]]
 name = "posthog-rs"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "posthog",
 ]
 
 [[package]]
 name = "posthog-rs-ffi"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "chrono",
  "httpmock",

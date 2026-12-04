@@ -1,5 +1,12 @@
 # posthog-rs
 
+## 1.17.0 — 2026-12-04
+
+### Minor changes
+
+- [8e1c215](https://github.com/posthog/posthog-rs/commit/8e1c21526cec8d48be1d3cf855e5bed375bd2539) Schedule a transactional email up to 7 days ahead on PostHog Cloud with `scheduled_at` on `TemplateEmail` and `CodeEmail`. The send's result carries the confirmed `scheduled_at` and a `status()` method, `EmailDeliveryStatus::Scheduled` reads a waiting email, and `EmailError::message_id` names an email PostHog accepted without confirming its time, also when PostHog would send a future email now. — Thanks @Silthus!
+- [14cc1a4](https://github.com/posthog/posthog-rs/commit/14cc1a44c4957fc198f183107bca9d07def6d1ef) Send the same transactional email to up to 100 recipients with `emails().batch()`, one email each, from a `TemplateBatch` with `template_data` per recipient or from a `CodeBatch` with content your code rendered. A batch takes 1 to 100 recipients and goes out in one request: the client gives each recipient an idempotency key that every retry reuses, and returns a result per recipient: `Queued`, `Failed` or `Unconfirmed`. A batch PostHog finds too large comes back as a `content_too_large` error. With status `413`, split the recipients into smaller batches. With status `400`, the content or template data sent to every recipient is too large for a batch: send those emails one at a time. The client never reads an email by its key: send an `Unconfirmed` recipient again with the same key within 24 hours of the first request that used it, so it goes out once. A request that fails returns an `EmailError` whose `batch_result()` holds every recipient's result. — Thanks @Silthus!
+
 ## 1.16.0 — 2026-12-04
 
 ### Minor changes

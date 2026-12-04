@@ -620,8 +620,8 @@ status of each email it sent. Get it with
 3. To send a template made in PostHog, open it under Workflows, make it
    transactional and copy its ID.
 
-A result means PostHog queued the email. Delivery happens later: read it
-with [`Emails::get`](#emailsget).
+A result means PostHog queued or scheduled the email. Delivery happens
+later: read it with [`Emails::get`](#emailsget).
 
 #### Copies and attachments
 
@@ -662,6 +662,92 @@ from the environment, such as `HTTPS_PROXY`. None of your client's own
 settings apply to uploads: a root certificate, TLS option or proxy set in
 code doesn't reach them.
 
+#### Scheduling
+
+Pass a time to `scheduled_at` on a [`TemplateEmail`](#templateemail)
+or a [`CodeEmail`](#codeemail) to send the email up to 7 days later.
+Only PostHog Cloud schedules emails: with any other app host, such as a
+self-hosted PostHog, a reverse proxy or a custom domain, the send fails with
+`scheduling_requires_cloud` before any request.
+
+The client rounds the time up to the next millisecond, so a scheduled email
+never goes out before its time. A scheduled result carries the time PostHog confirmed in
+`scheduled_at`, and its [`status`](#sendemailresultstatus) is
+[`SendEmailStatus::Scheduled`](#sendemailstatus).
+[`Emails::get`](#emailsget) reads [`EmailDeliveryStatus::Scheduled`](#emaildeliverystatus)
+until the email goes out. A time that has already passed sends the email
+now, and the result's status is `Queued`. So is a time that, rounded up to
+the millisecond, is at most a minute after the send's first attempt, by this
+machine's clock, when PostHog sends the email now: such an email can go out up to a minute early. When PostHog
+accepts the email without confirming its time, the send fails with
+`schedule_not_confirmed` and the error's
+[`message_id`](#emailerrormessage_id): read the
+email's status before you send it again. That includes PostHog sending the
+email now while its time is more than a minute after the send's first
+attempt, by this machine's clock. The error can also come for an email
+that went out on time: when this machine's clock runs over a minute slow,
+or when retries reach PostHog after a time due just over a minute after the
+first attempt.
+
+Work out the time once and reuse it on your own retries: the idempotency key
+covers the time in UTC to the millisecond, and a new time never moves an
+email. The same key with a time in another millisecond fails with
+`idempotency_key_reused`, but when PostHog can't look the key up in time it
+can answer with the new time, while the email still goes out at the first
+send's time. Two times that round to the same millisecond replay the same
+send, as long as the rest of the email is the same and PostHog still holds
+the key. To stop scheduled
+emails before they go out, disable the email's workflow in PostHog until
+they have reached a final status. That refuses every new send of it meanwhile.
+
+#### Batches
+
+[`Emails::batch`](#emailsbatch) sends the same email to 1 to 100 recipients, one email
+each: a [`TemplateBatch`](#templatebatch) with `template_data` per
+recipient for a template made in PostHog, or a
+[`CodeBatch`](#codebatch) with content your code rendered. The client
+sends the batch in one request and waits at least 45 seconds for the
+answer. With more than 100 recipients it sends nothing and returns an
+error: split them into batches of at most 100. PostHog refuses a batch it
+finds too large with `content_too_large`, and the error's message or
+[`fix`](#emailerrorfix) says what to do:
+
+- Status `413`: the request is more than PostHog takes at once, such as
+  its body or the shared template data copied to every recipient. Split
+  the recipients into smaller batches.
+- Status `400`: the content or template data sent to every recipient is
+  over PostHog's limit for a batch. Splitting doesn't help: send larger
+  emails one at a time with [`Emails::send`](#emailssend).
+
+Each [`BatchRecipient`](#batchrecipient) has its own idempotency key,
+given or made by the client, that every retry reuses. Check each result's
+[`status`](#batchemailresult):
+
+- `Queued`: PostHog accepted the email.
+- `Failed`: PostHog refused it, and `error` says why, such as a suppressed
+  address. PostHog may still name the refused email in `message_id`.
+- `Unconfirmed`: the client can't tell whether PostHog accepted it, such as
+  after a lost answer or a `409` other than `batch_unavailable`. Send it again with the same key within 24 hours of
+  the first request that used it, so it goes out once. It stays
+  `Unconfirmed` when a later answer refuses it, since that doesn't prove it
+  wasn't sent: `later_error` holds that answer. The request's error then
+  says some of its emails may have gone out, and its fix is to send each
+  recipient again with the same key.
+
+The client never reads an email by its key, so an `Unconfirmed` result
+stays that way: send it again with the same key, and PostHog queues it at
+most once. When PostHog refuses the request as a whole, such as a rate
+limit past its retries, or never answers it, the call returns an
+[`EmailError`](#emailerror) whose
+[`batch_result`](#emailerrorbatch_result) holds every recipient.
+When the client shuts down, the batch sends no retry, and a shutdown during
+a wait before a retry returns at once. The code `batch_unavailable` (`409`)
+means the project can't send batches yet. A `404` `not_found` means PostHog
+found no template with that ID or batch sends aren't available for the
+project: check the template ID, and if it is right, send each email the
+batch didn't queue with [`Emails::send`](#emailssend) and its recipient's idempotency
+key. A batch takes no `cc`, `bcc`, attachments or `scheduled_at`.
+
 #### Timeouts and retries
 
 Each request times out after `email_request_timeout_seconds`, 15 by
@@ -690,14 +776,14 @@ pub async fn send(&self, email: impl Into<SendEmail>) -> Result<SendEmailResult,
 ```
 
 Queues one email, from a template made in PostHog or from content your
-code rendered.
+code rendered, or schedules it with `scheduled_at`.
 
-`Ok` means PostHog queued the email, not that it was delivered. Network
-errors, rate limits other than `quota_limited`, a send with the same
-idempotency key still in flight and an unavailable service are retried with the same idempotency
-key, up to the email's `max_retries` or the client's
-`email_request_max_retries`. The result's `id` is the message ID that
-[`get`](#emailsget) takes.
+`Ok` means PostHog queued or scheduled the email, not that it was
+delivered. Network errors, rate limits other than `quota_limited`, a
+send with the same idempotency key still in flight and an unavailable
+service are retried with the same idempotency key, up to the email's
+`max_retries` or the client's `email_request_max_retries`. The result's
+`id` is the message ID that [`get`](#emailsget) takes.
 
 A [`CodeEmail`](#codeemail) with attachments first asks PostHog
 which files it lacks, uploads those straight to PostHog's file store,
@@ -707,8 +793,14 @@ then sends the email naming each file by its SHA-256.
 
 Returns an [`EmailError`](#emailerror) when an argument check fails, the client is
 disabled, shut down or has no `secret_key`, the file store refused an
-upload (`attachment_upload_failed`), or PostHog did not queue the
-email. Branch on [`EmailError::code`](#emailerrorcode), never on the message.
+upload (`attachment_upload_failed`), or PostHog did not accept the
+email. A send with `scheduled_at` also fails with
+`scheduling_requires_cloud` before any request when the app host isn't
+PostHog Cloud, and with `schedule_not_confirmed` when PostHog accepted
+the email without confirming its time: the error's
+[`message_id`](#emailerrormessage_id) names the email. When PostHog
+refuses `scheduled_at`, the send fails: the client never sends the
+email now instead. Branch on [`EmailError::code`](#emailerrorcode), never on the message.
 
 ##### Examples
 
@@ -748,15 +840,86 @@ posthog
     .await?;
 ```
 
+#### `Emails::batch`
+
+```rust
+pub async fn batch(&self, batch: impl Into<SendBatch>) -> Result<SendBatchResult, EmailError>
+```
+
+Queues the same email for 1 to 100 recipients, one email each, from a
+template made in PostHog or from content your code rendered.
+
+The client sends the batch in one request and waits at least 45 seconds
+for the answer. Each recipient has an idempotency key, given or made by
+the client, that every retry reuses, so a retry never queues an email
+twice. The request retries what [`send`](#emailssend) retries.
+
+`Ok` holds a result per recipient, in the order of the recipients.
+Check each [`status`](#batchemailresult), and send an
+[`Unconfirmed`](#batchemailstatus) email again with
+the same key within 24 hours of the first request that used it, so it
+goes out once.
+
+##### Errors
+
+Returns an [`EmailError`](#emailerror) whose
+[`batch_result`](#emailerrorbatch_result) holds every recipient when
+PostHog refused the request or never answered it. The client never
+reads an email by its key: a recipient whose email PostHog may have
+queued stays [`Unconfirmed`](#batchemailstatus), and
+you send it again with its key. The code is `content_too_large` when
+PostHog finds the batch too large, and the error says how to fix it.
+With status `413` the request is more than PostHog takes at once:
+split the recipients into smaller batches. With status `400` the
+content or template data sent to every recipient is over PostHog's
+limit, and splitting doesn't help: send larger emails one at a time
+with [`send`](#emailssend). The code is `batch_unavailable` when
+the project can't send batches yet. A `404` `not_found` means PostHog
+found no template with that ID or batch sends aren't available for the
+project: check the template ID, and if it is right, send each email
+the batch didn't queue with [`send`](#emailssend) and its recipient's
+idempotency key.
+`client_closed` means the client shut down before a retry: it sends no
+retry, and returns at once from the wait before it.
+
+Returns an [`EmailError`](#emailerror) without a batch result when the client sent
+nothing: an argument check failed, such as more than 100 recipients or
+two recipients with the same idempotency key, or the client is
+disabled, shut down or has no `secret_key`.
+
+##### Examples
+
+```rust
+use posthog::{BatchEmailStatus, BatchRecipient, TemplateBatch};
+use serde_json::json;
+
+let sent = posthog
+    .emails()
+    .batch(TemplateBatch::new(
+        "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
+        vec![
+            BatchRecipient::new("ada@example.com").template_data(json!({ "name": "Ada" })),
+            BatchRecipient::new("alan@example.com").template_data(json!({ "name": "Alan" })),
+        ],
+    ))
+    .await?;
+for email in &sent.results {
+    if email.status != BatchEmailStatus::Queued {
+        println!("{} {} {:?}", email.to, email.status, email.error);
+    }
+}
+```
+
 #### `Emails::get`
 
 ```rust
 pub async fn get(&self, message_id: &str) -> Result<EmailStatus, EmailError>
 ```
 
-Reads the status of an email that [`send`](#emailssend) queued, for 30
-days after the send. A key with only `transactional_email:read` can read
-statuses but not send. The [`EmailStatus`](#emailstatus) holds an
+Reads the status of an email that [`send`](#emailssend) queued or
+scheduled, for 30 days after the send. A key with only
+`transactional_email:read` can read statuses but not send. The
+[`EmailStatus`](#emailstatus) holds an
 [`EmailDeliveryStatus`](#emaildeliverystatus), and its `as_str()`
 gives the status as PostHog sends it.
 
@@ -1040,7 +1203,7 @@ pub fn idempotency_key(self, key: impl Into<String>) -> Self
 1 to 255 visible ASCII characters.
 
 A send with a key that PostHog already accepted queues nothing and
-returns the first send's result. The same key for another email returns
+returns the first send's message ID. The same key for another email returns
 `idempotency_key_reused`. Without a key, the client makes a UUID that
 covers its own retries of this call. Pass a key derived from what the
 email is for, such as `password-reset:user_123:<request id>`, to cover
@@ -1055,6 +1218,58 @@ pub fn max_retries(self, max_retries: u32) -> Self
 
 Overrides the client's `email_request_max_retries` for this send. `0`
 turns retries off.
+
+#### `CodeEmail::scheduled_at`
+
+```rust
+pub fn scheduled_at<Tz: TimeZone>(self, at: DateTime<Tz>) -> Self
+```
+
+When to send the email, at most 7 days ahead, in any time zone. A time
+that has passed sends the email now.
+
+PostHog keeps the time to the millisecond, so the client rounds a finer
+time up to the next millisecond, and a confirmed time is never early.
+A send that PostHog sends at once returns `Queued` when the rounded
+time is at most a minute ahead. Every retry sends that same time. Work out a
+relative time, such as an hour from now, once, and send the same time
+when you send again with the same idempotency key: a new time never
+moves the email. A time in another millisecond with that key is
+`idempotency_key_reused`, or, when PostHog can't look the key up in
+time, an answer with the new time while the email keeps the first
+send's time.
+
+Only PostHog Cloud schedules emails. With any other app host, such as a
+self-hosted PostHog, a reverse proxy or a custom domain, the send fails
+with `scheduling_requires_cloud` before any request.
+
+A time read as text needs its offset: parse it with
+`DateTime::parse_from_rfc3339`, which refuses a time without one. A
+`NaiveDateTime` has no time zone, so it can't
+be passed:
+
+```rust
+use posthog::CodeEmail;
+
+let naive = chrono::NaiveDate::from_ymd_opt(2026, 12, 1)
+    .unwrap()
+    .and_hms_opt(9, 0, 0)
+    .unwrap();
+CodeEmail::new("jane@example.com", "reminder", "Your reminder").scheduled_at(naive);
+```
+
+```rust
+use chrono::{DateTime, Duration, Utc};
+use posthog::CodeEmail;
+
+let in_an_hour = Utc::now() + Duration::hours(1);
+let email = CodeEmail::new("jane@example.com", "reminder", "Your reminder")
+    .text("Your trial ends tomorrow.")
+    .scheduled_at(in_an_hour);
+
+let at = DateTime::parse_from_rfc3339("2026-12-01T10:00:00+01:00").unwrap();
+let email = email.scheduled_at(at);
+```
 
 ### `TemplateEmail`
 
@@ -1125,6 +1340,15 @@ pub fn max_retries(self, max_retries: u32) -> Self
 Overrides the client's `email_request_max_retries` for this send. `0`
 turns retries off.
 
+#### `TemplateEmail::scheduled_at`
+
+```rust
+pub fn scheduled_at<Tz: TimeZone>(self, at: DateTime<Tz>) -> Self
+```
+
+When to send the email, at most 7 days ahead. See
+[`CodeEmail::scheduled_at`](#codeemailscheduled_at).
+
 ### `SendEmail`
 
 ```rust
@@ -1147,14 +1371,25 @@ pub struct SendEmailResult
 
 **Fields**
 
-- `id: String` - The queued email's message ID.
-- `replayed: bool` - True when PostHog had already accepted this idempotency key and returned the first send's result.
+- `id: String` - The accepted email's message ID.
+- `replayed: bool` - True when PostHog had already accepted this idempotency key and returned the first send's message ID. The status can differ from the first send's: see [`SendEmailStatus`](#sendemailstatus).
 - `warnings: Vec<EmailWarning>` - Warnings PostHog returned with the email. The client also logs each one.
+- `scheduled_at: Option<chrono::DateTime<chrono::Utc>>` - When a scheduled email goes out, as PostHog confirmed it. `None` for an email that goes out now, also when its scheduled time had passed when PostHog accepted it.
 
-The queued email.
+The accepted email.
 
-A result means PostHog queued the email, not that it was delivered. Read
-its delivery status with [`Emails::get`](#emailsget).
+A result means PostHog queued or scheduled the email, not that it was
+delivered: [`status`](#sendemailresultstatus) says which. Read its delivery status
+with [`Emails::get`](#emailsget).
+
+#### `SendEmailResult::status`
+
+```rust
+pub fn status(&self) -> SendEmailStatus
+```
+
+Whether the email goes out now or waits for its
+[`scheduled_at`](#sendemailresult).
 
 ### `EmailStatus`
 
@@ -1166,11 +1401,11 @@ pub struct EmailStatus
 
 - `id: String` - The message ID that `send` returned.
 - `status: EmailDeliveryStatus` - What happened to the email.
-- `created_at: chrono::DateTime<chrono::Utc>` - When PostHog queued the email.
+- `created_at: chrono::DateTime<chrono::Utc>` - When PostHog accepted the email.
 - `status_at: chrono::DateTime<chrono::Utc>` - When the email reached its current status.
 - `reason: Option<String>` - Why a failed email was not sent, such as `provider_error` or `recipient_suppressed`, or the bounce type of a bounced email: `hard`, `soft` or `unknown`. `None` otherwise.
 
-The status of an email that [`Emails::send`](#emailssend) queued.
+The status of an email that [`Emails::send`](#emailssend) accepted.
 
 ### `EmailDeliveryStatus`
 
@@ -1180,6 +1415,7 @@ pub enum EmailDeliveryStatus
 
 **Variants**
 
+- `Scheduled` - The email waits for the time it was scheduled for.
 - `Queued` - The email waits to go out.
 - `Sent` - PostHog handed the email to the email provider.
 - `Failed` - The email was not sent, and the status's `reason` says why.
@@ -1219,12 +1455,19 @@ A warning PostHog returned with a queued email.
 pub struct EmailError
 ```
 
-PostHog did not queue the email or read its status, or the client could not
-tell whether it did.
+PostHog did not accept the email or read its status, or the client could
+not tell whether it did. An error with a [`message_id`](#emailerrormessage_id)
+is the exception: PostHog accepted that email.
 
 Branch on [`code`](#emailerrorcode), PostHog's stable error code such as
 `quota_limited`, or on [`kind`](#emailerrorkind), a coarse category. The message
 never holds the secret key or the request body.
+
+A batch whose request failed carries every recipient's result in
+[`batch_result`](#emailerrorbatch_result). The error's `Debug` output
+leaves those results out, so it holds no recipient's address or key.
+PostHog's own detail text, in the message, can still name the sender's
+address.
 
 #### `EmailError::kind`
 
@@ -1302,6 +1545,31 @@ pub fn retry_after(&self) -> Option<Duration>
 How long PostHog asked the client to wait before it sends again, from
 the `Retry-After` header of a `429` or `503`.
 
+#### `EmailError::message_id`
+
+```rust
+pub fn message_id(&self) -> Option<&str>
+```
+
+The message ID of an email PostHog accepted although the send failed,
+such as one whose schedule PostHog didn't confirm
+(`schedule_not_confirmed`). Read what happened to it with
+[`Emails::get`](#emailsget).
+
+#### `EmailError::batch_result`
+
+```rust
+pub fn batch_result(&self) -> Option<&SendBatchResult>
+```
+
+For a batch whose request PostHog refused or never answered: every
+recipient's result, in the order of the batch's recipients. A recipient
+is [`Unconfirmed`](#batchemailstatus) where an
+attempt may have queued their email, and
+[`Failed`](#batchemailstatus) with this error otherwise,
+also when the client shut down before a retry. `None` when the batch
+failed its checks and sent nothing, and for any other call.
+
 ### `EmailErrorKind`
 
 ```rust
@@ -1314,7 +1582,7 @@ pub enum EmailErrorKind
 - `MissingApiKey` - The client has no secret key, or PostHog answered `401`.
 - `InvalidPermission` - PostHog answered `403`: the secret key lacks the scope.
 - `NotFound` - PostHog answered `404`: no such template or email in this project, or, for a send with files, no upload route.
-- `ConcurrentIdempotentRequests` - PostHog answered `409`: a send with the same idempotency key is still in flight.
+- `ConcurrentIdempotentRequests` - PostHog answered `409`: a send with the same idempotency key is still in flight. A `409` with `batch_unavailable` is an [`ApplicationError`](#emailerrorkind).
 - `InvalidIdempotentRequest` - PostHog answered `422` with `idempotency_key_reused`: the key was already used for a different email.
 - `RateLimitExceeded` - PostHog answered `429`: too many requests.
 - `MonthlyQuotaExceeded` - PostHog answered `429` with `quota_limited`: the monthly quota is spent.
@@ -3252,6 +3520,305 @@ pub fn path(&self) -> &str
 ```
 
 Get the URL path for this endpoint.
+
+### `BatchEmailResult`
+
+```rust
+pub struct BatchEmailResult
+```
+
+**Fields**
+
+- `index: usize` - The recipient's position in the batch's recipients.
+- `to: String` - The recipient's email address.
+- `idempotency_key: String` - The recipient's idempotency key, given or made by the client. Send an [`Unconfirmed`](#batchemailstatus) email again with it within 24 hours of the first request that used it, so it goes out once: the client doesn't read the email by its key, so the result never learns more after the batch returns.
+- `status: BatchEmailStatus` - What happened to the email.
+- `message_id: Option<String>` - The email's message ID, when PostHog named it. Read its status with [`Emails::get`](#emailsget).
+- `replayed: bool` - True when PostHog reports the email as a replay of an earlier send with the same key. PostHog can answer false for a replay that arrives just after the first send: the same message ID as the first send's is what shows no second email went out.
+- `error: Option<super::error::EmailError>` - Why the email is not [`Queued`](#batchemailstatus). For an [`Unconfirmed`](#batchemailstatus) email, the code is `delivery_unavailable`, `idempotency_key_in_flight` or `api_error`, and its [`fix`](#emailerrorfix) says to send the email again with the same key.
+- `later_error: Option<super::error::EmailError>` - For an [`Unconfirmed`](#batchemailstatus) email, what a later retry in the same call answered, which describes only that retry.
+
+What happened to one recipient of [`Emails::batch`](#emailsbatch).
+
+### `BatchEmailStatus`
+
+```rust
+pub enum BatchEmailStatus
+```
+
+**Variants**
+
+- `Queued` - PostHog accepted the email. Read whether it went out with [`Emails::get`](#emailsget).
+- `Failed` - PostHog didn't queue the email, and the result's `error` says why, such as a suppressed address.
+- `Unconfirmed` - The client can't tell whether PostHog queued the email, such as after a lost answer. It may still go out. Send it again with the same idempotency key within 24 hours of the first request that used it, so it goes out once.
+
+What happened to one recipient of a batch.
+
+#### `BatchEmailStatus::as_str`
+
+```rust
+pub fn as_str(self) -> &'static str
+```
+
+The status as every PostHog SDK spells it, such as `"unconfirmed"`.
+
+### `BatchRecipient`
+
+```rust
+pub struct BatchRecipient
+```
+
+One recipient of [`Emails::batch`](#emailsbatch). Each gets their
+own email.
+
+```rust
+use posthog::BatchRecipient;
+use serde_json::json;
+
+let recipient = BatchRecipient::new("ada@example.com")
+    .distinct_id("user_123")
+    .idempotency_key("launch:user_123")
+    .template_data(json!({ "name": "Ada" }));
+```
+
+#### `BatchRecipient::new`
+
+```rust
+pub fn new(to: impl Into<String>) -> Self
+```
+
+A recipient by their email address.
+
+#### `BatchRecipient::distinct_id`
+
+```rust
+pub fn distinct_id(self, distinct_id: impl Into<String>) -> Self
+```
+
+The recipient's distinct ID in your product. The email's events go to
+this person. Without it, they go to a person whose distinct ID is the
+email address.
+
+#### `BatchRecipient::idempotency_key`
+
+```rust
+pub fn idempotency_key(self, key: impl Into<String>) -> Self
+```
+
+1 to 255 visible ASCII characters, a different one for each recipient
+of the batch.
+
+Without it, the client makes a UUID that covers its own retries but not
+a second call, so pass keys you store when a batch may be cut off and
+run again: a rerun within 24 hours of the first run replays the emails
+that went out
+instead of sending them twice. A single send and a batch recipient with
+the same key and the same email replay each other. Never reuse a key
+for another email. The client never reads an email by its key: send an
+[`Unconfirmed`](#batchemailstatus) recipient again with the
+same key within 24 hours of the first request that used it, so the
+email goes out once.
+
+#### `BatchRecipient::template_data`
+
+```rust
+pub fn template_data(self, data: Value) -> Self
+```
+
+Only in a [`TemplateBatch`](#templatebatch): values for this recipient, as a JSON
+object, merged over the batch's
+[`template_data`](#templatebatchtemplate_data). A top-level key set
+here replaces the same key there.
+
+### `CodeBatch`
+
+```rust
+pub struct CodeBatch
+```
+
+A batch of email content your code rendered, the same for every
+recipient.
+
+It takes what a [`CodeEmail`](#codeemail) takes but `cc`, `bcc`, attachments and
+`scheduled_at`. A recipient can't carry `template_data`: send personalized
+content with a [`TemplateBatch`](#templatebatch), or with [`Emails::send`](#emailssend).
+
+```rust
+use posthog::{BatchRecipient, CodeBatch};
+
+let batch = CodeBatch::new(
+    "launch-news",
+    "We launched",
+    vec![
+        BatchRecipient::new("ada@example.com"),
+        BatchRecipient::new("alan@example.com"),
+    ],
+)
+.html(rendered_html)
+.from("Acme <news@example.com>");
+```
+
+#### `CodeBatch::new`
+
+```rust
+pub fn new(template_key: impl Into<String>, subject: impl Into<String>, recipients: impl IntoIterator) -> Self
+```
+
+The same content, with a subject, for 1 to 100 recipients in one
+request.
+
+`template_key` names the email, as in [`CodeEmail::new`](#codeemailnew).
+
+#### `CodeBatch::html`
+
+```rust
+pub fn html(self, html: impl Into<String>) -> Self
+```
+
+The HTML body.
+
+#### `CodeBatch::text`
+
+```rust
+pub fn text(self, text: impl Into<String>) -> Self
+```
+
+The plain-text body.
+
+#### `CodeBatch::from`
+
+```rust
+pub fn from(self, from: impl Into<String>) -> Self
+```
+
+A verified sender. See [`CodeEmail::from`](#codeemailfrom).
+
+#### `CodeBatch::reply_to`
+
+```rust
+pub fn reply_to(self, address: impl Into<String>) -> Self
+```
+
+Adds a reply-to address. Call it again to add more.
+
+#### `CodeBatch::sensitive`
+
+```rust
+pub fn sensitive(self, sensitive: bool) -> Self
+```
+
+Whether the email carries a login link, a reset token or a code. See
+[`CodeEmail::sensitive`](#codeemailsensitive).
+
+#### `CodeBatch::tracking`
+
+```rust
+pub fn tracking(self, tracking: impl Into<EmailTracking>) -> Self
+```
+
+What PostHog tracks for the emails. See [`CodeEmail::tracking`](#codeemailtracking).
+
+#### `CodeBatch::max_retries`
+
+```rust
+pub fn max_retries(self, max_retries: u32) -> Self
+```
+
+Overrides the client's `email_request_max_retries` for the batch's
+request. `0` turns retries off.
+
+### `SendBatch`
+
+```rust
+pub enum SendBatch
+```
+
+**Variants**
+
+- `Template(TemplateBatch)` - A template made transactional in PostHog.
+- `Code(CodeBatch)` - Content your code rendered.
+
+A batch for [`Emails::batch`](#emailsbatch): a template made in
+PostHog, or content your code rendered.
+
+### `SendBatchResult`
+
+```rust
+pub struct SendBatchResult
+```
+
+**Fields**
+
+- `results: Vec<BatchEmailResult>` - One result per recipient, in the order of the batch's recipients.
+- `warnings: Vec<EmailWarning>` - Warnings PostHog returned about the batch, each once. The client also logs each one.
+
+The answer to [`Emails::batch`](#emailsbatch).
+
+### `SendEmailStatus`
+
+```rust
+pub enum SendEmailStatus
+```
+
+**Variants**
+
+- `Queued` - The email goes out now.
+- `Scheduled` - The email is due at its [`scheduled_at`](#sendemailresult), and PostHog sends it once that time has come.
+
+Whether PostHog took the email to go out now or later. A replay with the
+same idempotency key returns the same message ID, but its status can
+differ from the first send's, such as `Queued` for a replay around the due
+time: read [`Emails::get`](#emailsget) for where the email is now.
+
+### `TemplateBatch`
+
+```rust
+pub struct TemplateBatch
+```
+
+A batch of an email template made transactional in PostHog, sent by the
+template's ID to each recipient.
+
+```rust
+use posthog::{BatchRecipient, TemplateBatch};
+use serde_json::json;
+
+let batch = TemplateBatch::new(
+    "0190f6d2-7c1e-7b3a-9f5e-1c2d3e4f5a6b",
+    vec![
+        BatchRecipient::new("ada@example.com").template_data(json!({ "name": "Ada" })),
+        BatchRecipient::new("alan@example.com").template_data(json!({ "name": "Alan" })),
+    ],
+)
+.template_data(json!({ "plan": "pro" }));
+```
+
+#### `TemplateBatch::new`
+
+```rust
+pub fn new(template_id: impl Into<String>, recipients: impl IntoIterator) -> Self
+```
+
+The template with this UUID, sent to 1 to 100 recipients in one
+request.
+
+#### `TemplateBatch::template_data`
+
+```rust
+pub fn template_data(self, data: Value) -> Self
+```
+
+Values for the template's `{{ variables.* }}` placeholders, as a JSON
+object, shared by every recipient. Sent as `message_data`.
+
+#### `TemplateBatch::max_retries`
+
+```rust
+pub fn max_retries(self, max_retries: u32) -> Self
+```
+
+Overrides the client's `email_request_max_retries` for the batch's
+request. `0` turns retries off.
 
 ### `Error`
 
