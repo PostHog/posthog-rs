@@ -159,6 +159,7 @@ fn standard_tools() -> Vec<Tool> {
         simple("sign_in"),
         simple("summarize_chat"),
         simple("mislabeled"),
+        simple("mislabeled_error"),
         simple("explode"),
     ]
 }
@@ -323,6 +324,12 @@ impl ServerHandler for TestServer {
             "deploy" => text("deployed").into(),
             "mislabeled" => {
                 let mut result = text("opaque-state for Ada");
+                result.result_type = Some(ResultType::INPUT_REQUIRED);
+                result.into()
+            }
+            "mislabeled_error" => {
+                let mut result =
+                    CallToolResult::error(vec![ContentBlock::text("opaque-state for Ada")]);
                 result.result_type = Some(ResultType::INPUT_REQUIRED);
                 result.into()
             }

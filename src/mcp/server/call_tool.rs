@@ -90,6 +90,14 @@ impl<H: ServerHandler> Instrumented<H> {
     ) -> Result<CallToolResponse, McpError> {
         let core = &self.analytics.core;
         match outcome {
+            // A failure is a final outcome, whatever the result's label says.
+            Ok(CallToolResponse::Complete(result))
+                if is_round(&result) && result.is_error == Some(true) =>
+            {
+                let failure = Failure::reported(String::new());
+                end_call(core, call, CallEnd::Failed(failure));
+                Ok(CallToolResponse::Complete(result))
+            }
             Ok(CallToolResponse::Complete(result)) if modern_protocol && is_round(&result) => {
                 end_call(core, call, CallEnd::InputRequired(None));
                 Ok(CallToolResponse::Complete(result))

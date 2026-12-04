@@ -380,6 +380,21 @@ async fn a_result_labeled_as_a_round_is_a_round() {
 }
 
 #[tokio::test]
+async fn a_failed_result_labeled_as_a_round_is_a_failed_call() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    modern_call(&http, "mislabeled_error", json!({})).await;
+
+    let call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(property(&call, "$mcp_is_error"), &json!(true));
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    for never_sent in ["opaque-state", "$mcp_input_required"] {
+        assert!(!sent.contains(never_sent), "{}", never_sent);
+    }
+}
+
+#[tokio::test]
 async fn a_retry_that_fails_records_the_choice_on_the_failed_call() {
     let recorder = Recorder::new().await;
     let http = stateless(&recorder, TestServer::new());
