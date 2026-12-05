@@ -14,9 +14,19 @@
 //! events when the server or a queue worker stops. To identify logged-in
 //! users, add [`IdentifyUser`] to the `web` or `api` middleware group.
 //!
-//! This module follows Laravel Rust's beta: its API is made of Laravel Rust 0.1
-//! types, so a minor release of `posthog` may move it to a new Laravel Rust
-//! version, or change it, without a major release.
+//! This module follows Laravel Rust's beta: it builds with any Laravel Rust 0.x
+//! release from 0.1.4, and its API is made of Laravel Rust types, so a minor
+//! release of `posthog` may change it, or drop older 0.x releases, without a
+//! major release.
+//!
+//! Cargo resolves `posthog`'s Laravel Rust to the newest 0.x release, so an
+//! application on an older 0.x, such as 0.1, can end up with two copies of
+//! Laravel and fail to build, with `PostHogServiceProvider: ServiceProvider`
+//! not satisfied. Pin `posthog`'s copy to the application's release:
+//!
+//! ```text
+//! cargo update -p laravel-rust@0.2.0 --precise 0.1.6
+//! ```
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
@@ -285,8 +295,8 @@ impl ServiceProvider for PostHogServiceProvider {
         });
 
         // This tick only exists to flush when the server or worker stops.
-        // Laravel Rust 0.1 has no shutdown-only hook: a tick must have an
-        // interval, and `run_on_shutdown` runs it once more on exit. The
+        // Laravel Rust 0.1 and 0.2 have no shutdown-only hook: a tick must have
+        // an interval, and `run_on_shutdown` runs it once more on exit. The
         // 365-day interval keeps it from ever firing periodically, because a
         // forced flush retries failed batches before their backoff or
         // `Retry-After` allows. The client already sends queued events every
@@ -589,8 +599,8 @@ fn send_failure(client: &Client, error: &laravel::Error, boundary: Option<Captur
     }
 }
 
-/// The type of the error Laravel makes of a caught panic. Laravel Rust 0.1
-/// doesn't export its `Panic` error or the panic's location, and keeps a trace
+/// The type of the error Laravel makes of a caught panic. Laravel Rust 0.1 and
+/// 0.2 don't export their `Panic` error or the panic's location, and keep a trace
 /// only in debug mode, so a panic is recognized by this type name and matched
 /// to its recorded stack by its description (see [`describes`]). A Laravel
 /// release that changes either loses panics' stacks, which the integration
