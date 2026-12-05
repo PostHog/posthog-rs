@@ -13,8 +13,8 @@ repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 sed -i.bak \
-    -e '/^# Needs Rust 1\.99; see the `laravel` feature\. The feature follows Laravel Rust.s$/d' \
-    -e '/^# beta, so a minor release of `posthog` may move it to a new Laravel Rust version\.$/d' \
+    -e '/^# Needs Rust 1\.99; see the `laravel` feature\. Any 0\.x release, so a new Laravel$/d' \
+    -e '/^# Rust minor doesn.t wait for a `posthog` release\. 1\.0 needs a new range\.$/d' \
     -e '/^laravel-rust = /d' \
     -e '/^laravel = \[/d' \
     -e '/^laravel-opentelemetry = \[/d' \
