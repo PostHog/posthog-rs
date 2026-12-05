@@ -22,7 +22,10 @@
 //! Cargo resolves `posthog`'s Laravel Rust to the newest 0.x release, so an
 //! application on an older 0.x, such as 0.1, can end up with two copies of
 //! Laravel and fail to build, with `PostHogServiceProvider: ServiceProvider`
-//! not satisfied. Pin `posthog`'s copy to the application's release:
+//! not satisfied. Upgrade the application to the newest Laravel Rust 0.x where
+//! possible: newer releases carry fixes that older ones lack, such as 0.2.0's
+//! limits on JSON key and validation error sizes. Until then, pin `posthog`'s
+//! copy to the application's release:
 //!
 //! ```text
 //! cargo update -p laravel-rust@0.2.0 --precise 0.1.6

@@ -177,8 +177,10 @@ drop older 0.x releases, without a major release.
 
 Cargo resolves `posthog`'s Laravel Rust to the newest 0.x release. An application on
 an older 0.x, such as 0.1, can then end up with two copies of Laravel and fail to build
-with errors such as `PostHogServiceProvider: ServiceProvider` not satisfied. Pin
-`posthog`'s copy to the application's release:
+with errors such as `PostHogServiceProvider: ServiceProvider` not satisfied. Upgrade
+the application to the newest Laravel Rust 0.x where you can: newer releases carry
+fixes that older ones lack, such as 0.2.0's limits on JSON key and validation error
+sizes. Until you can upgrade, pin `posthog`'s copy to the application's release:
 
 ```bash
 cargo update -p laravel-rust@0.2.0 --precise 0.1.6
