@@ -93,8 +93,13 @@
 //! [`McpOptionsBuilder::capture_responses`] turn off `$mcp_parameters` and
 //! `$mcp_response`, and [`McpOptionsBuilder::capture_error_messages`] makes
 //! `$mcp_error_message` and the `$exception` value read `Tool <name> returned
-//! an error`. The error type and status are still sent. An option that is off
-//! skips the work of building its payload.
+//! an error`. The error type and `$mcp_is_error` are still sent. An option that
+//! is off leaves its payload out of the event.
+//!
+//! A panic inside a tool is covered only when it unwinds through the tool's own
+//! future. One in a task the tool starts with `spawn_blocking` or
+//! `tokio::spawn` reaches the process's panic hook with its raw text, whatever
+//! these options say.
 //!
 //! An `isError` result's content is part of `$mcp_response`, so turn responses
 //! off too to keep a failure's text out of the events.
