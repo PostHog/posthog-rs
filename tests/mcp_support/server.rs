@@ -225,6 +225,7 @@ fn next_round(tool: &str, responses: Option<&InputResponses>) -> Option<InputReq
                     "mode": "url",
                     "message": "Connect your account",
                     "url": "https://auth.example.com/start",
+                    "elicitationId": "el-1",
                 },
             });
             vec![("auth", request)]

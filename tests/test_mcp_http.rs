@@ -482,6 +482,27 @@ async fn a_legacy_clients_round_is_a_failed_call() {
 }
 
 #[tokio::test]
+async fn a_legacy_clients_result_labeled_as_a_round_is_a_failed_call() {
+    for version in [Some("2025-11-25"), None] {
+        let recorder = Recorder::new().await;
+        let http = stateless(&recorder, TestServer::new());
+        let headers: Vec<(&str, &str)> = version
+            .map(|version| ("mcp-protocol-version", version))
+            .into_iter()
+            .collect();
+
+        http.request("tools/call", call_params("mislabeled", json!({})), &headers)
+            .await;
+
+        assert!(recorder.named("$mcp_input_required").await.is_empty());
+        let call = recorder.sent_properties("$mcp_tool_call").await;
+        assert_eq!(call["$mcp_is_error"], true, "{:?}", version);
+        assert_eq!(call["$mcp_error_type"], "input_required", "{:?}", version);
+        assert!(call.get("$mcp_response").is_none(), "{:?}", version);
+    }
+}
+
+#[tokio::test]
 async fn a_stateful_session_groups_calls_by_its_id() {
     let recorder = Recorder::new().await;
     let http = HttpServer::stateful(instrumented(

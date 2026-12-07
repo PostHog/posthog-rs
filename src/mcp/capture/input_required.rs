@@ -252,14 +252,15 @@ mod tests {
             "confirm": form("Deploy?"),
             "connect": {
                 "method": "elicitation/create",
-                "params": { "mode": "url", "message": "Connect", "url": "https://a.test/start" },
+                "params": {
+                    "mode": "url",
+                    "message": "Connect",
+                    "url": "https://a.test/start",
+                    "elicitationId": "el-1",
+                },
             },
         });
-        let mut captured = captured(asked.clone());
-        // `rmcp` always sends one, empty when the server sets none.
-        let connect = captured["connect"]["params"].as_object_mut().unwrap();
-        connect.remove("elicitationId");
-        assert_eq!(captured, asked);
+        assert_eq!(captured(asked.clone()), asked);
     }
 
     #[test]
@@ -478,6 +479,7 @@ mod tests {
                     "mode": "url",
                     "message": "Connect your account",
                     "url": "https://svc:hunter2@auth.test/start?user=ada@example.com&token=abc123",
+                    "elicitationId": "el-1",
                 },
             },
             "form": {
@@ -573,6 +575,7 @@ mod tests {
                     "mode": "url",
                     "message": "Connect your account",
                     "url": "https://auth.example.com/start",
+                    "elicitationId": "el-1",
                 },
             },
             "confirm": form("Deploy?"),

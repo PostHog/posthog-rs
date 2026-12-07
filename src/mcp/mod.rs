@@ -116,8 +116,12 @@
 //! `requestState` is never read. With [`McpOptionsBuilder::capture_responses`]
 //! off, a question keeps only its `method` and `mode`.
 //!
-//! A client on an earlier revision cannot receive a round, so its call is a
-//! failed `$mcp_tool_call` with `$mcp_error_type: "input_required"`.
+//! A client on an earlier revision cannot receive a round, so
+//! [`McpAnalytics::instrument`] records its call as a failed `$mcp_tool_call`
+//! with `$mcp_error_type: "input_required"`. The manual API records what the
+//! caller says the client got: for such a client, end the call with
+//! [`StartedToolCall::fail`] and the error type `input_required`, not with
+//! [`StartedToolCall::input_required`].
 //!
 //! With the manual API, pass each request's `inputResponses` as received, and
 //! finish a round with [`StartedToolCall::input_required`]. A round is not a

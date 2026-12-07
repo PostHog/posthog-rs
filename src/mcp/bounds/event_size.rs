@@ -112,6 +112,11 @@ impl<'a> SizedProperties<'a> {
     /// when none of it must, dropped.
     fn reduce_or_drop(&mut self, key: &str) -> bool {
         if key == INPUT_REQUESTS {
+            // The client's answers give way before the server's questions.
+            self.edit(INPUT_RESPONSES, shorten_names);
+            if self.fits() {
+                return true;
+            }
             self.edit(key, keep_methods);
         }
         if BY_REQUEST.contains(&key) && !self.fits() {
@@ -215,14 +220,22 @@ fn keep_methods(requests: &mut Value) {
     }
 }
 
-/// Of the names this makes equal, the first is kept.
+/// A name this makes equal to an earlier one gets a number, so no entry is
+/// lost.
 fn shorten_names(by_request: &mut Value) {
     let Value::Object(entries) = by_request else {
         return;
     };
     for (name, value) in std::mem::take(entries) {
-        let name = truncate(&name, SHORT_REQUEST_NAME);
-        entries.entry(name).or_insert(value);
+        let mut short = truncate(&name, SHORT_REQUEST_NAME);
+        let mut number = 1;
+        while entries.contains_key(&short) {
+            number += 1;
+            let suffix = format!("~{number}");
+            let room = SHORT_REQUEST_NAME - suffix.len();
+            short = format!("{}{suffix}", truncate(&name, room));
+        }
+        entries.insert(short, value);
     }
 }
 
@@ -359,6 +372,51 @@ mod tests {
         assert_eq!(request["method"], method.as_str());
         let field = request["params"]["fields"][0].as_str().unwrap();
         assert_eq!(field.len(), SHRINK_CAPS[3]);
+    }
+
+    #[test]
+    fn shortened_names_that_become_equal_are_numbered() {
+        let name = |index: usize| format!("{}{index:03}", "\u{1}".repeat(253));
+        let requests: Map<String, Value> = (0..100)
+            .map(|index| (name(index), json!({ "method": "roots/list" })))
+            .collect();
+        let map = fitted_round(json!({ INPUT_REQUESTS: requests }));
+        let kept = map[INPUT_REQUESTS].as_object().expect("requests");
+        assert_eq!(kept.len(), 100);
+        assert!(kept
+            .keys()
+            .all(|key| key.chars().count() <= SHORT_REQUEST_NAME));
+    }
+
+    #[test]
+    fn a_clients_answers_give_way_before_the_servers_questions() {
+        let question = |region: &str| {
+            format!("confirm_the_deletion_of_the_production_database_cluster_in_region_{region}")
+        };
+        let answers: Map<String, Value> = (0..100)
+            .map(|index| {
+                let key = format!("{index:03}{}", "\u{1}".repeat(1_997));
+                (key, json!({ "action": "accept" }))
+            })
+            .collect();
+        let map = fitted_round(json!({
+            INPUT_REQUESTS: {
+                question("us_east_1"): { "method": "elicitation/create" },
+                question("eu_west_1"): { "method": "elicitation/create" },
+            },
+            INPUT_RESPONSES: answers,
+        }));
+        let kept = map[INPUT_REQUESTS].as_object().expect("requests");
+        assert!(
+            kept.contains_key(&question("us_east_1")),
+            "{:?}",
+            kept.keys()
+        );
+        assert!(
+            kept.contains_key(&question("eu_west_1")),
+            "{:?}",
+            kept.keys()
+        );
     }
 
     #[test]

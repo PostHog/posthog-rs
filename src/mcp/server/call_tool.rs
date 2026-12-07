@@ -98,8 +98,12 @@ impl<H: ServerHandler> Instrumented<H> {
                 end_call(core, call, CallEnd::Failed(failure));
                 Ok(CallToolResponse::Complete(result))
             }
-            Ok(CallToolResponse::Complete(result)) if modern_protocol && is_round(&result) => {
-                end_call(core, call, CallEnd::InputRequired(None));
+            Ok(CallToolResponse::Complete(result)) if is_round(&result) => {
+                let end = match modern_protocol {
+                    true => CallEnd::InputRequired(None),
+                    false => legacy_round_failure(),
+                };
+                end_call(core, call, end);
                 Ok(CallToolResponse::Complete(result))
             }
             Ok(CallToolResponse::Complete(result)) => Ok(CallToolResponse::Complete(
@@ -185,12 +189,15 @@ async fn release_when_cancelled<T, H>(
 /// without a final outcome.
 fn input_required_end(round: &InputRequiredResult, modern_protocol: bool) -> CallEnd<'_> {
     if !modern_protocol {
-        let failure = Failure::reported(LEGACY_INPUT_REQUIRED.to_string());
-        return CallEnd::Failed(
-            failure.with_explicit_type(Some(INPUT_REQUIRED_ERROR_TYPE.to_string())),
-        );
+        return legacy_round_failure();
     }
     CallEnd::InputRequired(round.input_requests.as_ref())
+}
+
+/// A legacy client cannot take a round, so the call ends there.
+fn legacy_round_failure() -> CallEnd<'static> {
+    let failure = Failure::reported(LEGACY_INPUT_REQUIRED.to_string());
+    CallEnd::Failed(failure.with_explicit_type(Some(INPUT_REQUIRED_ERROR_TYPE.to_string())))
 }
 
 /// `panic!` carries a `&str` or a `String`; anything else has no message.
