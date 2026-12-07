@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use rmcp::model::{InputRequests, InputResponses};
+use rmcp::model::{InputRequest, InputRequests, InputResponses};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -42,10 +42,10 @@ pub(crate) struct AskedInput {
 impl AskedInput {
     /// `None` for a round that carries only the server's state.
     pub(crate) fn of(requests: Option<&InputRequests>) -> Self {
-        let wire = requests.into_iter().flatten().map(|(key, request)| {
-            let request = serde_json::to_value(request).unwrap_or_default();
-            (key.as_str(), request)
-        });
+        let wire = requests
+            .into_iter()
+            .flatten()
+            .map(|(key, request)| (key.as_str(), wire_request(request)));
         Self::of_wire(wire)
     }
 
@@ -77,6 +77,17 @@ impl AskedInput {
             .for_each(before_the_payload_passes);
         bounded_values(&self.requests, TextPass::Captured, restore_finished_text)
     }
+}
+
+/// Only a question is read whole: any other request keeps only its method, so
+/// a long sampling prompt is never copied.
+fn wire_request(request: &InputRequest) -> Value {
+    let method = match request {
+        InputRequest::CreateMessage(request) => serde_json::to_value(request.method),
+        InputRequest::ListRoots(request) => serde_json::to_value(request.method),
+        _ => return serde_json::to_value(request).unwrap_or_default(),
+    };
+    json!({ METHOD: method.unwrap_or_default() })
 }
 
 /// Of the keys that redaction or cutting makes equal, the first one is kept.
