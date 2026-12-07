@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use rmcp::model::InputRequests;
+use rmcp::model::{InputRequests, InputResponses};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -172,19 +172,27 @@ fn restore_finished_text(captured: &mut Value, request: &Value) {
 pub(crate) struct InputChoices(Map<String, Value>);
 
 impl InputChoices {
-    pub(crate) fn of<'a>(responses: impl IntoIterator<Item = (&'a String, &'a Value)>) -> Self {
-        let sorted: BTreeMap<&String, &Value> = responses.into_iter().collect();
+    /// `rmcp`'s answers, already sorted by key, so only the first 100 are read.
+    pub(crate) fn of(responses: &InputResponses) -> Self {
+        Self::of_sorted(responses.iter())
+    }
+
+    fn of_sorted<'a>(sorted: impl Iterator<Item = (&'a String, &'a Value)>) -> Self {
         let mut choices = Map::new();
-        for (key, answer) in sorted.into_iter().take(MAX_INPUT_ENTRIES) {
+        for (key, answer) in sorted.take(MAX_INPUT_ENTRIES) {
             insert_first(&mut choices, key, choice(answer));
         }
         Self(choices)
     }
 
-    /// `None` for anything that is not an object of answers.
+    /// `None` for anything that is not an object of answers. A JSON object
+    /// keeps its insertion order when serde_json preserves it, so it is sorted.
     pub(crate) fn read(responses: impl Serialize) -> Option<Self> {
         match serde_json::to_value(responses) {
-            Ok(Value::Object(responses)) => Some(Self::of(&responses)),
+            Ok(Value::Object(responses)) => {
+                let sorted: BTreeMap<&String, &Value> = responses.iter().collect();
+                Some(Self::of_sorted(sorted.into_iter()))
+            }
             _ => None,
         }
     }
@@ -909,11 +917,12 @@ mod tests {
 
     #[test]
     fn at_most_a_hundred_choices_are_kept_in_key_order() {
-        let many: Map<String, Value> = (0..150)
+        let many: InputResponses = (0..150)
             .rev()
             .map(|index| (format!("key_{index:03}"), json!({ "action": "accept" })))
             .collect();
         let captured = InputChoices::of(&many).captured();
+        assert_eq!(InputChoices::read(&many).unwrap().captured(), captured);
         let keys: Vec<&String> = captured.as_object().unwrap().keys().collect();
         assert_eq!(keys.len(), MAX_INPUT_ENTRIES);
         assert_eq!(keys[0], "key_000");
