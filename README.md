@@ -148,6 +148,10 @@ properties and options fill only keys the event leaves unset, before the MCP
 `ToolCallRequest::event_option` win over context options, and the call's own
 option wins over the callback's.
 
+When a tool asks the user for input, MCP analytics sends `$mcp_input_required`
+with the question, and the answering call records only what the user chose. See
+"Tools that ask for more input" in the `posthog::mcp` docs.
+
 Spawned tasks and streaming response bodies do not inherit context. Pass a
 context clone and use `.scope(...)` explicitly for work that must retain it.
 Request completion, errors, panics, and cancellation remove the scoped context.

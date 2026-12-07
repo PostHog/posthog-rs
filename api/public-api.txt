@@ -206,6 +206,7 @@ impl posthog::mcp::ToolCallRequest
 pub fn posthog::mcp::ToolCallRequest::client_info(self, rmcp::model::Implementation) -> Self
 pub fn posthog::mcp::ToolCallRequest::event_option(self, impl core::convert::Into<alloc::string::String>, impl serde_core::ser::Serialize) -> core::result::Result<Self, posthog::Error>
 pub fn posthog::mcp::ToolCallRequest::http(self, http::request::Parts) -> Self
+pub fn posthog::mcp::ToolCallRequest::input_responses(self, impl serde_core::ser::Serialize) -> Self
 pub fn posthog::mcp::ToolCallRequest::meta(self, rmcp::model::JsonObject) -> Self
 pub fn posthog::mcp::ToolCallRequest::new(impl core::convert::Into<alloc::string::String>, core::option::Option<rmcp::model::JsonObject>) -> Self
 pub fn posthog::mcp::ToolCallRequest::protocol_version(self, impl core::convert::Into<alloc::string::String>) -> Self

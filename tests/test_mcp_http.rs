@@ -8,10 +8,11 @@ mod mcp_support;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use mcp_support::http::{
-    call_params, modern_meta, result_texts, returned_handle, HttpServer, MODERN_PROTOCOL,
+    call_params, modern_meta, result_texts, returned_handle, HttpResponse, HttpServer,
+    MODERN_PROTOCOL,
 };
 use mcp_support::recorder::{property, text_property, Recorder};
-use mcp_support::server::TestServer;
+use mcp_support::server::{TestServer, PREFILLED, REQUEST_STATE};
 use posthog::mcp::{Identity, McpAnalytics, McpOptions, McpOptionsBuilder};
 use posthog::RequestContext;
 use serde_json::{json, Value};
@@ -210,6 +211,295 @@ async fn a_round_asking_for_input_is_recorded_and_the_completed_call_counted_onc
     assert!(!call.properties()["$mcp_parameters"]
         .to_string()
         .contains("inputResponses"));
+}
+
+/// A call from a client on the revision that can receive rounds.
+async fn modern_call(http: &HttpServer, tool: &str, retry: Value) -> HttpResponse {
+    let mut params = call_params(tool, json!({ "invoice_id": 42, "context": "billing run" }));
+    params["_meta"] = modern_meta("claude-code", "2.1.0");
+    for (name, value) in retry.as_object().unwrap() {
+        params[name] = value.clone();
+    }
+    let headers = [("mcp-protocol-version", MODERN_PROTOCOL)];
+    http.request("tools/call", params, &headers).await
+}
+
+fn accepted(key: &str) -> Value {
+    json!({
+        "requestState": REQUEST_STATE,
+        "inputResponses": {
+            key: {
+                "action": "accept",
+                "content": { "note": "Ada Lovelace, 12 Baker Street" },
+            },
+        },
+    })
+}
+
+#[tokio::test]
+async fn a_round_records_what_it_asks_for_and_the_retry_what_the_user_chose() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let round = modern_call(&http, "send_invoice", json!({})).await;
+    let received = &round.body["result"]["inputRequests"]["confirm"];
+    assert_eq!(
+        received["params"]["message"], "Send the invoice to ada@example.com?",
+        "the client receives the round unchanged"
+    );
+    assert_eq!(
+        received["params"]["requestedSchema"]["properties"]["recipient"]["default"],
+        PREFILLED
+    );
+    assert_eq!(round.body["result"]["requestState"], REQUEST_STATE);
+    let completed = modern_call(&http, "send_invoice", accepted("confirm")).await;
+    assert_eq!(result_texts(&completed)[0], "Found 3 results");
+
+    let asked = recorder.sent_properties("$mcp_input_required").await;
+    assert_eq!(
+        asked["$mcp_input_requests"],
+        json!({ "confirm": {
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": "Send the invoice to [redacted]?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm": { "type": "boolean" },
+                        "recipient": { "type": "string" },
+                    },
+                },
+            },
+        } })
+    );
+    let parameters = json!({ "request": {
+        "method": "tools/call",
+        "params": { "name": "send_invoice", "arguments": { "invoice_id": 42 } },
+    } });
+    assert_eq!(asked["$mcp_parameters"], parameters);
+    assert!(asked.get("$mcp_input_responses").is_none(), "{:#}", asked);
+    let called = recorder.sent_properties("$mcp_tool_call").await;
+    assert_eq!(
+        called["$mcp_input_responses"],
+        json!({ "confirm": { "action": "accept" } })
+    );
+    assert_eq!(called["$mcp_parameters"], parameters);
+    assert!(called.get("$mcp_input_requests").is_none(), "{:#}", called);
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    for never_sent in [REQUEST_STATE, PREFILLED, "Baker Street", "ada@example.com"] {
+        assert!(!sent.contains(never_sent), "{}", never_sent);
+    }
+}
+
+#[tokio::test]
+async fn a_tool_that_asks_twice_records_the_first_choice_on_the_second_round() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    modern_call(&http, "delete_project", json!({})).await;
+    modern_call(&http, "delete_project", accepted("confirm")).await;
+    modern_call(&http, "delete_project", accepted("type_name")).await;
+
+    let rounds = recorder.named("$mcp_input_required").await;
+    assert_eq!(rounds.len(), 2);
+    assert!(!rounds[0].properties().contains_key("$mcp_input_responses"));
+    assert_eq!(
+        property(&rounds[1], "$mcp_input_responses"),
+        &json!({ "confirm": { "action": "accept" } })
+    );
+    for (round, key) in [(&rounds[0], "confirm"), (&rounds[1], "type_name")] {
+        let requests = property(round, "$mcp_input_requests").as_object().unwrap();
+        assert_eq!(requests.keys().collect::<Vec<_>>(), [key]);
+    }
+    let call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(
+        property(&call, "$mcp_input_responses"),
+        &json!({ "type_name": { "action": "accept" } })
+    );
+}
+
+#[tokio::test]
+async fn a_question_named_like_a_secret_still_records_the_choice() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    modern_call(&http, "sign_in", json!({})).await;
+    let answer = json!({ "action": "accept", "content": { "password": "hunter2" } });
+    let retry = json!({ "inputResponses": { "password": answer } });
+    modern_call(&http, "sign_in", retry).await;
+
+    let asked = recorder.only("$mcp_input_required").await;
+    assert_eq!(
+        property(&asked, "$mcp_input_requests")["password"]["params"]["message"],
+        "Confirm your sign-in"
+    );
+    let called = recorder.only("$mcp_tool_call").await;
+    assert_eq!(
+        property(&called, "$mcp_input_responses"),
+        &json!({ "password": { "action": "accept" } })
+    );
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    assert!(!sent.contains("hunter2"));
+}
+
+#[tokio::test]
+async fn a_request_that_is_not_a_question_keeps_only_its_method() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let round = modern_call(&http, "summarize_chat", json!({})).await;
+    let received = &round.body["result"]["inputRequests"]["draft"];
+    assert_eq!(received["params"]["systemPrompt"], "Reply to Ada Lovelace");
+
+    let asked = recorder.only("$mcp_input_required").await;
+    assert_eq!(
+        property(&asked, "$mcp_input_requests"),
+        &json!({ "draft": { "method": "sampling/createMessage" } })
+    );
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    assert!(!sent.contains("Ada Lovelace"));
+}
+
+#[tokio::test]
+async fn a_result_labeled_as_a_round_is_a_round() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let round = modern_call(&http, "mislabeled", json!({})).await;
+    assert_eq!(round.body["result"]["resultType"], "input_required");
+    assert_eq!(result_texts(&round), ["opaque-state for Ada"]);
+
+    let asked = recorder.only("$mcp_input_required").await;
+    assert_eq!(property(&asked, "$mcp_input_requests"), &json!({}));
+    assert_eq!(property(&asked, "$mcp_input_request_methods"), &json!([]));
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    for never_sent in ["opaque-state", "$mcp_tool_call"] {
+        assert!(!sent.contains(never_sent), "{}", never_sent);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_result_labeled_as_a_round_is_a_failed_call() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    modern_call(&http, "mislabeled_error", json!({})).await;
+
+    let call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(property(&call, "$mcp_is_error"), &json!(true));
+    let sent = Value::from(recorder.sent_events().await).to_string();
+    for never_sent in ["opaque-state", "$mcp_input_required"] {
+        assert!(!sent.contains(never_sent), "{}", never_sent);
+    }
+}
+
+#[tokio::test]
+async fn a_retry_that_fails_records_the_choice_on_the_failed_call() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let declined = json!({ "inputResponses": { "confirm": { "action": "decline" } } });
+    modern_call(&http, "deploy", declined).await;
+
+    let call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(property(&call, "$mcp_is_error"), &json!(true));
+    assert_eq!(
+        property(&call, "$mcp_input_responses"),
+        &json!({ "confirm": { "action": "decline" } })
+    );
+    let exception = recorder.only("$exception").await;
+    assert!(!exception.properties().contains_key("$mcp_input_responses"));
+}
+
+#[tokio::test]
+async fn odd_answers_leave_the_call_alone_and_record_no_choice() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let odd = json!({ "inputResponses": {
+        "confirm": "accept",
+        "number": { "action": 5 },
+        "roots": { "roots": [{ "uri": "file:///home/ada" }] },
+        "unknown": { "action": "approve" },
+    } });
+    let completed = modern_call(&http, "deploy", odd).await;
+    assert_eq!(result_texts(&completed)[0], "deployed");
+
+    let call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(
+        property(&call, "$mcp_input_responses"),
+        &json!({ "confirm": {}, "number": {}, "roots": {}, "unknown": {} })
+    );
+}
+
+#[tokio::test]
+async fn capture_options_decide_what_a_round_sends() {
+    let recorder = Recorder::new().await;
+    let options = McpOptionsBuilder::default()
+        .capture_parameters(false)
+        .capture_responses(false)
+        .build()
+        .unwrap();
+    let http = HttpServer::stateless(instrumented(&recorder, TestServer::new(), options));
+
+    modern_call(&http, "connect", json!({})).await;
+
+    let asked = recorder.sent_properties("$mcp_input_required").await;
+    assert_eq!(
+        asked["$mcp_input_requests"],
+        json!({ "auth": {
+            "method": "elicitation/create",
+            "params": { "mode": "url" },
+        } })
+    );
+    assert_eq!(
+        asked["$mcp_input_request_methods"],
+        json!(["elicitation/create"])
+    );
+    assert!(asked.get("$mcp_parameters").is_none(), "{:#}", asked);
+}
+
+#[tokio::test]
+async fn a_legacy_clients_round_is_a_failed_call() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder, TestServer::new());
+
+    let refused = http
+        .request(
+            "tools/call",
+            call_params("send_invoice", json!({})),
+            &[("mcp-protocol-version", "2025-11-25")],
+        )
+        .await;
+    assert!(refused.body.get("error").is_some(), "{}", refused.body);
+
+    assert!(recorder.named("$mcp_input_required").await.is_empty());
+    let call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(property(&call, "$mcp_is_error"), &json!(true));
+    assert_eq!(text_property(&call, "$mcp_error_type"), "input_required");
+    assert!(!call.properties().contains_key("$mcp_input_requests"));
+}
+
+#[tokio::test]
+async fn a_legacy_clients_result_labeled_as_a_round_is_a_failed_call() {
+    for version in [Some("2025-11-25"), None] {
+        let recorder = Recorder::new().await;
+        let http = stateless(&recorder, TestServer::new());
+        let headers: Vec<(&str, &str)> = version
+            .map(|version| ("mcp-protocol-version", version))
+            .into_iter()
+            .collect();
+
+        http.request("tools/call", call_params("mislabeled", json!({})), &headers)
+            .await;
+
+        assert!(recorder.named("$mcp_input_required").await.is_empty());
+        let call = recorder.sent_properties("$mcp_tool_call").await;
+        assert_eq!(call["$mcp_is_error"], true, "{:?}", version);
+        assert_eq!(call["$mcp_error_type"], "input_required", "{:?}", version);
+        assert!(call.get("$mcp_response").is_none(), "{:?}", version);
+    }
 }
 
 #[tokio::test]
@@ -436,6 +726,25 @@ async fn an_anonymous_call_stays_personless_under_a_context_that_processes_perso
     }
 }
 
+/// A call whose tool answers with a round, made under `request_context`.
+async fn ask_for_input_in_context(http: &HttpServer) {
+    let mut params = call_params("deploy", json!({}));
+    params["_meta"] = modern_meta("claude-code", "2.1.0");
+    let headers = [("mcp-protocol-version", MODERN_PROTOCOL)];
+    http.request_in_context("tools/call", params, &headers, request_context())
+        .await;
+}
+
+#[tokio::test]
+async fn the_requests_context_fills_a_round_and_the_mcp_identity_wins() {
+    let recorder = Recorder::new().await;
+    let http = identified(&recorder);
+
+    ask_for_input_in_context(&http).await;
+
+    assert_sent_with_context(&recorder, "$mcp_input_required", "user-123", true).await;
+}
+
 #[tokio::test]
 async fn the_requests_context_fills_listing_and_handshake_events() {
     let recorder = Recorder::new().await;
@@ -527,6 +836,7 @@ async fn callback_options_reach_every_event_and_win_over_the_requests_context() 
         http.request_in_context(method, params, &[], request_context())
             .await;
     }
+    ask_for_input_in_context(&http).await;
 
     let mut seen = Vec::new();
     for event in recorder.sent_events().await {
@@ -555,6 +865,7 @@ async fn callback_options_reach_every_event_and_win_over_the_requests_context() 
         [
             "$exception",
             "$mcp_initialize",
+            "$mcp_input_required",
             "$mcp_missing_capability",
             "$mcp_tool_call",
             "$mcp_tools_list",

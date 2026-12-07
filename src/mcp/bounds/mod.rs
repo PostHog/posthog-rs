@@ -6,5 +6,5 @@ mod payload;
 mod text;
 
 pub(crate) use event_size::fit_event_size;
-pub(crate) use payload::{bounded_entries, bounded_payload};
-pub(crate) use text::{bounded_non_empty, bounded_text, truncate};
+pub(crate) use payload::{bounded_entries, bounded_payload, bounded_values};
+pub(crate) use text::{bounded_non_empty, bounded_text, bounded_text_strict, truncate};
