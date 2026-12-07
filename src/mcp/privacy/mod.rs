@@ -16,6 +16,7 @@ mod urls;
 
 pub(crate) use binary::{is_binary, BINARY_PLACEHOLDER};
 pub(crate) use keys::is_credential_key;
+pub(crate) use pii::normalize_spaces;
 pub(crate) use unfinished::may_open_credential;
 
 /// Which redactions a captured string gets.

@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::mcp::bounds::{bounded_payload, bounded_text_strict, bounded_values};
 use crate::mcp::contract::limits::{MAX_INPUT_ENTRIES, MAX_NAME_LENGTH, MAX_TEXT_LENGTH};
-use crate::mcp::privacy::TextPass;
+use crate::mcp::privacy::{normalize_spaces, TextPass};
 
 const METHOD: &str = "method";
 const PARAMS: &str = "params";
@@ -149,7 +149,10 @@ fn drop_defaults(schema: &mut Value, names: bool) {
 fn redact_message(request: &mut Value) {
     match request.pointer_mut(MESSAGE_POINTER) {
         Some(Value::String(message)) => {
-            *message = bounded_text_strict(message, MAX_TEXT_LENGTH, TextPass::FreeText);
+            // The credential passes split words on ASCII spaces only, and the
+            // personal data pass, which runs after them, normalizes the rest.
+            let spaced = normalize_spaces(message);
+            *message = bounded_text_strict(&spaced, MAX_TEXT_LENGTH, TextPass::FreeText);
         }
         Some(other) => *other = bounded_payload(other, TextPass::FreeText),
         None => {}
@@ -383,6 +386,16 @@ mod tests {
             for leaked in ["user", "secret", "pw"] {
                 assert!(!message.contains(leaked), "{} left {}", url, leaked);
             }
+        }
+    }
+
+    #[test]
+    fn a_credential_after_a_unicode_space_is_redacted() {
+        for space in ["\u{a0}", "\u{202f}", "\u{3000}"] {
+            let message = format!("key{space}Zx9-Qw7_Lm3.Rt8+Yp2!Kd5 now");
+            let asked = captured(json!({ "confirm": form(&message) }));
+            let sent = asked["confirm"]["params"]["message"].as_str().unwrap();
+            assert_eq!(sent, "key [redacted] now", "{:?}", space);
         }
     }
 

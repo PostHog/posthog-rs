@@ -50,6 +50,11 @@ static PHONE_INTERNATIONAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"(^|[^{WORD}])({number})(?:$|[^{WORD}])")).expect("phone pattern")
 });
 
+/// Unicode spaces as ASCII spaces, which every pass splits words on.
+pub(crate) fn normalize_spaces(text: &str) -> String {
+    UNICODE_SPACE.replace_all(text, " ").into_owned()
+}
+
 pub(super) fn redact_pii(text: &str) -> String {
     let text = UNICODE_SPACE.replace_all(text, " ");
     let text = EMAIL.replace_all(&text, REDACTED);
