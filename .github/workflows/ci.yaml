@@ -375,8 +375,10 @@ jobs:
               && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
           # Guards the lower bound of the laravel-rust requirement. The version is fixed, so
           # a failure is real, unlike the newest job's. Keep it in step with the requirement.
+          # Downgrading re-resolves crates the lockfile doesn't pin, so it skips the cache too.
           - name: Unit test (laravel, oldest)
             cache-key: laravel-oldest
+            uncached: true
             command: >-
               cargo update --package laravel-rust --precise 0.1.4
               && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
@@ -394,7 +396,7 @@ jobs:
           rustup default stable
 
       - name: Cache cargo
-        if: matrix.unpinned != true
+        if: matrix.unpinned != true && matrix.uncached != true
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
