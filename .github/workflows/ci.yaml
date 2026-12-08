@@ -374,7 +374,7 @@ jobs:
               && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
               && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
           # Guards the lower bound of the laravel-rust requirement. The version is fixed, so
-          # a failure is real and blocks the pull request. Keep it in step with the requirement.
+          # a failure is real, unlike the newest job's. Keep it in step with the requirement.
           - name: Unit test (laravel, oldest)
             cache-key: laravel-oldest
             command: >-
