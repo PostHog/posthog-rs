@@ -97,9 +97,10 @@
 //! is off leaves its payload out of the event.
 //!
 //! A panic inside a tool is covered only when it unwinds through the tool's own
-//! future. One in a task the tool starts with `spawn_blocking` or
-//! `tokio::spawn` reaches the process's panic hook with its raw text, whatever
-//! these options say.
+//! future, in the call's [`RequestContext`](crate::RequestContext). One in a
+//! task the tool starts with `spawn_blocking` or `tokio::spawn`, or in a fresh
+//! `RequestContext::scope` the tool opens, reaches the process's panic hook
+//! with its raw text, whatever these options say.
 //!
 //! An `isError` result's content is part of `$mcp_response`, so turn responses
 //! off too to keep a failure's text out of the events.

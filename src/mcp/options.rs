@@ -106,7 +106,8 @@ pub struct McpOptions {
     /// `$exception` value (default: `true`). Without it both read `Tool
     /// <name> returned an error`; the error type and `$mcp_is_error` are still
     /// sent. A panic in a task the tool spawns with `spawn_blocking` or
-    /// `tokio::spawn` still reaches the panic hook with its raw text.
+    /// `tokio::spawn`, or inside a fresh `RequestContext::scope` it opens,
+    /// still reaches the panic hook with its raw text.
     pub(crate) capture_error_messages: bool,
     /// Modifies or drops each MCP event after redaction and size bounds.
     /// Dropping a `$mcp_tool_call` also drops its `$exception`. A panic drops
