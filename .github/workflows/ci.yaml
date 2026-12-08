@@ -363,14 +363,22 @@ jobs:
               cargo test --locked --features laravel-opentelemetry,laravel-testing --test test_laravel
               && cargo test --locked --features laravel-opentelemetry,laravel-testing --lib laravel::
               && cargo test --locked --features laravel --test test_laravel
-          # The laravel-rust requirement accepts every 0.1 beta, so test the newest one too.
+          # The laravel-rust requirement accepts several 0.x minors, so test the newest one too.
           # It builds unreviewed code, so it doesn't save a cache that other jobs restore,
-          # and an upstream beta release doesn't fail unrelated pull requests.
-          - name: Unit test (laravel, newest 0.1)
+          # and an upstream release doesn't fail unrelated pull requests.
+          - name: Unit test (laravel, newest)
             cache-key: laravel-newest
             unpinned: true
             command: >-
               cargo update --package laravel-rust
+              && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
+              && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
+          # Guards the lower bound of the laravel-rust requirement. The version is fixed, so
+          # a failure is real and blocks the pull request. Keep it in step with the requirement.
+          - name: Unit test (laravel, oldest)
+            cache-key: laravel-oldest
+            command: >-
+              cargo update --package laravel-rust --precise 0.1.4
               && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
               && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
           - name: E2E test

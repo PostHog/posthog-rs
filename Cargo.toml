@@ -50,9 +50,9 @@ jpeg-encoder = { version = "0.6.1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = [
     "std",
 ], optional = true }
-# Needs Rust 1.99; see the `laravel` feature. Any 0.x release, so a new Laravel
-# Rust minor doesn't wait for a `posthog` release. 1.0 needs a new range.
-laravel-rust = { version = ">=0.1.4, <1", default-features = false, optional = true }
+# Needs Rust 1.99; see the `laravel` feature. Accepts the Laravel Rust minors
+# that CI tests. A new minor needs a `posthog` release that widens this range.
+laravel-rust = { version = ">=0.1.4, <0.4", default-features = false, optional = true }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
 
 [dev-dependencies]
