@@ -86,6 +86,38 @@
 //! # Ok::<(), posthog::Error>(())
 //! ```
 //!
+//! # Turn off payload capture
+//!
+//! Each call's arguments, result and failure message are sent by default, after
+//! credential redaction. These payloads can still contain personal data, such
+//! as email addresses. [`McpOptionsBuilder::capture_parameters`] and
+//! [`McpOptionsBuilder::capture_responses`] turn off `$mcp_parameters` and
+//! `$mcp_response`, and [`McpOptionsBuilder::capture_error_messages`] makes
+//! `$mcp_error_message` and the `$exception` value read `Tool <name> returned
+//! an error`. The error type and `$mcp_is_error` are still sent. An option that
+//! is off leaves its payload out of the event.
+//!
+//! A panic inside a tool is covered only when it unwinds through the tool's own
+//! future, in the call's [`RequestContext`](crate::RequestContext). One in a
+//! task the tool starts with `spawn_blocking` or `tokio::spawn`, or in a fresh
+//! `RequestContext::scope` the tool opens, reaches the process's panic hook
+//! with its raw text, whatever these options say.
+//!
+//! An `isError` result's content is part of `$mcp_response`, so turn responses
+//! off too to keep a failure's text out of the events.
+//!
+//! ```
+//! use posthog::mcp::McpOptionsBuilder;
+//!
+//! let options = McpOptionsBuilder::default()
+//!     .capture_parameters(false)
+//!     .capture_responses(false)
+//!     .capture_error_messages(false)
+//!     .build()
+//!     .unwrap();
+//! # let _ = options;
+//! ```
+//!
 //! # Tools that ask for more input
 //!
 //! On the 2026-07-28 revision, a tool can answer a call with an

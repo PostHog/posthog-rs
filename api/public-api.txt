@@ -170,6 +170,7 @@ pub fn posthog::mcp::McpOptionsBuilder::required_feedback_field(&mut self, impl 
 pub fn posthog::mcp::McpOptionsBuilder::session_resolver<F>(&mut self, F) -> &mut Self where F: core::ops::function::Fn(&posthog::mcp::RequestInfo<'_>) -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync + 'static
 impl posthog::mcp::McpOptionsBuilder
 pub fn posthog::mcp::McpOptionsBuilder::build(&self) -> core::result::Result<posthog::mcp::McpOptions, posthog::mcp::McpOptionsBuilderError>
+pub fn posthog::mcp::McpOptionsBuilder::capture_error_messages(&mut self, bool) -> &mut Self
 pub fn posthog::mcp::McpOptionsBuilder::capture_model(&mut self, bool) -> &mut Self
 pub fn posthog::mcp::McpOptionsBuilder::capture_parameters(&mut self, bool) -> &mut Self
 pub fn posthog::mcp::McpOptionsBuilder::capture_responses(&mut self, bool) -> &mut Self
