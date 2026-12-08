@@ -89,7 +89,8 @@
 //! # Turn off payload capture
 //!
 //! Each call's arguments, result and failure message are sent by default, after
-//! redaction. [`McpOptionsBuilder::capture_parameters`] and
+//! credential redaction. These payloads can still contain personal data, such
+//! as email addresses. [`McpOptionsBuilder::capture_parameters`] and
 //! [`McpOptionsBuilder::capture_responses`] turn off `$mcp_parameters` and
 //! `$mcp_response`, and [`McpOptionsBuilder::capture_error_messages`] makes
 //! `$mcp_error_message` and the `$exception` value read `Tool <name> returned
