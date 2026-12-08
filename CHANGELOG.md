@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.19.0 — 2026-12-08
+
+### Minor changes
+
+- [bf998d9](https://github.com/posthog/posthog-rs/commit/bf998d9a7a7976b647e96f120413b5abf0f59f19) Add `McpOptionsBuilder::capture_error_messages` (default `true`) to the `mcp` feature: with it off, `$mcp_error_message` and the `$exception` value read `Tool <name> returned an error`, and the error type is still sent. The panic hook's `$exception` for a tool panic reads the same. — Thanks @lucasheriques!
+
 ## 1.18.0 — 2026-12-07
 
 ### Minor changes
