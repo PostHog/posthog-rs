@@ -22,7 +22,7 @@ jobs:
     name: Upgrade PostHog Package
     runs-on: ubuntu-latest
     env:
-      POSTHOG_MONOREPO: ${{ vars.POSTHOG_MONOREPO || 'PostHog/posthog' }}
+      POSTHOG_MONOREPO: ${{ secrets.POSTHOG_MONOREPO || 'PostHog/posthog' }}
 
     steps:
       - name: Get upgrader token
@@ -35,7 +35,7 @@ jobs:
       - name: Check out main repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ vars.POSTHOG_MONOREPO || 'PostHog/posthog' }}
+          repository: ${{ secrets.POSTHOG_MONOREPO || 'PostHog/posthog' }}
           token: ${{ steps.upgrader.outputs.token }}
 
       - name: Install Rust
@@ -132,7 +132,7 @@ jobs:
               "commitSha": "${{ github.sha }}",
               "jobStatus": "${{ job.status }}",
               "ref": "${{ github.ref }}",
-              "repository": "${{ vars.POSTHOG_MONOREPO || 'PostHog/posthog' }}",
+              "repository": "${{ secrets.POSTHOG_MONOREPO || 'PostHog/posthog' }}",
               "sdk": "posthog-rs",
               "jobName": "posthog-upgrade",
               "packageName": "${{ github.event.inputs.package_name }}",
