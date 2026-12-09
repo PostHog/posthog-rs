@@ -179,10 +179,11 @@ The `laravel` and `laravel-opentelemetry` features follow Laravel Rust's beta: t
 API is made of Laravel Rust types, so a minor release of `posthog` may change them, or
 drop older Laravel Rust releases, without a major release.
 
-Cargo resolves `posthog`'s Laravel Rust to the newest 0.x release, so a new Laravel
-Rust minor works without a `posthog` release. An application on an older 0.x, such
-as 0.1, can then end up with two copies of Laravel and fail to build with errors such
-as `PostHogServiceProvider: ServiceProvider` not satisfied. Upgrade the application to
+Cargo resolves `posthog`'s Laravel Rust to the newest 0.x release, so it picks up a
+new Laravel Rust minor without a `posthog` release, as long as that minor stays
+compatible. An application on an older 0.x, such as 0.1, can then end up with two
+copies of Laravel and fail to build with errors such as
+`PostHogServiceProvider: ServiceProvider` not satisfied. Upgrade the application to
 the newest Laravel Rust 0.x where you can: newer releases carry fixes that older ones
 lack, such as 0.2.0's limits on JSON key and validation error sizes. Until you can
 upgrade, pin `posthog`'s copy to the application's release. Name the copy by the
