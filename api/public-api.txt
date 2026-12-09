@@ -773,6 +773,7 @@ pub fn posthog::ClientOptionsBuilder::api_key(&mut self, alloc::string::String) 
 pub fn posthog::ClientOptionsBuilder::app_host<VALUE: core::convert::Into<alloc::string::String>>(&mut self, VALUE) -> &mut Self
 pub fn posthog::ClientOptionsBuilder::blocking_http_client(&mut self, reqwest::blocking::client::Client) -> &mut Self
 pub fn posthog::ClientOptionsBuilder::capture_ai_compression(&mut self, posthog::CaptureCompression) -> &mut Self
+pub fn posthog::ClientOptionsBuilder::capture_ai_max_event_bytes(&mut self, u64) -> &mut Self
 pub fn posthog::ClientOptionsBuilder::capture_ai_max_queue_size(&mut self, usize) -> &mut Self
 pub fn posthog::ClientOptionsBuilder::capture_compression(&mut self, posthog::CaptureCompression) -> &mut Self
 pub fn posthog::ClientOptionsBuilder::disable_geoip(&mut self, bool) -> &mut Self
@@ -959,7 +960,9 @@ pub fn posthog::Event::with_flags(&mut self, &posthog::FeatureFlagEvaluations) -
 #[non_exhaustive] pub struct posthog::EventResult
 pub posthog::EventResult::details: core::option::Option<alloc::string::String>
 pub posthog::EventResult::duplicates_dropped: core::option::Option<u32>
+pub posthog::EventResult::limit: core::option::Option<u64>
 pub posthog::EventResult::result: posthog::EventStatus
+pub posthog::EventResult::size: core::option::Option<u64>
 pub struct posthog::FeatureFlag
 pub posthog::FeatureFlag::active: bool
 pub posthog::FeatureFlag::filters: posthog::FeatureFlagFilters

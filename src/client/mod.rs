@@ -5,7 +5,7 @@ use crate::endpoints::{EndpointManager, DEFAULT_HOST};
 use crate::error_tracking::ErrorTrackingOptions;
 use crate::event::Event;
 use derive_builder::Builder;
-use tracing::error;
+use tracing::{error, warn};
 
 mod common;
 #[cfg(test)]
@@ -50,6 +50,7 @@ impl CaptureCompression {
     }
 }
 
+mod ai_cap;
 #[cfg(not(feature = "async-client"))]
 mod blocking;
 mod capture;
@@ -414,6 +415,20 @@ pub struct ClientOptions {
     #[builder(default = "1000")]
     pub(crate) capture_ai_max_queue_size: usize,
 
+    /// The largest `capture_ai*` event, as its serialized `properties` in
+    /// bytes, that you want to send with its content; 1 to 48,000,000. Larger
+    /// events are sent without their content. PostHog reports each project's
+    /// cap, and the SDK never goes above it: a value below the cap lowers the
+    /// limit, and a value above it is used only until PostHog reports the cap.
+    /// Unset (default) sends up to 12,000,000 bytes until PostHog reports a
+    /// cap. Serverless apps that start fresh on each invocation never hear the
+    /// cap, so set this to the cap PostHog granted the project.
+    #[builder(default, setter(strip_option))]
+    pub(crate) capture_ai_max_event_bytes: Option<u64>,
+
+    #[builder(setter(skip), default)]
+    ai_cap: Arc<ai_cap::LearnedAiCap>,
+
     /// Hooks to modify, filter, or sample events before they are sent.
     #[builder(default, setter(custom))]
     pub(crate) before_send: Vec<BeforeSendHook>,
@@ -464,6 +479,17 @@ impl ClientOptions {
         }
     }
 
+    /// The largest `properties` size, in bytes, of an AI event sent with its
+    /// content.
+    pub(crate) fn ai_event_limit(&self) -> u64 {
+        self.ai_cap.limit(self.capture_ai_max_event_bytes)
+    }
+
+    /// Takes the cap a capture response reported for the AI lane.
+    pub(crate) fn learn_ai_cap(&self, cap: u64) {
+        self.ai_cap.learn(cap, self.capture_ai_max_event_bytes);
+    }
+
     /// Get the endpoint manager
     pub(crate) fn endpoints(&self) -> &EndpointManager {
         &self.endpoint_manager
@@ -509,6 +535,20 @@ impl ClientOptions {
             }
             None => DEFAULT_HOST.to_string(),
         });
+        self.capture_ai_max_event_bytes = match self.capture_ai_max_event_bytes {
+            Some(0) => {
+                warn!("capture_ai_max_event_bytes is 0; treating it as unset");
+                None
+            }
+            Some(bytes) if bytes > ai_cap::MAX_AI_MAX_EVENT_BYTES => {
+                warn!(
+                    "capture_ai_max_event_bytes must be at most {}; using that instead of {bytes}",
+                    ai_cap::MAX_AI_MAX_EVENT_BYTES
+                );
+                Some(ai_cap::MAX_AI_MAX_EVENT_BYTES)
+            }
+            other => other,
+        };
         self.secret_key = trimmed(self.secret_key);
         self.app_host = trimmed(self.app_host);
         self.migrated_from = trimmed(self.migrated_from);
@@ -647,6 +687,28 @@ pub(crate) mod tests {
 
     use super::{redirect_policy, ClientOptions, ClientOptionsBuilder, MAX_REDIRECTS};
     use crate::endpoints::{EU_INGESTION_ENDPOINT, US_INGESTION_ENDPOINT};
+
+    #[test]
+    fn capture_ai_max_event_bytes_is_unset_at_zero_and_capped_at_the_ceiling() {
+        let option = |bytes: u64| {
+            ClientOptionsBuilder::default()
+                .api_key("phc_test".to_string())
+                .capture_ai_max_event_bytes(bytes)
+                .build()
+                .unwrap()
+        };
+        assert_eq!(option(0).capture_ai_max_event_bytes, None);
+        assert_eq!(option(0).ai_event_limit(), 12_000_000);
+        assert_eq!(option(1).capture_ai_max_event_bytes, Some(1));
+        assert_eq!(
+            option(48_000_000).capture_ai_max_event_bytes,
+            Some(48_000_000)
+        );
+        assert_eq!(
+            option(48_000_001).capture_ai_max_event_bytes,
+            Some(48_000_000)
+        );
+    }
 
     #[test]
     fn trims_whitespace_sensitive_options() {

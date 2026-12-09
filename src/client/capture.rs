@@ -8,6 +8,7 @@ use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use tracing::debug;
 use uuid::Uuid;
 
+use super::ai_cap::{cap_from_headers, is_learnable, remove_content};
 use super::retry::{capture_backoff_duration, is_retryable_status};
 // Re-exported so the capture loops in the client modules can reach them as
 // `capture::parse_retry_after` / `capture::Step`.
@@ -222,9 +223,6 @@ pub(crate) struct ImmediateLane {
     pub(crate) endpoint: Endpoint,
     /// `None`: everything goes in one request.
     pub(crate) batch_bytes_target: Option<usize>,
-    /// Ceiling on an event's serialized `properties`. A larger event is not
-    /// sent and gets a local `drop` verdict. `None`: no ceiling.
-    pub(crate) max_event_bytes: Option<usize>,
 }
 
 impl ImmediateLane {
@@ -232,7 +230,6 @@ impl ImmediateLane {
         Self {
             endpoint: Endpoint::Capture,
             batch_bytes_target: None,
-            max_event_bytes: None,
         }
     }
 
@@ -240,7 +237,6 @@ impl ImmediateLane {
         Self {
             endpoint: Endpoint::CaptureAi,
             batch_bytes_target: Some(super::transport::AI_BATCH_BYTES_TARGET),
-            max_event_bytes: Some(super::transport::AI_MAX_EVENT_BYTES),
         }
     }
 
@@ -257,29 +253,49 @@ impl ImmediateLane {
 /// the same code the backend uses when it refuses one.
 const AI_EVENT_TOO_BIG: &str = "ai_event_too_big";
 
-/// Measure each event, and keep only those within `max`. An event whose
-/// serialized `properties` are strictly larger than `max` gets a local `drop`
-/// verdict instead, as the backend would refuse it.
+/// Measure `event` against `limit` on its serialized `properties`. An event
+/// over it loses its content first. `Err` holds the `properties` size of an
+/// event that is still over without it.
+pub(crate) fn fit_to_limit(event: &mut CaptureEvent, limit: u64) -> Result<EventSize, usize> {
+    let mut size = measure_event(event);
+    if size.properties as u64 > limit && remove_content(event, Some(limit)) {
+        size = measure_event(event);
+    }
+    if size.properties as u64 > limit {
+        return Err(size.properties);
+    }
+    Ok(size)
+}
+
+/// Measure each event, and keep only those within `limit`. An event still over
+/// it gets a local `drop` verdict instead, as the backend would refuse it.
 fn measure_within_limit(
     events: Vec<CaptureEvent>,
-    max: Option<usize>,
+    limit: Option<u64>,
     local_results: &mut HashMap<Uuid, EventResult>,
 ) -> Vec<(CaptureEvent, usize)> {
     events
         .into_iter()
-        .filter_map(|event| {
-            let size = measure_event(&event);
-            if max.is_some_and(|max| size.properties > max) {
-                local_results.insert(
-                    event.uuid,
-                    EventResult {
-                        result: EventStatus::Drop,
-                        details: Some(AI_EVENT_TOO_BIG.to_string()),
-                        duplicates_dropped: None,
-                    },
-                );
-                return None;
-            }
+        .filter_map(|mut event| {
+            let size = match limit {
+                None => measure_event(&event),
+                Some(limit) => match fit_to_limit(&mut event, limit) {
+                    Ok(size) => size,
+                    Err(properties) => {
+                        local_results.insert(
+                            event.uuid,
+                            EventResult {
+                                result: EventStatus::Drop,
+                                details: Some(AI_EVENT_TOO_BIG.to_string()),
+                                duplicates_dropped: None,
+                                limit: Some(limit),
+                                size: Some(properties as u64),
+                            },
+                        );
+                        return None;
+                    }
+                },
+            };
             Some((event, size.total))
         })
         .collect()
@@ -291,8 +307,8 @@ fn measure_within_limit(
 /// survives filtering (an empty or fully `before_send`-dropped batch), so the
 /// caller returns a default summary without sending. The analytics lane always
 /// yields exactly one `Prepared`; the AI lane yields one per byte-sized chunk,
-/// in order. An event over the lane's `max_event_bytes` is not sent; its local
-/// `drop` verdict is in `local_results`.
+/// in order. An event over the lane's limit with no content to remove is not
+/// sent; its local `drop` verdict is in `local_results`.
 pub(crate) fn prepare_immediate(
     opts: &ClientOptions,
     lane: ImmediateLane,
@@ -324,18 +340,13 @@ pub(crate) fn prepare_immediate_at(
     let historical_migration = historical_migration.then_some(true);
     let url = opts.endpoints().build_url(lane.endpoint);
     let built = build_events_at(&events, now);
+    let limit = (lane.endpoint == Endpoint::CaptureAi).then(|| opts.ai_event_limit());
     let chunks = match lane.batch_bytes_target {
         Some(target) => chunk_by_bytes(
-            measure_within_limit(built, lane.max_event_bytes, &mut local_results),
+            measure_within_limit(built, limit, &mut local_results),
             target,
         ),
-        None if lane.max_event_bytes.is_none() => vec![built],
-        None => vec![
-            measure_within_limit(built, lane.max_event_bytes, &mut local_results)
-                .into_iter()
-                .map(|(event, _)| event)
-                .collect(),
-        ],
+        None => vec![built],
     };
     let requests = chunks
         .into_iter()
@@ -486,21 +497,24 @@ pub(crate) fn transport_error_step(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn after_response(
     opts: &ClientOptions,
+    endpoint: Endpoint,
     request_id: &Uuid,
     attempt: u32,
     status: u16,
-    retry_after: Option<Duration>,
+    headers: &HeaderMap,
     body: &str,
     pending: &mut Vec<CaptureEvent>,
     final_results: &mut HashMap<Uuid, EventResult>,
 ) -> Step {
     let is_final = attempt >= opts.max_capture_attempts;
+    learn_ai_cap(opts, endpoint, headers);
     response_step(
         opts,
+        endpoint,
         request_id,
         attempt,
         status,
-        retry_after,
+        parse_retry_after(headers),
         body,
         pending,
         final_results,
@@ -512,6 +526,7 @@ pub(crate) fn after_response(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn response_step<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
     opts: &ClientOptions,
+    endpoint: Endpoint,
     request_id: &Uuid,
     attempt: u32,
     status: u16,
@@ -521,6 +536,11 @@ pub(crate) fn response_step<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
     final_results: &mut HashMap<Uuid, EventResult>,
     is_final: bool,
 ) -> Step {
+    let ai_lane = endpoint == Endpoint::CaptureAi;
+    // A resend is owed only once, for the attempt that was just answered.
+    pending
+        .iter_mut()
+        .for_each(|event| event.as_mut().content_removed = false);
     // The backend sends exactly 200 today; accept the whole 2xx class so a
     // future 201/202 isn't misclassified as a connection error.
     if (200..=299).contains(&status) {
@@ -539,18 +559,41 @@ pub(crate) fn response_step<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
             );
         }
 
+        let resend = if ai_lane {
+            batch_resp
+                .results
+                .values()
+                .filter(|result| is_too_big(result))
+                .filter_map(|result| result.limit)
+                .for_each(|cap| opts.learn_ai_cap(cap));
+            take_size_refused(pending, &batch_resp.results, opts.ai_event_limit())
+        } else {
+            Vec::new()
+        };
         let next = process_batch_response(
             std::mem::take(pending),
             &batch_resp.results,
             final_results,
             is_final,
         );
+        let retrying = !next.is_empty();
         *pending = next;
+        pending.extend(resend);
 
-        if pending.is_empty() || is_final {
+        if pending.is_empty() {
             Step::Done
-        } else {
+        } else if retrying {
             Step::Backoff(capture_backoff_duration(opts, attempt, retry_after))
+        } else {
+            Step::Resend
+        }
+    } else if ai_lane && status == 413 && pending.len() == 1 {
+        // The edge proxy answers an oversize request with a bare 413, and a
+        // request of one event can only have been refused for that event.
+        if strip_for_resend(pending[0].as_mut(), None, opts.ai_event_limit()) {
+            Step::Resend
+        } else {
+            Step::Fail(terminal_response_error(status, body))
         }
     } else if is_retryable_status(status) {
         let error_desc = serde_json::from_str::<CaptureErrorResponse>(body)
@@ -576,6 +619,59 @@ pub(crate) fn response_step<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
     }
 }
 
+/// The cap a response from `endpoint` reports in its headers, taken for the AI
+/// lane. Runs for every status.
+pub(crate) fn learn_ai_cap(opts: &ClientOptions, endpoint: Endpoint, headers: &HeaderMap) {
+    if endpoint == Endpoint::CaptureAi {
+        if let Some(cap) = cap_from_headers(headers) {
+            opts.learn_ai_cap(cap);
+        }
+    }
+}
+
+/// Takes out of `pending` the events capture refused for their size that still
+/// have content, with the content removed. Each is sent again once: without its
+/// content it has nothing left to remove, so a second refusal is final.
+fn take_size_refused<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
+    pending: &mut Vec<T>,
+    results: &HashMap<Uuid, EventResult>,
+    limit: u64,
+) -> Vec<T> {
+    let mut resend = Vec::new();
+    let mut kept = Vec::with_capacity(pending.len());
+    for mut event in pending.drain(..) {
+        let refusal = results
+            .get(&event.as_ref().uuid)
+            .filter(|result| is_too_big(result));
+        if refusal.is_some_and(|result| strip_for_resend(event.as_mut(), result.limit, limit)) {
+            resend.push(event);
+        } else {
+            kept.push(event);
+        }
+    }
+    *pending = kept;
+    resend
+}
+
+/// Removes the content of an event capture refused for its size, and marks it
+/// as owed one resend. False when there is no content to remove, or the event
+/// is still over the limit without it: a second upload would be refused too.
+fn strip_for_resend(event: &mut CaptureEvent, verdict_limit: Option<u64>, limit: u64) -> bool {
+    let verdict_limit = verdict_limit.filter(|cap| is_learnable(*cap));
+    if !remove_content(event, verdict_limit) {
+        return false;
+    }
+    if json_len(&event.properties) as u64 > verdict_limit.unwrap_or(limit) {
+        return false;
+    }
+    event.content_removed = true;
+    true
+}
+
+fn is_too_big(result: &EventResult) -> bool {
+    result.result == EventStatus::Drop && result.details.as_deref() == Some(AI_EVENT_TOO_BIG)
+}
+
 /// Convert a terminal HTTP response into its status-specific SDK error. The
 /// fallback preserves the prior defensive behavior if a success status ever
 /// reaches a terminal branch.
@@ -598,6 +694,12 @@ mod tests {
     fn build_preprocessed(event: Event, defaults: &CaptureDefaults) -> CaptureEvent {
         let event = preprocess_capture_event(event, defaults, &[]).unwrap();
         build_event_at(&event, Utc::now())
+    }
+
+    fn retry_after_header(secs: u64) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from(secs));
+        headers
     }
 
     fn test_opts() -> ClientOptions {
@@ -963,6 +1065,7 @@ mod tests {
             options: Default::default(),
             properties: serde_json::json!({}),
             dropped_copies: 0,
+            content_removed: false,
         }
     }
 
@@ -971,6 +1074,8 @@ mod tests {
             result: status,
             details: details.map(String::from),
             duplicates_dropped: None,
+            limit: None,
+            size: None,
         }
     }
 
@@ -1207,10 +1312,11 @@ mod tests {
             .map(|_| {
                 ms(after_response(
                     &opts,
+                    Endpoint::Capture,
                     &rid,
                     1,
                     503,
-                    None,
+                    &HeaderMap::new(),
                     body,
                     &mut pending,
                     &mut final_results,
@@ -1280,10 +1386,11 @@ mod tests {
         let mut final_results = HashMap::new();
         let step = after_response(
             &opts,
+            Endpoint::Capture,
             &rid,
             1,
             200,
-            None,
+            &HeaderMap::new(),
             &body,
             &mut pending,
             &mut final_results,
@@ -1309,10 +1416,11 @@ mod tests {
         let mut final_results = HashMap::new();
         let step = after_response(
             &opts,
+            Endpoint::Capture,
             &rid,
             1,
             200,
-            None,
+            &HeaderMap::new(),
             &body,
             &mut pending,
             &mut final_results,
@@ -1332,10 +1440,11 @@ mod tests {
         let mut final_results = HashMap::new();
         let step = after_response(
             &opts,
+            Endpoint::Capture,
             &rid,
             1,
             503,
-            Some(Duration::from_secs(1)),
+            &retry_after_header(1),
             body,
             &mut pending,
             &mut final_results,
@@ -1352,10 +1461,11 @@ mod tests {
         let mut final_results = HashMap::new();
         let step = after_response(
             &opts,
+            Endpoint::Capture,
             &rid,
             3,
             503,
-            None,
+            &HeaderMap::new(),
             body,
             &mut pending,
             &mut final_results,
@@ -1378,10 +1488,11 @@ mod tests {
             let mut final_results = HashMap::new();
             let step = after_response(
                 &opts,
+                Endpoint::Capture,
                 &rid,
                 1,
                 status,
-                Some(Duration::from_secs(2)),
+                &retry_after_header(2),
                 "",
                 &mut pending,
                 &mut final_results,
@@ -1395,10 +1506,11 @@ mod tests {
 
             let step = after_response(
                 &opts,
+                Endpoint::Capture,
                 &rid,
                 3,
                 status,
-                None,
+                &HeaderMap::new(),
                 "",
                 &mut pending,
                 &mut final_results,
@@ -1420,10 +1532,11 @@ mod tests {
         let mut final_results = HashMap::new();
         let step = after_response(
             &opts,
+            Endpoint::Capture,
             &rid,
             1,
             402,
-            None,
+            &HeaderMap::new(),
             body,
             &mut pending,
             &mut final_results,
@@ -1447,10 +1560,11 @@ mod tests {
             let mut final_results = HashMap::new();
             let step = after_response(
                 &opts,
+                Endpoint::Capture,
                 &rid,
                 1,
                 status,
-                None,
+                &HeaderMap::new(),
                 "not json",
                 &mut pending,
                 &mut final_results,
@@ -1479,10 +1593,11 @@ mod tests {
             let mut final_results = HashMap::new();
             let step = after_response(
                 &opts,
+                Endpoint::Capture,
                 &rid,
                 1,
                 status,
-                None,
+                &HeaderMap::new(),
                 &body,
                 &mut pending,
                 &mut final_results,
@@ -1507,10 +1622,11 @@ mod tests {
         let mut final_results = HashMap::new();
         let step = after_response(
             &opts,
+            Endpoint::Capture,
             &rid,
             1,
             204,
-            None,
+            &HeaderMap::new(),
             "",
             &mut pending,
             &mut final_results,
@@ -1773,34 +1889,37 @@ mod tests {
     }
 
     #[test]
-    fn prepare_immediate_drops_events_over_the_lane_ceiling_locally() {
-        let mut builder = ClientOptionsBuilder::default();
-        builder.api_key("phc_test".to_string());
-        let opts = builder.build().unwrap();
+    fn prepare_immediate_drops_events_over_the_limit_locally() {
         let event = |blob: usize| {
             let mut e = Event::new("$ai_generation".to_string(), "user-1".to_string());
             e.insert_prop("blob", "x".repeat(blob)).unwrap();
             e
         };
-        let unlimited = ImmediateLane {
-            max_event_bytes: None,
-            ..ImmediateLane::ai()
-        };
-        let sent = prepare_immediate(&opts, unlimited, vec![event(64)], false);
-        let limit = measure_event(&sent.requests[0].pending[0]).properties;
+        let unlimited = ClientOptionsBuilder::default()
+            .api_key("phc_test".to_string())
+            .build()
+            .unwrap();
+        let sent = prepare_immediate(&unlimited, ImmediateLane::ai(), vec![event(64)], false);
+        let limit = measure_event(&sent.requests[0].pending[0]).properties as u64;
+        let opts = ClientOptionsBuilder::default()
+            .api_key("phc_test".to_string())
+            .capture_ai_max_event_bytes(limit)
+            .build()
+            .unwrap();
 
-        // An event exactly at the ceiling is sent; one byte over is a local drop.
-        // The analytics lane covers a ceiling without byte chunking.
+        // An event exactly at the limit is sent; one byte over is a local drop.
+        // The analytics lane never holds events to the AI limit.
         for lane in [ImmediateLane::ai(), ImmediateLane::analytics()] {
-            let lane = ImmediateLane {
-                max_event_bytes: Some(limit),
-                ..lane
-            };
             let (mut at_limit, mut over) = (event(64), event(65));
             let (at_limit_uuid, over_uuid) = (Uuid::now_v7(), Uuid::now_v7());
             at_limit.set_uuid(at_limit_uuid);
             over.set_uuid(over_uuid);
             let plan = prepare_immediate(&opts, lane, vec![at_limit, over], false);
+            if lane.endpoint != Endpoint::CaptureAi {
+                assert_eq!(plan.requests[0].submitted, 2);
+                assert!(plan.local_results.is_empty());
+                continue;
+            }
             assert_eq!(plan.requests.len(), 1, "{:?}", lane.endpoint);
             assert_eq!(plan.requests[0].submitted, 1);
             assert_eq!(plan.requests[0].pending[0].uuid, at_limit_uuid);
@@ -1808,16 +1927,37 @@ mod tests {
             let verdict = &plan.local_results[&over_uuid];
             assert_eq!(verdict.result, EventStatus::Drop);
             assert_eq!(verdict.details.as_deref(), Some("ai_event_too_big"));
+            assert_eq!(verdict.limit, Some(limit));
+            assert_eq!(verdict.size, Some(limit + 1));
         }
 
-        // Every event over the ceiling: no request, only local verdicts.
-        let lane = ImmediateLane {
-            max_event_bytes: Some(limit),
-            ..ImmediateLane::ai()
-        };
-        let plan = prepare_immediate(&opts, lane, vec![event(65), event(66)], false);
+        // Every event over the limit: no request, only local verdicts.
+        let plan = prepare_immediate(
+            &opts,
+            ImmediateLane::ai(),
+            vec![event(65), event(66)],
+            false,
+        );
         assert!(plan.requests.is_empty());
         assert_eq!(plan.local_results.len(), 2);
+    }
+
+    #[test]
+    fn prepare_immediate_sends_an_event_over_the_limit_without_its_content() {
+        let opts = ClientOptionsBuilder::default()
+            .api_key("phc_test".to_string())
+            .capture_ai_max_event_bytes(1_000u64)
+            .build()
+            .unwrap();
+        let mut event = Event::new("$ai_generation".to_string(), "user-1".to_string());
+        event.insert_prop("$ai_input", "x".repeat(2_000)).unwrap();
+        event.insert_prop("$ai_model", "gpt").unwrap();
+        let plan = prepare_immediate(&opts, ImmediateLane::ai(), vec![event], false);
+        assert!(plan.local_results.is_empty());
+        let properties = plan.requests[0].pending[0].properties.as_object().unwrap();
+        assert!(!properties.contains_key("$ai_input"));
+        assert_eq!(properties["$ai_model"], "gpt");
+        assert_eq!(properties["$ai_content_removal_reason"], "event_too_large");
     }
 
     #[test]

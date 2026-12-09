@@ -77,7 +77,8 @@ If you send events through your own reverse proxy, update it before you upgrade:
 - **Forward both routes.** Forward `/i/v1/analytics/events` and `/i/v1/ai/events` to PostHog.
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the batch fails.
 - **Keep PostHog credentials.** If the proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Also keep the exact `Bearer <key>` of an older key without a prefix, such as a project token or personal API key.
-- **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch.
+- **Accept request bodies of at least 52,800,000 bytes on `/i/v1/ai/events`.** That is 48,000,000 bytes of properties plus the rest of the event and the request, capture's own AI body limit. AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch, except for a request of one AI event, which the SDK sends again without its content.
+- **Pass through the `PostHog-Max-Event-Bytes` response header.** The SDK reads the project's AI event cap from it.
 - **Pass the capture response through.** Return PostHog's status code, `Retry-After` header, and response body unchanged. `Retry-After` sets the minimum wait before the SDK resends events, up to a cap (see [Check retries](#check-retries)). A proxy that answers the capture path with its own `200` fails the batch.
 
 PostHog's managed reverse proxy already does this. See the [proxy guides](https://posthog.com/docs/advanced/proxy).
@@ -251,8 +252,9 @@ That includes the `process_person_profile` option that `Event::new_anon` sets to
 - **Where the drop is reported.** That verdict reaches an `on_error` hook, where `CaptureFailure::endpoint_kind()` says which lane, or the returned `CaptureSummary` for the immediate variants.
 - **The `$ai_` prefix.** PostHog owns the `$ai_` prefix, so don't use it for your own events.
 - **Flush and shutdown.** `flush` and `shutdown` drain both lanes.
-- **Events over 8 MiB.** The SDK drops an event over the backend's 8 MiB per-event limit locally, on the background lane and in the immediate variants. On the background lane, that drop logs a warning with the event name and size, and it doesn't reach `on_error`. The immediate variants return that drop in the `CaptureSummary` with the detail `ai_event_too_big`.
-- **Events over the request limit.** An event too large for the AI endpoint's request size limit gets HTTP `413` instead. `capture_ai_batch_immediate` returns `Error::BadRequest` and doesn't send the rest of the batch.
+- **Events over the size limit.** PostHog accepts an AI event up to a per-project cap on its serialized `properties`, 12,000,000 bytes unless your project has a higher one. The SDK learns the cap from the `PostHog-Max-Event-Bytes` header on PostHog's responses and applies it, on the background lane and in the immediate variants. It sends an event over the limit without its content properties (`$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state`, `$ai_tools`), sets `$ai_content_removal_reason` to `event_too_large` and `$ai_event_bytes_before_removal` to its size, and logs a warning with the event name and sizes. It does the same once when PostHog refuses an AI event for its size, whether the verdict is `ai_event_too_big` or the request is refused with HTTP `413`, and the resend is never reported as a failure.
+- **Events still too big.** An event over the limit without content, or refused again after its content was removed, is a drop. On the background lane that drop doesn't reach `on_error` when the SDK made it locally. The immediate variants return it in the `CaptureSummary` with the detail `ai_event_too_big`.
+- **Events over the request limit.** HTTP `413` is the edge proxy's refusal of a request that is too large. For a request holding one AI event, the SDK sends the event again once without its content, like an `ai_event_too_big` verdict. `capture_ai_batch_immediate` returns `Error::BadRequest` and doesn't send the rest of the batch only for a `413` on a request of several events, or for a single event with no content to remove.
 
 The AI lane has its own options:
 
@@ -260,8 +262,11 @@ The AI lane has its own options:
 | --- | --- |
 | `capture_ai_compression` | Unset |
 | `capture_ai_max_queue_size` | 1000 |
+| `capture_ai_max_event_bytes` | Unset |
 
 An unset `capture_ai_compression` sends AI bodies uncompressed. Set `CaptureCompression::Zstd`, the best fit for large JSON.
+
+`capture_ai_max_event_bytes` (1 to 48,000,000) is the largest AI event you want to send with its content. A value below your project's cap lowers the limit. A value above it is used until PostHog reports the cap, and the SDK then warns once and uses the cap. Short-lived processes never receive a response before their first event, so a project with a raised cap sets it here.
 
 ### Check event IDs
 

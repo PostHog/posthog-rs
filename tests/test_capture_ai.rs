@@ -4,7 +4,7 @@
 //! The lane is asserted from the outside only: which path each method hits,
 //! that `capture_ai_compression` (not `capture_compression`) governs AI bodies
 //! and they are raw by default, that `flush`/`shutdown`/`Drop` drain both lanes, that the lane is
-//! never started unless used, that the real 8 MiB ceiling and 5 MiB batch
+//! never started unless used, that the default 12,000,000 byte limit and 5 MiB batch
 //! target apply, and that the backend's per-event verdicts reach `on_error`
 //! and the immediate-call summaries with their detail strings intact. The SDK
 //! never tests the event name; the backend does.
@@ -22,6 +22,7 @@ use uuid::Uuid;
 const AI_PATH: &str = "/i/v1/ai/events";
 const ANALYTICS_PATH: &str = "/i/v1/analytics/events";
 const MIB: usize = 1024 * 1024;
+const MB: usize = 1_000_000;
 
 /// A recorded `on_error` capture failure: the lane endpoint plus the
 /// `(uuid, details)` pairs of every `drop` verdict.
@@ -119,10 +120,11 @@ fn ai_event_with_uuid(name: &str, uuid: Uuid) -> Event {
     event
 }
 
-/// An AI event whose `$ai_output` property is `bytes` characters long.
+/// An AI event whose `blob` property, which is not content, is `bytes`
+/// characters long.
 fn sized_ai_event(bytes: usize) -> Event {
     let mut event = ai_event("$ai_generation");
-    event.insert_prop("$ai_output", "x".repeat(bytes)).unwrap();
+    event.insert_prop("blob", "x".repeat(bytes)).unwrap();
     event
 }
 
@@ -140,11 +142,12 @@ fn three_two_mib_events() -> (Vec<Uuid>, Vec<Event>) {
     (uuids, events)
 }
 
-/// One AI event over the 8 MiB `properties` ceiling and one normal AI event,
+/// One AI event over the 12,000,000 byte `properties` limit, with nothing to
+/// remove, and one normal AI event,
 /// as `(oversize uuid, normal uuid, batch)`.
 fn oversize_and_normal_events() -> (Uuid, Uuid, Vec<Event>) {
     let (too_big, normal) = (Uuid::now_v7(), Uuid::now_v7());
-    let mut oversize = sized_ai_event(8 * MIB + 1);
+    let mut oversize = sized_ai_event(12 * MB + 1);
     oversize.set_uuid(too_big);
     let events = vec![oversize, ai_event_with_uuid("$ai_generation", normal)];
     (too_big, normal, events)
@@ -314,11 +317,11 @@ mod async_client {
     }
 
     #[tokio::test]
-    async fn background_lane_drops_events_over_eight_mib_locally() {
+    async fn background_lane_drops_events_over_the_default_limit_locally() {
         let server = MockServer::start();
         let ai = ok_mock(&server, AI_PATH);
         let client = client(&mut options(server.base_url())).await;
-        client.capture_ai(sized_ai_event(8 * MIB + 1));
+        client.capture_ai(sized_ai_event(12 * MB + 1));
         client.flush().await;
         ai.assert_calls(0);
         client.capture_ai(sized_ai_event(MIB));
@@ -522,11 +525,11 @@ mod blocking {
     }
 
     #[test]
-    fn background_lane_drops_events_over_eight_mib_locally() {
+    fn background_lane_drops_events_over_the_default_limit_locally() {
         let server = MockServer::start();
         let ai = ok_mock(&server, AI_PATH);
         let client = client(&mut options(server.base_url()));
-        client.capture_ai(sized_ai_event(8 * MIB + 1));
+        client.capture_ai(sized_ai_event(12 * MB + 1));
         client.flush();
         ai.assert_calls(0);
         client.capture_ai(sized_ai_event(MIB));

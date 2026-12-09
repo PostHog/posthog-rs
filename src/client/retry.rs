@@ -17,6 +17,9 @@ use crate::error::Error;
 pub(crate) enum Step {
     Done,
     Backoff(Duration),
+    /// Send the pending events again at once: capture refused them for their
+    /// size and the SDK removed their content.
+    Resend,
     Fail(Error),
 }
 

@@ -81,7 +81,8 @@ If you send events through your own reverse proxy, update it before you upgrade:
 - **Forward both routes.** Forward `/i/v1/analytics/events` and `/i/v1/ai/events` to PostHog.
 - **Pass the headers through unchanged.** Pass `Authorization`, every `PostHog-*` header, `Content-Type`, `Content-Encoding`, and `User-Agent`. `Authorization` holds the project token, sent as `Bearer <token>`. PostHog answers `401` without `Authorization` and `400` without the others, and the batch fails.
 - **Keep PostHog credentials.** If the proxy strips other credentials, keep `Authorization` values that start with `Bearer phc_`, `Bearer phs_`, or `Bearer phx_`. Also keep the exact `Bearer <key>` of an older key without a prefix, such as a project token or personal API key.
-- **Accept request bodies up to 20 MB.** AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch.
+- **Accept request bodies of at least 52,800,000 bytes on `/i/v1/ai/events`.** That is 48,000,000 bytes of properties plus the rest of the event and the request, capture's own AI body limit. AI requests are often larger than 1 MB, the default limit in nginx and ingress-nginx. A `413` from the proxy fails the batch, except for a request of one AI event, which the SDK sends again without its content.
+- **Pass through the `PostHog-Max-Event-Bytes` response header.** The SDK reads the project's AI event cap from it.
 - **Pass the capture response through.** Return PostHog's status code, `Retry-After` header, and response body unchanged. `Retry-After` sets the minimum wait before the SDK resends events, up to a cap (see [Check retries](#check-retries)). A proxy that answers the capture path with its own `200` fails the batch.
 
 PostHog's managed reverse proxy already does this. See the [proxy guides](https://posthog.com/docs/advanced/proxy).

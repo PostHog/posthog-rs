@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use tracing::warn;
 
-use super::capture::{build_event_at, chunk_by_bytes, measure_event, measure_total};
+use super::capture::{build_event_at, chunk_by_bytes, fit_to_limit, measure_total};
 use super::common::{apply_on_error_hooks, preprocess_capture_event};
 use super::{CaptureCompression, CaptureFailure, ClientOptions, PostHogError};
 use crate::capture_event::{duplicates_dropped, wire_timestamp, CaptureEvent};
@@ -261,15 +261,10 @@ pub(crate) const ANALYTICS_BATCH_BYTES_TARGET: usize = 5 * 1024 * 1024;
 
 /// Soft byte target for one AI batch body. The capture-ai deployment caps a
 /// compressed request body at 20 MiB; with the guarded check-before-append rule
-/// the worst-case body is `max(target, largest event)` = 8 MiB, a 2.5x margin.
-/// Same value posthog-python and posthog-node use.
+/// the worst-case body is `max(target, largest event)`, which the AI event
+/// limit keeps near 12 MB unless the project's cap is higher. Same value posthog-python and
+/// posthog-node use.
 pub(crate) const AI_BATCH_BYTES_TARGET: usize = 5 * 1024 * 1024;
-
-/// Per-event ceiling on the serialized `properties` object of an AI event,
-/// mirroring the backend's `AI_MAX_EVENT_BYTES` (strictly greater is refused
-/// with `ai_event_too_big`). Events over it are dropped locally so a doomed
-/// multi-MB upload is never attempted.
-pub(crate) const AI_MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Everything that differs between the analytics and AI transport lanes. One
 /// worker/pipeline implementation serves both; a lane is chosen by the public
@@ -286,9 +281,6 @@ pub(crate) struct LaneConfig {
     /// `false`: buffer the caller's events, then build, measure and split them
     /// when the batch is sent (`before_send` runs at send time).
     pub(crate) build_on_admit: bool,
-    /// `Some`: drop an event locally when its serialized `properties` exceed
-    /// this many bytes. `None`: no local ceiling.
-    pub(crate) max_event_bytes: Option<usize>,
 }
 
 impl LaneConfig {
@@ -301,7 +293,6 @@ impl LaneConfig {
             thread_name: WORKER_THREAD_NAME,
             batch_bytes_target: Some(ANALYTICS_BATCH_BYTES_TARGET),
             build_on_admit: false,
-            max_event_bytes: None,
         }
     }
 
@@ -311,7 +302,6 @@ impl LaneConfig {
             thread_name: AI_WORKER_THREAD_NAME,
             batch_bytes_target: Some(AI_BATCH_BYTES_TARGET),
             build_on_admit: true,
-            max_event_bytes: Some(AI_MAX_EVENT_BYTES),
         }
     }
 
@@ -1174,6 +1164,7 @@ fn send_buffer(
                 if events.is_empty() {
                     *bytes = 0;
                 }
+                let chunk = pipeline.refit(chunk);
                 pipeline.send_prepared(chunk, false, deadline);
             }
         }
@@ -1366,28 +1357,57 @@ impl Pipeline {
         self.build_measured(&event)
     }
 
-    /// Build the wire event and measure it, enforcing the lane's per-event
-    /// `properties` ceiling. The event is already preprocessed. An oversize
-    /// event is dropped here with one log line naming only the event and its
-    /// size: AI payloads may hold unredacted prompts or media that must never
-    /// reach the logs. This is a local drop, so `on_error` does not fire (the
-    /// backend would have refused it with `ai_event_too_big` anyway).
+    /// Build the wire event and measure it, holding it to the lane's limit on
+    /// `properties`. The event is already preprocessed. One over the limit
+    /// loses its content; one still over is dropped here with one log line
+    /// naming only the event and its size: AI payloads may hold unredacted
+    /// prompts or media that must never reach the logs. This is a local drop,
+    /// so `on_error` does not fire (the backend would have refused it with
+    /// `ai_event_too_big` anyway).
     fn build_measured(&self, event: &Event) -> Option<(CaptureEvent, usize)> {
-        let wire = build_event_at(event, self.clock.now_utc());
-        let Some(max) = self.lane.max_event_bytes else {
+        let mut wire = build_event_at(event, self.clock.now_utc());
+        if self.lane.endpoint != Endpoint::CaptureAi {
             let total = measure_total(&wire);
             return Some((wire, total));
-        };
-        let size = measure_event(&wire);
-        if size.properties > max {
-            warn!(
-                "posthog-rs: dropping event {:?} for {}: properties are {} bytes, over the {} byte limit",
-                wire.event, self.lane.endpoint, size.properties, max
-            );
-            dec_len(&self.len, 1);
-            return None;
         }
-        Some((wire, size.total))
+        let limit = self.options.ai_event_limit();
+        match fit_to_limit(&mut wire, limit) {
+            Ok(size) => Some((wire, size.total)),
+            Err(properties) => {
+                self.warn_dropped_for_size(&wire, properties, limit);
+                dec_len(&self.len, 1);
+                None
+            }
+        }
+    }
+
+    fn warn_dropped_for_size(&self, wire: &CaptureEvent, properties: usize, limit: u64) {
+        warn!(
+            "posthog-rs: dropping event {:?} for {}: properties are {properties} bytes, over the {limit} byte limit",
+            wire.event, self.lane.endpoint
+        );
+    }
+
+    /// Holds already-built events to the lane's limit again, for a cap capture
+    /// reported after they were buffered.
+    fn refit(&self, events: Vec<CaptureEvent>) -> Vec<CaptureEvent> {
+        if self.lane.endpoint != Endpoint::CaptureAi {
+            return events;
+        }
+        let limit = self.options.ai_event_limit();
+        let count = events.len();
+        let fitted: Vec<CaptureEvent> = events
+            .into_iter()
+            .filter_map(|mut event| match fit_to_limit(&mut event, limit) {
+                Ok(_) => Some(event),
+                Err(properties) => {
+                    self.warn_dropped_for_size(&event, properties, limit);
+                    None
+                }
+            })
+            .collect();
+        dec_len(&self.len, count - fitted.len());
+        fitted
     }
 
     fn attempt(&mut self, mut batch: RetryBatch, deadline: Option<Instant>) {
@@ -1444,14 +1464,15 @@ impl Pipeline {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 http_status = Some(status);
-                let retry_after = capture::parse_retry_after(resp.headers());
+                let headers = resp.headers().clone();
                 let text = resp.text().unwrap_or_else(|_| "Unknown error".to_string());
                 let step = capture::after_response(
                     &self.options,
+                    self.lane.endpoint,
                     &batch.request_id,
                     batch.attempt,
                     status,
-                    retry_after,
+                    &headers,
                     &text,
                     &mut batch.pending,
                     &mut batch.final_results,
@@ -1519,14 +1540,31 @@ impl Pipeline {
                 }
                 dec_len(&self.len, batch.pending.len());
             }
+            Step::Resend => {
+                batch.attempt += 1;
+                self.attempt(batch, deadline);
+            }
             Step::Backoff(delay) => {
                 if deadline.is_some() {
-                    warn!(
-                        "posthog-rs: dropping {} undelivered event(s) for {} on shutdown",
-                        batch.pending.len(),
-                        self.lane.endpoint
-                    );
-                    dec_len(&self.len, batch.pending.len());
+                    // A stripped resend is owed one more attempt, whatever else
+                    // the batch holds.
+                    let (resend, undelivered): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut batch.pending)
+                            .into_iter()
+                            .partition(|event| event.content_removed);
+                    if !undelivered.is_empty() {
+                        warn!(
+                            "posthog-rs: dropping {} undelivered event(s) for {} on shutdown",
+                            undelivered.len(),
+                            self.lane.endpoint
+                        );
+                        dec_len(&self.len, undelivered.len());
+                    }
+                    if !resend.is_empty() {
+                        batch.pending = resend;
+                        batch.attempt += 1;
+                        self.attempt(batch, deadline);
+                    }
                 } else {
                     batch.attempt += 1;
                     batch.next_at = self.clock.now() + delay;
@@ -2497,6 +2535,8 @@ mod tests {
             result,
             details: None,
             duplicates_dropped: None,
+            limit: None,
+            size: None,
         };
         let results = HashMap::from([
             (Uuid::now_v7(), mk(EventStatus::Ok)),
@@ -2781,7 +2821,7 @@ mod tests {
             let opts = builder.build().unwrap();
             let event =
                 preprocess_capture_event(event.clone(), &opts.capture_defaults(), &[]).unwrap();
-            measure_event(&build_event_at(&event, Utc::now())).total
+            crate::client::capture::measure_event(&build_event_at(&event, Utc::now())).total
         }
 
         fn worker_thread_name(handle: &TransportHandle) -> Option<String> {
@@ -2798,13 +2838,11 @@ mod tests {
             let ai = LaneConfig::ai();
             assert_eq!(ai.endpoint, Endpoint::CaptureAi);
             assert_eq!(ai.batch_bytes_target, Some(5 * 1024 * 1024));
-            assert_eq!(ai.max_event_bytes, Some(8 * 1024 * 1024));
             assert!(ai.build_on_admit);
             let analytics = LaneConfig::analytics();
             assert_eq!(analytics.endpoint, Endpoint::Capture);
             assert_eq!(analytics.batch_bytes_target, Some(5 * 1024 * 1024));
             assert!(!analytics.build_on_admit);
-            assert_eq!(analytics.max_event_bytes, None);
 
             // Each lane reads its own option; defaults are raw bodies, 10000 and
             // 1000 queue slots.
@@ -3014,7 +3052,6 @@ mod tests {
             let small_size = wire_total(&sized_event("small", 100), &mut builder);
             let lane = LaneConfig {
                 batch_bytes_target: Some(2 * small_size + small_size / 2),
-                max_event_bytes: None,
                 ..plain_ai()
             };
             let handle = spawn(&mut builder, lane);
@@ -3062,14 +3099,11 @@ mod tests {
             let hook_calls = Arc::new(AtomicUsize::new(0));
             let counter = hook_calls.clone();
             let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1024u64);
             builder.on_error(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             });
-            let lane = LaneConfig {
-                max_event_bytes: Some(1024),
-                ..plain_ai()
-            };
-            let handle = spawn(&mut builder, lane);
+            let handle = spawn(&mut builder, plain_ai());
             handle.enqueue(sized_event("$ai_generation", 2048));
             handle.flush_blocking();
             mock.assert_calls(0);
@@ -3088,15 +3122,12 @@ mod tests {
             let server = MockServer::start();
             let mock = path_mock(&server, CAPTURE_AI_PATH);
             let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1024u64);
             builder.before_send(|mut event| {
                 event.remove_prop("blob");
                 Some(event)
             });
-            let lane = LaneConfig {
-                max_event_bytes: Some(1024),
-                ..plain_ai()
-            };
-            let handle = spawn(&mut builder, lane);
+            let handle = spawn(&mut builder, plain_ai());
             handle.enqueue(sized_event("$ai_generation", 4096));
             handle.flush_blocking();
             mock.assert_calls(1);
@@ -3104,17 +3135,12 @@ mod tests {
 
             // The hook grows an event past the ceiling: it is dropped.
             let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1024u64);
             builder.before_send(|mut event| {
                 event.insert_prop("padding", "y".repeat(4096)).unwrap();
                 Some(event)
             });
-            let handle = spawn(
-                &mut builder,
-                LaneConfig {
-                    max_event_bytes: Some(1024),
-                    ..plain_ai()
-                },
-            );
+            let handle = spawn(&mut builder, plain_ai());
             handle.enqueue(Event::new("$ai_generation", "user-1"));
             handle.flush_blocking();
             mock.assert_calls(1);

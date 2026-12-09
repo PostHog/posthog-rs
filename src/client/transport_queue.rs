@@ -772,6 +772,7 @@ impl Executor {
                 server_retry_after = retry_after;
                 let step = capture::response_step(
                     &self.options,
+                    self.lane.endpoint,
                     &request_id,
                     attempt,
                     code,
@@ -823,6 +824,9 @@ impl Executor {
             }
             // The coordinator sets the wait from its queue-wide failure count,
             // not from this request's attempt.
+            Step::Resend => {
+                unreachable!("only the AI lane resends, and this queue carries analytics")
+            }
             Step::Backoff(_) => {
                 let rejected = undelivered_results(&results);
                 if rejected > 0 {
