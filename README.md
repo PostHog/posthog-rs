@@ -183,7 +183,7 @@ fixes that older ones lack, such as 0.2.0's limits on JSON key and validation er
 sizes. Until you can upgrade, pin `posthog`'s copy to the application's release:
 
 ```bash
-cargo update -p laravel-rust@0.3.0 --precise 0.1.6
+cargo update -p laravel-rust@0.3 --precise 0.1.6
 ```
 
 ```toml

@@ -28,7 +28,7 @@
 //! `posthog`'s copy to the application's release:
 //!
 //! ```text
-//! cargo update -p laravel-rust@0.3.0 --precise 0.1.6
+//! cargo update -p laravel-rust@0.3 --precise 0.1.6
 //! ```
 
 use std::collections::{HashMap, VecDeque};
