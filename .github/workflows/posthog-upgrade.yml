@@ -21,8 +21,17 @@ jobs:
   posthog-upgrade:
     name: Upgrade PostHog Package
     runs-on: ubuntu-latest
+    env:
+      POSTHOG_MONOREPO: ${{ vars.DEV_REPO || 'PostHog/posthog' }}
 
     steps:
+      - name: Validate monorepo repository
+        run: |
+          if [[ ! "$POSTHOG_MONOREPO" =~ ^PostHog/[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::The DEV_REPO variable must be PostHog/<repo>."
+              exit 1
+          fi
+
       - name: Get upgrader token
         id: upgrader
         uses: getsentry/action-github-app-token@5c1e90706fe007857338ac1bfbd7a4177db2f789 # v4.0.0
@@ -33,7 +42,7 @@ jobs:
       - name: Check out main repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: "PostHog/posthog"
+          repository: ${{ vars.DEV_REPO || 'PostHog/posthog' }}
           token: ${{ steps.upgrader.outputs.token }}
 
       - name: Install Rust
@@ -115,7 +124,7 @@ jobs:
           GH_TOKEN: ${{ steps.upgrader.outputs.token }}
           PR_NUMBER: ${{ steps.main-repo-pr.outputs.pull-request-number }}
         run: |
-          gh pr edit "$PR_NUMBER" --repo PostHog/posthog --add-reviewer PostHog/client-libraries-approvers --add-reviewer PostHog/team-client-libraries
+          gh pr edit "$PR_NUMBER" --repo "$POSTHOG_MONOREPO" --add-reviewer PostHog/client-libraries-approvers --add-reviewer PostHog/team-client-libraries
 
       # https://us.posthog.com/project/11213/functions/019ae9c0-03ee-0000-2f32-971f64be8ffe
       - name: Send failure event to PostHog
@@ -130,7 +139,7 @@ jobs:
               "commitSha": "${{ github.sha }}",
               "jobStatus": "${{ job.status }}",
               "ref": "${{ github.ref }}",
-              "repository": "PostHog/posthog",
+              "repository": "${{ vars.DEV_REPO || 'PostHog/posthog' }}",
               "sdk": "posthog-rs",
               "jobName": "posthog-upgrade",
               "packageName": "${{ github.event.inputs.package_name }}",
