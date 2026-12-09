@@ -14,18 +14,19 @@
 //! events when the server or a queue worker stops. To identify logged-in
 //! users, add [`IdentifyUser`] to the `web` or `api` middleware group.
 //!
-//! This module follows Laravel Rust's beta: it builds with Laravel Rust 0.1.4 to
-//! 0.3, and its API is made of Laravel Rust types, so a minor release of
-//! `posthog` may change it, or drop older Laravel Rust releases, without a
-//! major release.
+//! This module follows Laravel Rust's beta: it builds with any Laravel Rust 0.x
+//! release from 0.1.4, and its API is made of Laravel Rust types, so a minor
+//! release of `posthog` may change it, or drop older Laravel Rust releases,
+//! without a major release.
 //!
-//! Cargo resolves `posthog`'s Laravel Rust to 0.3, the newest release it accepts,
-//! so an application on an older release, such as 0.1, can end up with two
-//! copies of Laravel and fail to build, with `PostHogServiceProvider:
-//! ServiceProvider` not satisfied. Upgrade the application to Laravel Rust 0.3
-//! where possible: newer releases carry fixes that older ones lack, such as
-//! 0.2.0's limits on JSON key and validation error sizes. Until then, pin
-//! `posthog`'s copy to the application's release:
+//! Cargo resolves `posthog`'s Laravel Rust to the newest 0.x release, so an
+//! application on an older 0.x, such as 0.1, can end up with two copies of
+//! Laravel and fail to build, with `PostHogServiceProvider: ServiceProvider`
+//! not satisfied. Upgrade the application to the newest Laravel Rust 0.x where
+//! possible: newer releases carry fixes that older ones lack, such as 0.2.0's
+//! limits on JSON key and validation error sizes. Until then, pin `posthog`'s
+//! copy to the application's release. Name the copy by the newer minor in
+//! `Cargo.lock`, 0.3 in this example:
 //!
 //! ```text
 //! cargo update -p laravel-rust@0.3 --precise 0.1.6
