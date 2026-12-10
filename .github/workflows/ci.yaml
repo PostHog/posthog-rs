@@ -363,7 +363,7 @@ jobs:
               cargo test --locked --features laravel-opentelemetry,laravel-testing --test test_laravel
               && cargo test --locked --features laravel-opentelemetry,laravel-testing --lib laravel::
               && cargo test --locked --features laravel --test test_laravel
-          # The laravel-rust requirement accepts several 0.x minors, so test the newest one too.
+          # The laravel-rust requirement accepts any 0.x minor from 0.1.4, so test the newest one too.
           # It builds unreviewed code, so it doesn't save a cache that other jobs restore,
           # and an upstream release doesn't fail unrelated pull requests.
           - name: Unit test (laravel, newest)

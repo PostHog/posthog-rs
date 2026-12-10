@@ -171,7 +171,7 @@ to application-owned tracing or OpenTelemetry spans or install a trace provider.
 ## Laravel Rust
 
 The optional `laravel` feature integrates with [Laravel Rust](https://laravel.com/rust)
-0.1.4 to 0.3, which is in beta. It needs Rust 1.99 or later, as Laravel Rust does;
+0.x from 0.1.4, which is in beta. It needs Rust 1.99 or later, as Laravel Rust does;
 the rest of the SDK keeps its own minimum. The `laravel-opentelemetry` feature adds
 trace IDs to exceptions too.
 
@@ -179,12 +179,15 @@ The `laravel` and `laravel-opentelemetry` features follow Laravel Rust's beta: t
 API is made of Laravel Rust types, so a minor release of `posthog` may change them, or
 drop older Laravel Rust releases, without a major release.
 
-Cargo resolves `posthog`'s Laravel Rust to 0.3, the newest release it accepts. An
-application on an older release, such as 0.1, can then end up with two copies of
-Laravel and fail to build with errors such as `PostHogServiceProvider: ServiceProvider`
-not satisfied. Upgrade the application to Laravel Rust 0.3 where you can: newer releases carry
-fixes that older ones lack, such as 0.2.0's limits on JSON key and validation error
-sizes. Until you can upgrade, pin `posthog`'s copy to the application's release:
+Cargo resolves `posthog`'s Laravel Rust to the newest 0.x release, so it picks up a
+new Laravel Rust minor without a `posthog` release, as long as that minor stays
+compatible. An application on an older 0.x, such as 0.1, can then end up with two
+copies of Laravel and fail to build with errors such as
+`PostHogServiceProvider: ServiceProvider` not satisfied. Upgrade the application to
+the newest Laravel Rust 0.x where you can: newer releases carry fixes that older ones
+lack, such as 0.2.0's limits on JSON key and validation error sizes. Until you can
+upgrade, pin `posthog`'s copy to the application's release. Name the copy by the
+newer minor in `Cargo.lock`, 0.3 in this example:
 
 ```bash
 cargo update -p laravel-rust@0.3 --precise 0.1.6
