@@ -146,6 +146,7 @@ mod event;
 mod feature_flag_evaluations;
 mod feature_flags;
 mod global;
+mod http_gzip;
 #[cfg(feature = "laravel")]
 pub mod laravel;
 mod local_evaluation;

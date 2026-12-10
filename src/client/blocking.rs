@@ -22,6 +22,7 @@ use crate::feature_flag_evaluations::{
     EvaluateFlagsOptions, FeatureFlagEvaluations, FeatureFlagEvaluationsHost,
 };
 use crate::feature_flags::{match_feature_flag, FeatureFlag, FeatureFlagsResponse, FlagValue};
+use crate::http_gzip::blocking as http_gzip;
 use crate::local_evaluation::{FlagCache, FlagPoller, LocalEvaluationConfig, LocalEvaluator};
 use crate::{Error, Event};
 
@@ -779,22 +780,20 @@ impl Client {
                     &prep.pending,
                 )?;
 
-                let step = match self
+                let request = self
                     .http()?
                     .post(&prep.url)
                     .timeout(Duration::from_secs(self.options.request_timeout_seconds))
                     .headers(headers)
-                    .body(body)
-                    .send()
-                {
+                    .body(body);
+                let step = match http_gzip::send(request) {
                     Err(e) => {
                         capture::after_transport_error(&self.options, &prep.request_id, attempt, &e)
                     }
                     Ok(response) => {
                         let status = response.status().as_u16();
                         let retry_after = capture::parse_retry_after(response.headers());
-                        let text = response
-                            .text()
+                        let text = http_gzip::text(response)
                             .unwrap_or_else(|_| "Unknown error".to_string());
                         capture::after_response(
                             &self.options,
@@ -895,13 +894,13 @@ impl Client {
             .get(url)
             .header(AUTHORIZATION, authorization_header(secret_key)?)
             .header(USER_AGENT, self.options.sdk_identity.user_agent());
-        let response = self.flags_request_timeout(request).send().map_err(|e| {
+        let response = http_gzip::send(self.flags_request_timeout(request)).map_err(|e| {
             Error::Connection(crate::error::request_error_message(&e.without_url()))
         })?;
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().unwrap_or_default();
+            let body = http_gzip::text(response).unwrap_or_default();
             if let Some(err) = Error::from_http_response(status.as_u16(), body) {
                 return Err(err);
             }
@@ -910,8 +909,7 @@ impl Client {
             )));
         }
 
-        let body = response
-            .bytes()
+        let body = http_gzip::bytes(response)
             .map_err(|e| Error::Connection(e.without_url().to_string()))?;
         decode_remote_config_payload(&body)
     }
@@ -1120,7 +1118,7 @@ impl Client {
                 }
                 request
             };
-            let result = request.send();
+            let result = http_gzip::send(request);
 
             match result {
                 Ok(response) => match super::retry::feature_flags_after_response(
@@ -1195,9 +1193,7 @@ impl Client {
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = response
-                .text()
-                .unwrap_or_else(|_| "Unknown error".to_string());
+            let text = http_gzip::text(response).unwrap_or_else(|_| "Unknown error".to_string());
             let err = Error::Connection(format!("API request failed with status {status}: {text}"));
             report_flags_error(
                 &self.options.on_error,
@@ -1211,7 +1207,7 @@ impl Client {
         }
 
         let status = response.status().as_u16();
-        let parsed = match response.json::<FeatureFlagsResponse>() {
+        let parsed = match http_gzip::json::<FeatureFlagsResponse>(response) {
             Ok(p) => p,
             Err(e) => {
                 let err =

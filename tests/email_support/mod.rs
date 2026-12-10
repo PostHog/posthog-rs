@@ -29,7 +29,7 @@ type AnswerOf = Arc<dyn Fn(&Recorded) -> Answer + Send + Sync>;
 pub struct Answer {
     status: u16,
     content_type: &'static str,
-    body: String,
+    body: Vec<u8>,
     headers: Vec<(String, String)>,
     lost: bool,
     of_request: Option<AnswerOf>,
@@ -40,7 +40,7 @@ impl Answer {
         Self {
             status,
             content_type: "application/json",
-            body: body.to_string(),
+            body: body.to_string().into_bytes(),
             headers: Vec::new(),
             lost: false,
             of_request: None,
@@ -51,7 +51,7 @@ impl Answer {
     pub fn xml(status: u16, body: &str) -> Self {
         Self {
             content_type: "application/xml",
-            body: body.to_string(),
+            body: body.as_bytes().to_vec(),
             ..Self::json(status, serde_json::Value::Null)
         }
     }
@@ -76,6 +76,14 @@ impl Answer {
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
         self
+    }
+
+    pub fn gzipped(mut self) -> Self {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&self.body).unwrap();
+        self.body = encoder.finish().unwrap();
+        self.header("content-encoding", "gzip")
     }
 }
 
@@ -173,7 +181,7 @@ fn answer_request(stream: TcpStream, recorded: &Mutex<Vec<Recorded>>, answers: &
     head.push_str("\r\n");
     let mut stream = reader.into_inner();
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(answer.body.as_bytes());
+    let _ = stream.write_all(&answer.body);
 }
 
 fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Recorded> {

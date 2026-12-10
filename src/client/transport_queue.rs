@@ -16,7 +16,6 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +37,7 @@ use crate::client::event_store::{EventStore, StoreKey};
 use crate::client::{CaptureFailure, ClientOptions, PostHogError, StorageOperation};
 use crate::endpoints::Endpoint;
 use crate::error::{is_missing_tls, request_error_message, Error};
+use crate::http_gzip::blocking as http_gzip;
 
 /// The largest capture response body read, as in posthog-android. A larger
 /// body is unreadable.
@@ -891,7 +891,7 @@ impl Executor {
             self.clock.now(),
             Duration::from_secs(self.options.request_timeout_seconds),
         );
-        match request.send() {
+        match http_gzip::send(request) {
             Err(error) => Outcome::Network {
                 message: request_error_message(&error),
                 missing_tls: is_missing_tls(&error),
@@ -899,24 +899,22 @@ impl Executor {
             Ok(response) => {
                 let status = response.status().as_u16();
                 let retry_after = capture::parse_retry_after(response.headers());
-                let mut bytes = Vec::new();
-                let read = response
-                    .take(MAX_RESPONSE_BODY_BYTES + 1)
-                    .read_to_end(&mut bytes);
+                let read = http_gzip::read(response, MAX_RESPONSE_BODY_BYTES as usize + 1);
                 // An oversized or cut-off body is unreadable. A success then
                 // has no results to read and is not resent, as the capture
                 // spec requires: capture likely stored its events, and a
                 // resend would store them twice. Any other status is the
                 // answer by itself.
-                let readable = read.is_ok() && bytes.len() as u64 <= MAX_RESPONSE_BODY_BYTES;
+                let body = match read {
+                    Ok(bytes) if bytes.len() as u64 <= MAX_RESPONSE_BODY_BYTES => {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                    _ => String::new(),
+                };
                 Outcome::Response {
                     status,
                     retry_after,
-                    body: if readable {
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    } else {
-                        String::new()
-                    },
+                    body,
                 }
             }
         }

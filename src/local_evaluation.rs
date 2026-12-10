@@ -236,7 +236,7 @@ fn salvage_definitions(body: &[u8]) -> Option<LocalEvaluationResponse> {
 fn read_definitions(
     response: reqwest::blocking::Response,
 ) -> Result<LocalEvaluationResponse, String> {
-    let body = response.bytes().map_err(|e| e.to_string())?;
+    let body = crate::http_gzip::blocking::bytes(response).map_err(|e| e.to_string())?;
     parse_definitions(&body).map_err(|e| e.to_string())
 }
 
@@ -244,7 +244,9 @@ fn read_definitions(
 async fn read_definitions_async(
     response: reqwest::Response,
 ) -> Result<LocalEvaluationResponse, String> {
-    let body = response.bytes().await.map_err(|e| e.to_string())?;
+    let body = crate::http_gzip::nonblocking::bytes(response)
+        .await
+        .map_err(|e| e.to_string())?;
     parse_definitions(&body).map_err(|e| e.to_string())
 }
 
@@ -590,7 +592,7 @@ impl FlagPoller {
                     request = request.header(IF_NONE_MATCH, etag.as_str());
                 }
 
-                match request.send() {
+                match crate::http_gzip::blocking::send(request) {
                     Ok(response) => {
                         let status = response.status();
                         if status == StatusCode::NOT_MODIFIED {
@@ -643,7 +645,7 @@ impl FlagPoller {
             self.config.api_host.trim_end_matches('/')
         );
 
-        let response = match self
+        let request = self
             .http()?
             .get(&url)
             .header(
@@ -652,9 +654,8 @@ impl FlagPoller {
             )
             .header("X-PostHog-Project-Api-Key", &self.config.project_api_key)
             .header(USER_AGENT, self.user_agent.as_str())
-            .timeout(self.config.request_timeout)
-            .send()
-        {
+            .timeout(self.config.request_timeout);
+        let response = match crate::http_gzip::blocking::send(request) {
             Ok(r) => r,
             Err(e) => {
                 let err = Error::Connection(request_error_message(&e));
@@ -863,7 +864,7 @@ impl AsyncFlagPoller {
                             request = request.header(IF_NONE_MATCH, etag.as_str());
                         }
 
-                        match request.send().await {
+                        match crate::http_gzip::nonblocking::send(request).await {
                             Ok(response) => {
                                 let status = response.status();
                                 if status == StatusCode::NOT_MODIFIED {
@@ -921,7 +922,7 @@ impl AsyncFlagPoller {
             self.config.api_host.trim_end_matches('/')
         );
 
-        let response = match self
+        let request = self
             .http()?
             .get(&url)
             .header(
@@ -930,10 +931,8 @@ impl AsyncFlagPoller {
             )
             .header("X-PostHog-Project-Api-Key", &self.config.project_api_key)
             .header(USER_AGENT, self.user_agent.as_str())
-            .timeout(self.config.request_timeout)
-            .send()
-            .await
-        {
+            .timeout(self.config.request_timeout);
+        let response = match crate::http_gzip::nonblocking::send(request).await {
             Ok(r) => r,
             Err(e) => {
                 let err = Error::Connection(request_error_message(&e));

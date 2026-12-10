@@ -496,6 +496,54 @@ fn an_oversized_retryable_body_is_still_retried() {
     harness.handle.join();
 }
 
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    crate::compression::gzip(bytes).unwrap()
+}
+
+#[test]
+fn a_gzip_success_body_is_decoded_and_its_results_read() {
+    let server = MockServer::start();
+    let directory = TestDirectory::new();
+    let mut builder = base(&server);
+    let failures = capture_failures(&mut builder);
+    let harness = spawn(&mut builder, Some(Box::new(directory.open(10))), 64 * 1024);
+    let gzipped = server.mock(|when, then| {
+        when.method(POST).header("accept-encoding", "gzip");
+        then.status(200)
+            .header("content-encoding", "gzip")
+            .body(gzip(br#"{"results": {}}"#));
+    });
+    admit(&harness.handle, "delivered");
+    flush(&harness.handle);
+    gzipped.assert_calls(1);
+    assert!(directory.records().is_empty());
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
+    harness.handle.shutdown_blocking();
+}
+
+#[test]
+fn a_gzip_success_body_over_the_limit_once_decoded_is_unreadable() {
+    let server = MockServer::start();
+    let directory = TestDirectory::new();
+    let mut builder = base(&server);
+    let failures = capture_failures(&mut builder);
+    let harness = spawn(&mut builder, Some(Box::new(directory.open(10))), 64 * 1024);
+    let oversized = server.mock(|when, then| {
+        when.method(POST);
+        then.status(200)
+            .header("content-encoding", "gzip")
+            .body(gzip(oversized_body().as_bytes()));
+    });
+    admit(&harness.handle, "lost");
+    flush(&harness.handle);
+    harness.clock.advance(Duration::from_secs(60));
+    harness.handle.tick();
+    oversized.assert_calls(1);
+    assert!(directory.records().is_empty());
+    assert_eq!(failures.load(Ordering::SeqCst), 1);
+    harness.handle.shutdown_blocking();
+}
+
 // -- retries ------------------------------------------------------------------
 
 #[test]

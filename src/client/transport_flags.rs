@@ -2,7 +2,6 @@
 //! replace its pending request; an executing request is never interrupted.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +14,7 @@ use crate::client::retry::{self, FeatureFlagsResponseStep, FeatureFlagsTransport
 use crate::endpoints::Endpoint;
 use crate::feature_flag_evaluations::EvaluatedFlagRecord;
 use crate::feature_flags::FeatureFlagsResponse;
+use crate::http_gzip::blocking as http_gzip;
 use crate::Error;
 
 /// Deprecated: sanitized stateful flags-load failure; cached values may remain usable.
@@ -270,8 +270,8 @@ fn fetch(
                 options.feature_flags_request_timeout_seconds,
             ))
             .body(body.to_vec());
-        match request.send() {
-            Ok(mut response) => {
+        match http_gzip::send(request) {
+            Ok(response) => {
                 let status = response.status().as_u16();
                 match retry::feature_flags_after_response(options, attempt, status) {
                     FeatureFlagsResponseStep::Backoff(delay) => {
@@ -287,10 +287,9 @@ fn fetch(
                 if status != 200 {
                     return Some(Err(LoadError::Http(status)));
                 }
-                let mut bytes = Vec::new();
-                if response.read_to_end(&mut bytes).is_err() {
+                let Ok(bytes) = http_gzip::bytes(response) else {
                     return Some(Err(LoadError::Network));
-                }
+                };
                 return Some(decode(&bytes));
             }
             Err(error) => match retry::feature_flags_after_transport_error(

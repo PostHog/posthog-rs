@@ -71,6 +71,17 @@ jobs:
       - name: Clippy (session replay)
         run: cargo clippy --tests --features session-replay -- -D warnings
 
+      # Cargo unifies features, so reqwest's gzip feature would reach every
+      # reqwest client in an app that depends on posthog (#444).
+      - name: reqwest gzip feature stays off
+        run: |
+          for features in "" "--all-features"; do
+            if cargo tree --package posthog --edges features --invert reqwest $features | grep 'reqwest feature "gzip"'; then
+              echo "posthog's dependency graph turns on reqwest's gzip feature ($features)"
+              exit 1
+            fi
+          done
+
   public-api:
     name: Public API
     if: github.event_name == 'pull_request'

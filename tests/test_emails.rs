@@ -1794,3 +1794,39 @@ async fn get_reads_a_scheduled_email() {
     assert_eq!(status.status, EmailDeliveryStatus::Scheduled);
     assert_eq!(status.status.as_str(), "scheduled");
 }
+
+#[tokio::test]
+async fn a_send_asks_for_gzip_and_reads_a_gzip_reply() {
+    let server = ScriptedServer::start_async(vec![accepted().gzipped()]).await;
+    let client = client_for(&server).await;
+
+    let result = client
+        .emails()
+        .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
+        .await
+        .unwrap();
+
+    assert_eq!(result.id, MESSAGE_ID);
+    assert_eq!(server.requests()[0].header("accept-encoding"), Some("gzip"));
+}
+
+#[tokio::test]
+async fn a_gzip_reply_over_the_limit_once_decoded_is_not_read() {
+    let padding = " ".repeat(1 << 20);
+    let oversized =
+        Answer::json(202, json!({"message_id": MESSAGE_ID, "padding": padding})).gzipped();
+    let server = ScriptedServer::start_async(vec![oversized; 4]).await;
+    let client = client_for(&server).await;
+
+    let error = client
+        .emails()
+        .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
+        .await
+        .unwrap_err();
+
+    assert!(
+        error.message().contains("larger than"),
+        "{}",
+        error.message()
+    );
+}

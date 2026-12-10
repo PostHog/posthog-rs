@@ -468,3 +468,29 @@ fn flags_retry_policy_reuses_existing_status_rules_and_same_request_body() {
         flags.assert_calls(attempts);
     }
 }
+
+#[test]
+fn flags_ask_for_gzip_and_decode_a_gzip_response() {
+    let server = MockServer::start();
+    let body = crate::compression::gzip(&response(json!(null))).unwrap();
+    let flags = server.mock(|when, then| {
+        when.method(POST)
+            .path("/flags/")
+            .header("accept-encoding", "gzip");
+        then.status(200)
+            .header("content-encoding", "gzip")
+            .body(body);
+    });
+    let handle = TransportHandle::spawn_stateful(options(server.base_url()), None, 4096).unwrap();
+    let (tx, rx) = mpsc::channel();
+    assert!(handle.schedule_flags(Task::new(
+        &json!({"distinct_id": "person"}),
+        move |result| {
+            tx.send(result.map(|loaded| loaded.records.contains_key("checkout")))
+                .unwrap();
+        }
+    )));
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), Ok(true));
+    handle.shutdown_blocking();
+    flags.assert_calls(1);
+}

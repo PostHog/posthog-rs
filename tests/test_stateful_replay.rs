@@ -14,6 +14,7 @@ use std::time::Duration;
 #[derive(Clone)]
 struct Seen {
     encoding: Option<String>,
+    accept_encoding: Option<String>,
     raw: Vec<u8>,
     json: Value,
 }
@@ -27,6 +28,14 @@ struct Host {
 
 impl Host {
     fn new(status: u16, truncated: bool, split_pair: bool) -> Self {
+        Self::start(status, truncated, split_pair, false)
+    }
+
+    fn gzip_quota_limited(status: u16) -> Self {
+        Self::start(status, false, false, true)
+    }
+
+    fn start(status: u16, truncated: bool, split_pair: bool, gzip_quota: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -57,6 +66,7 @@ impl Host {
                 let path = first.split_whitespace().nth(1).unwrap().to_string();
                 let mut length = 0;
                 let mut encoding = None;
+                let mut accept_encoding = None;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -70,12 +80,16 @@ impl Host {
                         if name.eq_ignore_ascii_case("content-encoding") {
                             encoding = Some(value.trim().to_string());
                         }
+                        if name.eq_ignore_ascii_case("accept-encoding") {
+                            accept_encoding = Some(value.trim().to_string());
+                        }
                     }
                 }
                 let mut raw = vec![0; length];
                 reader.read_exact(&mut raw).unwrap();
                 let mut stream: TcpStream = reader.into_inner();
 
+                let mut response_encoding = "";
                 let (response_status, body, bad_length) = if path == "/array/phc_test/config" {
                     (
                         200,
@@ -83,7 +97,8 @@ impl Host {
                             "hasFeatureFlags": false,
                             "sessionRecording": {}
                         })
-                        .to_string(),
+                        .to_string()
+                        .into_bytes(),
                         false,
                     )
                 } else if path == "/s/" {
@@ -99,6 +114,7 @@ impl Host {
                     let count = value.as_array().map_or(0, Vec::len);
                     captured.lock().unwrap().push(Seen {
                         encoding,
+                        accept_encoding,
                         raw,
                         json: value,
                     });
@@ -108,9 +124,19 @@ impl Host {
                         status
                     };
                     let bad = truncated && code == status;
-                    (code, if bad { "{".into() } else { "{}".into() }, bad)
+                    if gzip_quota {
+                        response_encoding = "Content-Encoding: gzip\r\n";
+                        let mut encoder = flate2::write::GzEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        encoder.write_all(br#"{"quotaLimited":true}"#).unwrap();
+                        (code, encoder.finish().unwrap(), false)
+                    } else {
+                        (code, if bad { b"{".to_vec() } else { b"{}".to_vec() }, bad)
+                    }
                 } else {
-                    (404, "{}".into(), false)
+                    (404, b"{}".to_vec(), false)
                 };
 
                 let declared = if bad_length {
@@ -120,11 +146,12 @@ impl Host {
                 };
                 write!(
                     stream,
-                    "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    response_status, declared, body
+                    "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\n{}\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    response_status, response_encoding, declared
                 )
                 .unwrap();
+                stream.write_all(&body).unwrap();
                 stream.flush().unwrap();
                 // Closing here makes a declared-but-missing response body observable.
             }
@@ -353,6 +380,20 @@ fn truncated_413_singleton_releases_capacity() {
 #[test]
 fn truncated_503_retains_capacity_control() {
     status_case(503, true, false, 2, 1, false);
+}
+
+#[test]
+fn a_gzip_quota_limited_503_is_decoded_and_releases_capacity() {
+    let host = Host::gzip_quota_limited(503);
+    let client = host.client(2, false);
+    submit(&client, 2);
+    let requests = host.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].accept_encoding.as_deref(), Some("gzip"));
+    let next = client.session_replay().begin_frame(layout());
+    assert!(next.is_ok());
+    drop(next);
+    client.shutdown_blocking(Some(Duration::ZERO));
 }
 
 fn hook_client<F>(host: &Host, hook: F) -> Client
