@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.20.2 — 2026-12-10
+
+### Patch changes
+
+- [d24ce50](https://github.com/posthog/posthog-rs/commit/d24ce500bb4413ae413648b1b9306ac774477733) Stop turning on reqwest's `gzip` feature. Cargo unifies features, so it changed every reqwest client in an app, which broke clients that rely on `Content-Length`. The SDK now requests and decodes gzip responses itself, so its own traffic is unchanged. Apps that relied on posthog for gzip in their own reqwest clients, or call `ClientBuilder::gzip(bool)`, need to enable `reqwest/gzip` themselves. — Thanks @ioannisj!
+
 ## 1.20.1 — 2026-12-10
 
 ### Patch changes

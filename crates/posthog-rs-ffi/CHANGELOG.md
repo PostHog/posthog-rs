@@ -1,5 +1,12 @@
 # posthog-rs-ffi
 
+## 0.2.15 — 2026-12-10
+
+### Patch changes
+
+- [e981596](https://github.com/posthog/posthog-rs/commit/e9815966973fbf431ac7fc53555e399f35f36aec) Rebuild the C bindings with serde_json 1.0.157 and url 2.5.9, which include security fixes, and with zstd 1.6.0. — Thanks @marandaneto!
+- Updated dependencies: posthog@1.20.2
+
 ## 0.2.14 — 2026-12-10
 
 ### Patch changes
