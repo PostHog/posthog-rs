@@ -12,6 +12,7 @@ use super::types::{
     EmailAttachment, EmailStatus, SendBatch, SendBatchResult, SendEmail, SendEmailResult,
 };
 use crate::client::{parse_retry_after, ClientOptions};
+use crate::http_gzip::nonblocking as http_gzip;
 
 #[doc = include_str!("guide.md")]
 pub struct Emails<'a> {
@@ -327,7 +328,9 @@ impl<'a> Emails<'a> {
         if let Some(body) = body {
             request = request.body(body);
         }
-        let response = request.send().await.map_err(shared::request_error)?;
+        let response = http_gzip::send(request)
+            .await
+            .map_err(shared::request_error)?;
         let status = response.status().as_u16();
         let retry_after = parse_retry_after(response.headers());
         shared::reply_from_body(status, retry_after, read_capped(response).await)
@@ -336,12 +339,12 @@ impl<'a> Emails<'a> {
     /// PUTs one file with only the headers PostHog signed, never the secret
     /// key or a supplied client's default headers.
     async fn put(&self, http: &HttpClient, upload: &Upload) -> Result<(), EmailError> {
-        let response = http
+        let request = http
             .request(upload.method.clone(), &upload.url)
             .timeout(upload.timeout)
             .headers(upload.headers.clone())
-            .body(upload.content.clone())
-            .send()
+            .body(upload.content.clone());
+        let response = http_gzip::send(request)
             .await
             .map_err(|error| upload.request_error(error))?;
         let status = response.status().as_u16();
@@ -399,13 +402,12 @@ where
 }
 
 /// Reads the body, decompressed, up to [`shared::MAX_REPLY_BYTES`].
-async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, EmailError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(shared::read_error)? {
-        if body.len() + chunk.len() > shared::MAX_REPLY_BYTES {
-            return Err(shared::reply_too_large());
-        }
-        body.extend_from_slice(&chunk);
+async fn read_capped(response: reqwest::Response) -> Result<Vec<u8>, EmailError> {
+    let body = http_gzip::read(response, shared::MAX_REPLY_BYTES + 1)
+        .await
+        .map_err(shared::body_error)?;
+    if body.len() > shared::MAX_REPLY_BYTES {
+        return Err(shared::reply_too_large());
     }
     Ok(body)
 }

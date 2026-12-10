@@ -4,7 +4,7 @@
 //! waits on a screenshot upload, nor the reverse.
 use flate2::{write::GzEncoder, Compression};
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use crate::client::on_error::ReplayFailure;
 use crate::client::retry::{capture_backoff_duration, is_retryable_status, parse_retry_after};
 use crate::client::stateful::replay::EncodedFrame;
 use crate::client::PostHogError;
+use crate::http_gzip::blocking as http_gzip;
 
 /// The largest uncompressed `/s/` request body, which also bounds its gzip
 /// output, each envelope and each JPEG. Capture accepts up to 25 MB on `/s/`;
@@ -395,20 +396,19 @@ impl Sender {
         } else {
             request
         };
-        let result = request.send();
+        let result = http_gzip::send(request);
         let mut retry_after = None;
         let status = match result {
             Err(_) => None,
             Ok(response) => {
                 let status = response.status().as_u16();
                 retry_after = parse_retry_after(response.headers());
-                let mut bytes = Vec::new();
                 // The status is the answer even when the body is cut off: a 2xx
                 // was accepted, and sending it again would store the
                 // screenshots twice (capture spec; event delivery and
                 // posthog-ios do the same). Only a readable body carries quota state.
-                let readable = response.take(4097).read_to_end(&mut bytes).is_ok();
-                if readable && quota_limited(&bytes) {
+                let read = http_gzip::read(response, 4097);
+                if read.is_ok_and(|bytes| quota_limited(&bytes)) {
                     report(
                         &self.options,
                         "Screenshot upload rejected by recording quota",

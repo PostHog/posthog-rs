@@ -37,6 +37,7 @@ use super::{CaptureCompression, CaptureFailure, ClientOptions, PostHogError};
 use crate::capture_event::{duplicates_dropped, wire_timestamp, CaptureEvent};
 use crate::endpoints::Endpoint;
 use crate::error::Error;
+use crate::http_gzip::blocking as http_gzip;
 use crate::Event;
 
 #[cfg(feature = "stateful")]
@@ -1437,7 +1438,7 @@ impl Pipeline {
         // is registered, so the common path stays allocation-neutral.
         let mut http_status: Option<u16> = None;
         let mut response_body: Option<String> = None;
-        let step = match request.send() {
+        let step = match http_gzip::send(request) {
             Err(e) => {
                 capture::after_transport_error(&self.options, &batch.request_id, batch.attempt, &e)
             }
@@ -1445,7 +1446,7 @@ impl Pipeline {
                 let status = resp.status().as_u16();
                 http_status = Some(status);
                 let retry_after = capture::parse_retry_after(resp.headers());
-                let text = resp.text().unwrap_or_else(|_| "Unknown error".to_string());
+                let text = http_gzip::text(resp).unwrap_or_else(|_| "Unknown error".to_string());
                 let step = capture::after_response(
                     &self.options,
                     &batch.request_id,

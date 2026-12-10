@@ -817,6 +817,16 @@ pub(crate) fn read_error(error: impl std::error::Error + Send + Sync + 'static) 
     EmailError::new("network_error", "The reply from PostHog could not be read.").with_source(error)
 }
 
+/// Unwraps the body error so the transport error stays the source.
+pub(crate) fn body_error(error: crate::http_gzip::BodyError) -> EmailError {
+    use crate::http_gzip::BodyError;
+    match error {
+        BodyError::Http(error) => read_error(error),
+        BodyError::Io(error) => read_error(error),
+        BodyError::Json(error) => read_error(error),
+    }
+}
+
 pub(crate) fn reply_too_large() -> EmailError {
     EmailError::new(
         "network_error",

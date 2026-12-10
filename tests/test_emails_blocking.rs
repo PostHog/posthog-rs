@@ -733,3 +733,55 @@ fn a_lost_batch_answer_leaves_the_recipient_unconfirmed_without_a_read() {
     );
     assert!(says_to_resend_with_its_key(only.error.as_ref()));
 }
+
+#[test]
+fn a_send_asks_for_gzip_and_reads_a_gzip_reply() {
+    let server = ScriptedServer::start(vec![accepted().gzipped()]);
+    let client = client_for(&server);
+
+    let result = client
+        .emails()
+        .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
+        .unwrap();
+
+    assert_eq!(result.id, MESSAGE_ID);
+    assert_eq!(server.requests()[0].header("accept-encoding"), Some("gzip"));
+}
+
+#[test]
+fn a_reply_that_cannot_be_read_keeps_the_io_error_as_its_source() {
+    let server = ScriptedServer::start(vec![accepted().cut_short(); 4]);
+    let client = client_for(&server);
+
+    let error = client
+        .emails()
+        .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
+        .unwrap_err();
+
+    let source = std::error::Error::source(&error).expect("a source");
+    assert!(
+        source.downcast_ref::<std::io::Error>().is_some(),
+        "{:?}",
+        source
+    );
+}
+
+#[test]
+fn a_gzip_reply_over_the_limit_once_decoded_is_not_read() {
+    let padding = " ".repeat(1 << 20);
+    let oversized =
+        Answer::json(202, json!({"message_id": MESSAGE_ID, "padding": padding})).gzipped();
+    let server = ScriptedServer::start(vec![oversized; 4]);
+    let client = client_for(&server);
+
+    let error = client
+        .emails()
+        .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
+        .unwrap_err();
+
+    assert!(
+        error.message().contains("larger than"),
+        "{}",
+        error.message()
+    );
+}

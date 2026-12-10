@@ -12,7 +12,6 @@ rust-version = "1.78.0"
 reqwest = { version = "0.13.2", default-features = false, features = [
     "blocking",
     "json",
-    "gzip",
 ] }
 serde = { version = "1.0.125", features = ["derive"] }
 chrono = { version = "0.4.19", features = ["serde"] }

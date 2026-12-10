@@ -1,6 +1,5 @@
 //! Remote configuration requests on the stateful request worker.
 
-use std::io::Read;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +10,7 @@ use crate::client::common::apply_on_error_hooks;
 use crate::client::on_error::RemoteConfigFailure;
 use crate::client::{ClientOptions, PostHogError};
 use crate::endpoints::{EU_INGESTION_ENDPOINT, US_INGESTION_ENDPOINT};
+use crate::http_gzip::blocking as http_gzip;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RemoteConfig {
@@ -135,22 +135,18 @@ fn fetch(
     options: &ClientOptions,
     url: &str,
 ) -> Result<RemoteConfig, LoadError> {
-    let mut response = http
+    let request = http
         .get(url)
         .header(
             reqwest::header::USER_AGENT,
             options.sdk_identity.user_agent(),
         )
-        .timeout(Duration::from_secs(options.request_timeout_seconds))
-        .send()
-        .map_err(|_| LoadError::Network)?;
+        .timeout(Duration::from_secs(options.request_timeout_seconds));
+    let response = http_gzip::send(request).map_err(|_| LoadError::Network)?;
     if !response.status().is_success() {
         return Err(LoadError::Http(response.status().as_u16()));
     }
-    let mut bytes = Vec::new();
-    response
-        .read_to_end(&mut bytes)
-        .map_err(|_| LoadError::Network)?;
+    let bytes = http_gzip::bytes(response).map_err(|_| LoadError::Network)?;
     decode(&bytes)
 }
 
@@ -176,6 +172,33 @@ pub(crate) fn report(options: &ClientOptions, error: LoadError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_asks_for_gzip_and_decodes_a_gzip_response() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let body =
+            crate::compression::gzip(br#"{"hasFeatureFlags": true, "sessionRecording": false}"#)
+                .unwrap();
+        let config = server.mock(|when, then| {
+            when.method(GET)
+                .path("/array/phc_test/config")
+                .header("accept-encoding", "gzip");
+            then.status(200)
+                .header("content-encoding", "gzip")
+                .body(body);
+        });
+        let options = crate::client::ClientOptionsBuilder::default()
+            .api_key("phc_test".to_owned())
+            .host(server.base_url())
+            .build()
+            .unwrap();
+        let url = config_url(&server.base_url(), "phc_test").unwrap();
+        let loaded = fetch(&reqwest::blocking::Client::new(), &options, &url).unwrap();
+        config.assert_calls(1);
+        assert_eq!(loaded.has_feature_flags, Some(true));
+    }
 
     #[test]
     fn failure_diagnostics_report_once_and_omit_request_and_response_data() {
