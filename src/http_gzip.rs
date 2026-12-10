@@ -342,6 +342,24 @@ mod tests {
     }
 
     #[test]
+    fn a_body_exactly_at_the_limit_is_whole_and_one_over_is_capped() {
+        let body = vec![b'a'; 4096];
+        let wire = gzip(&body);
+        for chunk in [1, 7, wire.len()] {
+            assert_eq!(
+                decode_in_chunks(&wire, chunk, 4096).unwrap(),
+                body,
+                "at the limit, fed {chunk} bytes at a time"
+            );
+            assert_eq!(
+                decode_in_chunks(&wire, chunk, 4095).unwrap(),
+                &body[..4095],
+                "one over the limit, fed {chunk} bytes at a time"
+            );
+        }
+    }
+
+    #[test]
     fn only_exactly_gzip_is_decoded() {
         for (value, expected) in [
             (Some("gzip"), true),

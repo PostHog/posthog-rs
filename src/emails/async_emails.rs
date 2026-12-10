@@ -405,7 +405,7 @@ where
 async fn read_capped(response: reqwest::Response) -> Result<Vec<u8>, EmailError> {
     let body = http_gzip::read(response, shared::MAX_REPLY_BYTES + 1)
         .await
-        .map_err(shared::read_error)?;
+        .map_err(shared::body_error)?;
     if body.len() > shared::MAX_REPLY_BYTES {
         return Err(shared::reply_too_large());
     }

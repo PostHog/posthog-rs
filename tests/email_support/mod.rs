@@ -32,6 +32,7 @@ pub struct Answer {
     body: Vec<u8>,
     headers: Vec<(String, String)>,
     lost: bool,
+    cut_short: bool,
     of_request: Option<AnswerOf>,
 }
 
@@ -43,6 +44,7 @@ impl Answer {
             body: body.to_string().into_bytes(),
             headers: Vec::new(),
             lost: false,
+            cut_short: false,
             of_request: None,
         }
     }
@@ -71,6 +73,12 @@ impl Answer {
             lost: true,
             ..Self::json(200, serde_json::Value::Null)
         }
+    }
+
+    /// Promises more body than it sends, then closes the connection.
+    pub fn cut_short(mut self) -> Self {
+        self.cut_short = true;
+        self
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -173,7 +181,7 @@ fn answer_request(stream: TcpStream, recorded: &Mutex<Vec<Recorded>>, answers: &
         "HTTP/1.1 {} Scripted\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n",
         answer.status,
         answer.content_type,
-        answer.body.len()
+        answer.body.len() + usize::from(answer.cut_short)
     );
     for (name, value) in &answer.headers {
         head.push_str(&format!("{name}: {value}\r\n"));

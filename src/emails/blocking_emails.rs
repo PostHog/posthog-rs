@@ -390,7 +390,7 @@ fn retrying<T>(
 /// Reads the body, decompressed, up to [`shared::MAX_REPLY_BYTES`].
 fn read_capped(response: reqwest::blocking::Response) -> Result<Vec<u8>, EmailError> {
     let body =
-        http_gzip::read(response, shared::MAX_REPLY_BYTES + 1).map_err(shared::read_error)?;
+        http_gzip::read(response, shared::MAX_REPLY_BYTES + 1).map_err(shared::body_error)?;
     if body.len() > shared::MAX_REPLY_BYTES {
         return Err(shared::reply_too_large());
     }

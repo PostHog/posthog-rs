@@ -1811,6 +1811,25 @@ async fn a_send_asks_for_gzip_and_reads_a_gzip_reply() {
 }
 
 #[tokio::test]
+async fn a_reply_that_cannot_be_read_keeps_the_transport_error_as_its_source() {
+    let server = ScriptedServer::start_async(vec![accepted().cut_short(); 4]).await;
+    let client = client_for(&server).await;
+
+    let error = client
+        .emails()
+        .send(TemplateEmail::new("user@example.com", TEMPLATE_ID))
+        .await
+        .unwrap_err();
+
+    let source = std::error::Error::source(&error).expect("a source");
+    assert!(
+        source.downcast_ref::<reqwest::Error>().is_some(),
+        "{:?}",
+        source
+    );
+}
+
+#[tokio::test]
 async fn a_gzip_reply_over_the_limit_once_decoded_is_not_read() {
     let padding = " ".repeat(1 << 20);
     let oversized =
