@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.20.1 — 2026-12-10
+
+### Patch changes
+
+- [85a0953](https://github.com/posthog/posthog-rs/commit/85a0953b1811078f0eb29c08af9816de4f75304f) Accept any Laravel Rust 0.x release from 0.1.4 in the `laravel` feature, so a new compatible minor works without a `posthog` release. — Thanks @ioannisj!
+
 ## 1.20.0 — 2026-12-09
 
 ### Minor changes
