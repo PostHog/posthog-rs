@@ -201,7 +201,7 @@ mod tests {
             let event = OutgoingEvent::new(name, &context(None));
             assert!(!event.properties.contains_key(key::CLIENT_CAPABILITIES));
         }
-        let exception = OutgoingEvent::new(crate::mcp::contract::events::EXCEPTION, &declared);
+        let exception = OutgoingEvent::new(events::EXCEPTION, &declared);
         assert!(!exception.properties.contains_key(key::CLIENT_CAPABILITIES));
     }
 

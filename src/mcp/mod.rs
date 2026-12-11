@@ -128,7 +128,7 @@
 //! object's keys, never its values. A key whose value is an object is a token,
 //! and so is `<key>.<child>` for each of its keys whose value is an object, such
 //! as `["elicitation", "elicitation.form", "sampling"]`. An empty
-//! `elicitation` adds `elicitation.form`. Tokens over 128 characters are left
+//! `elicitation` adds `elicitation.form`. Tokens over 128 Unicode code points are left
 //! out, and at most 32 are sent. A request that declares nothing optional sends
 //! `[]`; one without the key, or with a value that is not an object, sends no
 //! property. The value comes only from the request's own `_meta`, whatever the

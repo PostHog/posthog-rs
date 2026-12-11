@@ -164,6 +164,20 @@ async fn an_earlier_revisions_request_that_carries_the_key_is_read_too() {
 }
 
 #[tokio::test]
+async fn rmcp_rejects_a_modern_declaration_its_own_types_do_not_fit() {
+    let recorder = Recorder::new().await;
+    let http = stateless(&recorder);
+    let meta = modern_meta(json!({ "elicitation": { "form": true } }));
+
+    let response = http
+        .request("tools/call", with_meta(search("q"), meta), &MODERN)
+        .await;
+
+    assert_eq!(response.body["error"]["code"], -32602, "{}", response.body);
+    assert!(recorder.named("$mcp_tool_call").await.is_empty());
+}
+
+#[tokio::test]
 async fn a_request_without_the_key_carries_no_capabilities() {
     let recorder = Recorder::new().await;
     let http = stateless(&recorder);
@@ -358,6 +372,19 @@ async fn capabilities_are_recorded_with_parameter_capture_off() {
 
 type Client = RunningService<RoleClient, ()>;
 
+/// Waits until `count` calls are inside `search_docs`, held there until
+/// released.
+async fn arrived(server: &TestServer, count: usize) {
+    let waiting = async {
+        while server.calls("search_docs") < count {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("calls arrive");
+}
+
 /// One instrumented instance serving one client over a connection, as stdio
 /// serves an agent, so overlapping requests share every piece of its state.
 async fn connect(recorder: &Recorder, server: TestServer) -> Client {
@@ -390,7 +417,7 @@ async fn overlapping_requests_on_one_instance_carry_only_their_own_declaration()
         let meta = json!({ KEY: { "sampling": {} } });
         tokio::spawn(async move { client.call_tool(connection_call("first", Some(meta))).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    arrived(&server, 1).await;
     let second = {
         let client = client.clone();
         tokio::spawn(async move { client.call_tool(connection_call("second", None)).await })
@@ -421,10 +448,12 @@ async fn overlapping_requests_on_one_instance_carry_only_their_own_declaration()
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_http_requests_on_one_server_carry_only_their_own_declaration() {
     let recorder = Recorder::new().await;
-    let http = Arc::new(stateless(&recorder));
+    let server = TestServer::with_custom_events(recorder.client.clone());
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let http = Arc::new(HttpServer::stateless(analytics.instrument(server.clone())));
     let requests = (0..40).map(|index| {
         let http = http.clone();
         tokio::spawn(async move {
@@ -441,7 +470,13 @@ async fn concurrent_http_requests_on_one_server_carry_only_their_own_declaration
             http.request("tools/call", params, headers).await
         })
     });
-    for request in requests.collect::<Vec<_>>() {
+    let requests: Vec<_> = requests.collect();
+    // Every request is in its tool before any ends, and they end in reverse.
+    arrived(&server, 40).await;
+    for index in (0..40).rev() {
+        server.release(&format!("q{index}"));
+    }
+    for request in requests {
         request.await.unwrap();
     }
 
@@ -459,7 +494,7 @@ async fn concurrent_http_requests_on_one_server_carry_only_their_own_declaration
 }
 
 #[tokio::test]
-async fn an_oversized_call_keeps_the_capabilities_whole() {
+async fn an_oversized_response_gives_way_before_the_capabilities() {
     let recorder = Recorder::new().await;
     let http = stateless(&recorder);
     let declared: serde_json::Map<String, Value> = (0..32)
@@ -467,7 +502,9 @@ async fn an_oversized_call_keeps_the_capabilities_whole() {
         .collect();
     let expected: Vec<String> = declared.keys().cloned().collect();
 
-    // `export` answers with 2 MiB of text, which the bound cuts.
+    // `export` answers with 2 MiB of text, which the bound cuts while the
+    // tokens stay whole. That the tokens are never cut, and go only after every
+    // other optional property, is tested with the bound itself.
     let params = with_meta(
         call_params("export", json!({})),
         modern_meta(Value::Object(declared)),
