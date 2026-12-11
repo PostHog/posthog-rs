@@ -148,6 +148,12 @@ properties and options fill only keys the event leaves unset, before the MCP
 `ToolCallRequest::event_option` win over context options, and the call's own
 option wins over the callback's.
 
+Each MCP event of a request, but not its `$exception`, carries the optional
+capabilities the request declared in `_meta` as `$mcp_client_capabilities`, a
+sorted array of tokens such as `["elicitation", "elicitation.form"]`. The
+manual API reads them from the `_meta` passed to `ToolCallRequest::meta`. See
+"Client capabilities" in the `posthog::mcp` docs.
+
 When a tool asks the user for input, MCP analytics sends `$mcp_input_required`
 with the question, and the answering call records only what the user chose. See
 "Tools that ask for more input" in the `posthog::mcp` docs.

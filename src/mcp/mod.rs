@@ -118,6 +118,26 @@
 //! # let _ = options;
 //! ```
 //!
+//! # Client capabilities
+//!
+//! On the 2026-07-28 revision a client declares, on every request, the
+//! optional capabilities it supports, in `_meta` under
+//! `io.modelcontextprotocol/clientCapabilities`. Each MCP event of that
+//! request, except a failed call's `$exception`, carries the declaration as
+//! `$mcp_client_capabilities`: a sorted array of tokens built from the
+//! object's keys, never its values. A key whose value is an object is a token,
+//! and so is `<key>.<child>` for each of its keys whose value is an object, such
+//! as `["elicitation", "elicitation.form", "sampling"]`. An empty
+//! `elicitation` adds `elicitation.form`. Tokens over 128 characters are left
+//! out, and at most 32 are sent. A request that declares nothing optional sends
+//! `[]`; one without the key, or with a value that is not an object, sends no
+//! property. The value comes only from the request's own `_meta`, whatever the
+//! protocol revision and whether or not parameters are captured, never from the
+//! handshake or an earlier request. `rmcp` rejects a 2026-07-28 request whose
+//! declaration does not fit its own types before the server sees it. With the
+//! manual API, pass the request's `_meta` as received, reserved keys included,
+//! to [`ToolCallRequest::meta`].
+//!
 //! # Tools that ask for more input
 //!
 //! On the 2026-07-28 revision, a tool can answer a call with an

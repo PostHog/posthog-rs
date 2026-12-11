@@ -96,6 +96,9 @@ pub(crate) struct EventContext {
     pub(crate) client: ClientIdentity,
     pub(crate) server: ServerIdentity,
     pub(crate) server_build: Option<String>,
+    /// The tokens the request's own `_meta` declared, `Some(vec![])` when it
+    /// declared none and `None` when it carried no declaration.
+    pub(crate) client_capabilities: Option<Vec<String>>,
     /// The host's request context, which events carry where MCP sets nothing.
     /// Built by `host_properties`, so a call holds only what capture keeps.
     pub(crate) host_properties: Map<String, Value>,
