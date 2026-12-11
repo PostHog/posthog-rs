@@ -36,7 +36,7 @@ tokio = { version = "1", features = [
     "macros",
 ], optional = true }
 fs2 = { version = "0.4.3", optional = true }
-dirs = { version = "5", optional = true }
+dirs = { version = "7", optional = true }
 flate2 = "1.0"
 brotli = "9.0"
 zstd = "0.14"
