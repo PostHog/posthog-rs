@@ -2838,6 +2838,13 @@ fn parse_date_value(value: &serde_json::Value) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
 
+    // Try ISO datetime without timezone (treated as UTC, e.g., "2024-06-15T10:30:00" or "2024-06-15 10:30:00")
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(date_str, fmt) {
+            return Some(dt.and_utc());
+        }
+    }
+
     // Try ISO date only (e.g., "2024-06-15")
     if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
         return Some(
@@ -4075,6 +4082,40 @@ mod tests {
 
         properties.insert("start_date".to_string(), json!("2023-12-01"));
         assert!(!match_property(&prop, &properties).unwrap());
+    }
+
+    #[test]
+    fn test_is_date_with_naive_iso_datetime() {
+        let prop_before = Property {
+            key: "event_time".to_string(),
+            value: json!("2024-06-15T10:30:00"),
+            operator: "is_date_before".to_string(),
+            property_type: None,
+        };
+
+        let mut properties = HashMap::new();
+        properties.insert("event_time".to_string(), json!("2024-06-15 10:29:59"));
+        assert!(match_property(&prop_before, &properties).unwrap());
+
+        properties.insert("event_time".to_string(), json!("2024-06-15 10:30:01"));
+        assert!(!match_property(&prop_before, &properties).unwrap());
+
+        // Fractional seconds and comparison against explicit UTC (naive treated as UTC)
+        let prop_after = Property {
+            key: "event_time".to_string(),
+            value: json!("2024-06-15 10:30:00"),
+            operator: "is_date_after".to_string(),
+            property_type: None,
+        };
+
+        properties.insert("event_time".to_string(), json!("2024-06-15T10:30:00.500"));
+        assert!(match_property(&prop_after, &properties).unwrap());
+
+        properties.insert("event_time".to_string(), json!("2024-06-15T10:30:00Z"));
+        assert!(!match_property(&prop_after, &properties).unwrap());
+
+        properties.insert("event_time".to_string(), json!("2024-06-15 10:30:00.001"));
+        assert!(match_property(&prop_after, &properties).unwrap());
     }
 
     #[test]
