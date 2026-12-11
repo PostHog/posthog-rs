@@ -1,5 +1,6 @@
 //! Building PostHog events from what a request carried, and sending them.
 
+pub(crate) mod client_capabilities;
 mod context;
 mod delivery;
 mod failure;
