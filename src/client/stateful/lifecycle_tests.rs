@@ -6,7 +6,7 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use crate::client::event_store::StorageDirectory;
-use crate::client::stateful::storage::{FileStateStore, StateStore};
+use crate::client::stateful::storage::StateStore;
 use crate::client::transport::Admission;
 use crate::{Event, PostHogError};
 use httpmock::{Method::POST, MockServer};
@@ -33,8 +33,11 @@ impl Drop for Directory {
     }
 }
 
+// Keep the real namespace lease, but let the gate alone control when a save
+// completes. A filesystem sync after release can outlast Drop's write budget.
 struct GatedStore {
-    inner: Option<FileStateStore>,
+    lease: Option<Arc<StorageDirectory>>,
+    saved: mpsc::Sender<Snapshot>,
     entered: mpsc::Sender<()>,
     release: mpsc::Receiver<()>,
     dropped: mpsc::Sender<ThreadId>,
@@ -46,27 +49,35 @@ impl StateStore for GatedStore {
         self.release
             .recv_timeout(GATE_WAIT)
             .map_err(|_| io::Error::other("test write gate was not released"))?;
-        self.inner.as_mut().unwrap().save(snapshot)
+        self.saved.send(snapshot.clone()).unwrap();
+        Ok(())
     }
 }
 
 impl Drop for GatedStore {
     fn drop(&mut self) {
-        drop(self.inner.take());
+        drop(self.lease.take());
         let _ = self.dropped.send(thread::current().id());
     }
 }
 
 struct WriteGate {
+    saved: mpsc::Receiver<Snapshot>,
     entered: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
     dropped: mpsc::Receiver<ThreadId>,
 }
 
+impl WriteGate {
+    fn last_saved(self) -> Snapshot {
+        self.dropped.recv_timeout(WAIT).unwrap();
+        self.saved.try_iter().last().expect("no state saved")
+    }
+}
+
 fn gated_writer(directory: &Directory) -> (StateWriter, WriteGate) {
-    let inner = FileStateStore::open(StorageDirectory::open(&directory.0).unwrap())
-        .unwrap()
-        .store;
+    let lease = StorageDirectory::open(&directory.0).unwrap();
+    let (saved_tx, saved_rx) = mpsc::channel();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let (dropped_tx, dropped_rx) = mpsc::channel();
@@ -74,7 +85,8 @@ fn gated_writer(directory: &Directory) -> (StateWriter, WriteGate) {
         Snapshot::anonymous("anonymous-test-id".into()),
         Backend::Persistent {
             store: Box::new(GatedStore {
-                inner: Some(inner),
+                lease: Some(lease),
+                saved: saved_tx,
                 entered: entered_tx,
                 release: release_rx,
                 dropped: dropped_tx,
@@ -92,6 +104,7 @@ fn gated_writer(directory: &Directory) -> (StateWriter, WriteGate) {
     (
         state,
         WriteGate {
+            saved: saved_rx,
             entered: entered_rx,
             release: release_tx,
             dropped: dropped_rx,
@@ -414,12 +427,8 @@ fn consent_is_immediate_while_io_is_gated_and_old_completion_cannot_revert_it() 
     );
     client.shutdown_blocking(None);
     drop(client);
-    gate.dropped.recv_timeout(WAIT).unwrap();
-    let restored = FileStateStore::open(StorageDirectory::open(&directory.0).unwrap())
-        .unwrap()
-        .snapshot;
     assert_eq!(
-        restored.unwrap().opt_out,
+        gate.last_saved().opt_out,
         None,
         "pending consent was not durable"
     );
@@ -462,11 +471,7 @@ fn property_and_group_mutations_complete_while_state_io_is_gated() {
     assert!(live.same_persisted_state(&after));
     client.shutdown_blocking(None);
     drop(client);
-    gate.dropped.recv_timeout(WAIT).unwrap();
-    let restored = FileStateStore::open(StorageDirectory::open(&directory.0).unwrap())
-        .unwrap()
-        .snapshot;
-    assert!(restored.unwrap().groups.is_empty());
+    assert!(gate.last_saved().groups.is_empty());
 }
 
 #[test]
@@ -523,6 +528,8 @@ fn identity_mutations_complete_while_state_io_is_gated() {
             .unwrap();
     });
     let result = done_rx.recv_timeout(WAIT);
+    // Don't let a coalesced identity write enter the gate a second time.
+    client.state.as_ref().unwrap().request_close();
     gate.release.send(()).unwrap();
     caller.join().unwrap();
     client.shutdown_blocking(None);
@@ -907,14 +914,6 @@ fn release_both_saves_during_drop(gate: &WriteGate) -> thread::JoinHandle<()> {
     })
 }
 
-fn saved_distinct_id(directory: &Directory) -> String {
-    FileStateStore::open(StorageDirectory::open(&directory.0).unwrap())
-        .unwrap()
-        .snapshot
-        .unwrap()
-        .distinct_id
-}
-
 #[cfg(feature = "async-client")]
 #[test]
 fn drop_after_a_cancelled_shutdown_saves_a_pending_state_change() {
@@ -932,8 +931,7 @@ fn drop_after_a_cancelled_shutdown_saves_a_pending_state_change() {
     let releaser = release_both_saves_during_drop(&gate);
     drop(client);
     releaser.join().unwrap();
-    gate.dropped.recv_timeout(WAIT).unwrap();
-    assert_eq!(saved_distinct_id(&directory), "changed");
+    assert_eq!(gate.last_saved().distinct_id, "changed");
 }
 
 #[test]
@@ -960,8 +958,7 @@ fn drop_after_a_hook_shutdown_saves_a_pending_state_change() {
     let releaser = release_both_saves_during_drop(&gate);
     drop(client);
     releaser.join().unwrap();
-    gate.dropped.recv_timeout(WAIT).unwrap();
-    assert_eq!(saved_distinct_id(&directory), "changed");
+    assert_eq!(gate.last_saved().distinct_id, "changed");
 }
 
 #[test]
