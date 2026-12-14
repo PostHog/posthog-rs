@@ -90,7 +90,10 @@ impl ToolCallRequest {
         }
     }
 
-    /// The request's `_meta`.
+    /// The request's `_meta` as the client sent it, reserved
+    /// `io.modelcontextprotocol/` keys included. Its
+    /// `io.modelcontextprotocol/clientCapabilities` sets
+    /// `$mcp_client_capabilities` on the call's events.
     pub fn meta(mut self, meta: JsonObject) -> Self {
         self.meta = Some(meta);
         self

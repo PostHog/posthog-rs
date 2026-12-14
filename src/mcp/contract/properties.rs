@@ -1,3 +1,4 @@
+pub(crate) const CLIENT_CAPABILITIES: &str = "$mcp_client_capabilities";
 pub(crate) const CLIENT_NAME: &str = "$mcp_client_name";
 pub(crate) const CLIENT_USER_AGENT: &str = "$mcp_client_user_agent";
 pub(crate) const CLIENT_VERSION: &str = "$mcp_client_version";

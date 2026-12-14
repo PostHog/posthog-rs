@@ -19,6 +19,11 @@ pub(crate) const HOST_PROPERTIES_HEADROOM: usize = 1_024;
 
 pub(crate) const MAX_INPUT_ENTRIES: usize = 100;
 
+/// `$mcp_client_capabilities` holds at most this many tokens, each at most this
+/// many code points.
+pub(crate) const MAX_CAPABILITY_TOKENS: usize = 32;
+pub(crate) const MAX_CAPABILITY_TOKEN_LENGTH: usize = 128;
+
 pub(crate) const REDACTION_SCAN_MARGIN: usize = 1_024;
 
 pub(crate) const SESSION_INACTIVITY: Duration = Duration::from_secs(30 * 60);

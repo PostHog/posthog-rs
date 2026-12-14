@@ -110,6 +110,13 @@ impl TestServer {
         custom_events.gate(query).notify_one();
     }
 
+    /// How many calls the tool named `name` has received. A `search_docs`
+    /// call is counted before it waits for its release.
+    pub fn calls(&self, name: &str) -> usize {
+        let received = self.received.lock().unwrap();
+        received.iter().filter(|call| call.tool == name).count()
+    }
+
     /// The arguments the tool named `name` received last.
     pub fn received(&self, name: &str) -> Option<JsonObject> {
         let received = self.received.lock().unwrap();

@@ -4,8 +4,10 @@
 //! are never dropped: each keeps at least its method. The error message is cut,
 //! never dropped, and a required list, such as a listing's tool names, loses
 //! entries from its end only as a last resort. Each entry's size is measured
-//! once and updated as it shrinks. Filler, such as the host's request context,
-//! comes last: it takes only the room the event's own properties leave.
+//! once and updated as it shrinks. The client's capability tokens are never
+//! shortened: they are dropped whole, after every other optional property.
+//! Filler, such as the host's request context, comes last: it takes only the
+//! room the event's own properties leave.
 
 use std::collections::HashMap;
 
@@ -14,7 +16,7 @@ use serde_json::{Map, Value};
 use super::text::truncate;
 use crate::mcp::contract::limits::{HOST_PROPERTIES_HEADROOM, MAX_EVENT_BYTES};
 use crate::mcp::contract::properties::{
-    ERROR_MESSAGE, INPUT_REQUESTS, INPUT_RESPONSES, PARAMETERS, RESPONSE,
+    CLIENT_CAPABILITIES, ERROR_MESSAGE, INPUT_REQUESTS, INPUT_RESPONSES, PARAMETERS, RESPONSE,
 };
 
 /// Each group shrinks together.
@@ -68,6 +70,14 @@ impl<'a> SizedProperties<'a> {
         }
         for key in self.optional_keys_largest_first(required) {
             if self.shrink_or_drop(&[key.as_str()]) {
+                return;
+            }
+        }
+        // A shortened token would name a capability no client declared, so
+        // the tokens go whole, and only once the rest has given way.
+        if self.properties.contains_key(CLIENT_CAPABILITIES) {
+            self.drop(CLIENT_CAPABILITIES);
+            if self.fits() {
                 return;
             }
         }
@@ -132,7 +142,11 @@ impl<'a> SizedProperties<'a> {
         let mut optional: Vec<(&String, &usize)> = self
             .entry_sizes
             .iter()
-            .filter(|(key, _)| !required.contains(&key.as_str()) && key.as_str() != ERROR_MESSAGE)
+            .filter(|(key, _)| {
+                !required.contains(&key.as_str())
+                    && key.as_str() != ERROR_MESSAGE
+                    && key.as_str() != CLIENT_CAPABILITIES
+            })
             .collect();
         optional.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
         optional.into_iter().map(|(key, _)| key.clone()).collect()
@@ -263,6 +277,44 @@ mod tests {
 
     fn properties(value: Value) -> Map<String, Value> {
         value.as_object().cloned().expect("object")
+    }
+
+    fn capability_tokens() -> Value {
+        let tokens: Vec<String> = (0..32)
+            .map(|index| format!("{index:02}{}", "c".repeat(126)))
+            .collect();
+        json!(tokens)
+    }
+
+    #[test]
+    fn capability_tokens_stay_whole_while_other_properties_give_way() {
+        // The tokens are the largest optional property, and cutting them
+        // would be enough to fit; the description gives way instead.
+        let names: Vec<String> = (0..1_450).map(|index| format!("{index:062}")).collect();
+        let mut map = properties(json!({
+            LISTED_TOOL_NAMES: names,
+            CLIENT_CAPABILITIES: capability_tokens(),
+            TOOL_DESCRIPTION: "d".repeat(3_000),
+        }));
+        assert!(serialized_size(&map) > BUDGET);
+        fit_event_size(&mut map, &[LISTED_TOOL_NAMES], &Map::new());
+        assert!(serialized_size(&map) <= BUDGET);
+        assert_eq!(map[CLIENT_CAPABILITIES], capability_tokens());
+        assert!(map[TOOL_DESCRIPTION].as_str().unwrap().len() < 3_000);
+    }
+
+    #[test]
+    fn capability_tokens_are_dropped_whole_when_nothing_else_can_give_way() {
+        // Fits alone, but not with the tokens.
+        let names: Vec<String> = (0..1_500).map(|index| format!("{index:062}")).collect();
+        let mut map = properties(json!({
+            LISTED_TOOL_NAMES: names,
+            CLIENT_CAPABILITIES: capability_tokens(),
+        }));
+        fit_event_size(&mut map, &[LISTED_TOOL_NAMES], &Map::new());
+        assert!(serialized_size(&map) <= BUDGET);
+        assert!(!map.contains_key(CLIENT_CAPABILITIES));
+        assert_eq!(map[LISTED_TOOL_NAMES].as_array().unwrap().len(), 1_500);
     }
 
     #[test]

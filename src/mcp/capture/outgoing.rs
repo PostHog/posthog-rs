@@ -6,7 +6,7 @@ use crate::client::CRATE_VERSION;
 use crate::constants::PROCESS_PERSON_PROFILE_OPT;
 use crate::mcp::bounds::fit_event_size;
 use crate::mcp::contract::properties as key;
-use crate::mcp::contract::{INTERFACE, LIB_NAME};
+use crate::mcp::contract::{events, INTERFACE, LIB_NAME};
 use crate::Event;
 
 const ALWAYS_REQUIRED: [&str; 8] = [
@@ -38,6 +38,16 @@ impl OutgoingEvent {
     pub(crate) fn new(name: &'static str, context: &EventContext) -> Self {
         let mut properties = context.properties();
         properties.insert(key::INTERFACE.to_string(), Value::from(INTERFACE));
+        // A failed call's `$mcp_tool_call` carries the declaration; its
+        // `$exception` does not.
+        if let Some(tokens) = context.client_capabilities.as_ref() {
+            if name != events::EXCEPTION {
+                properties.insert(
+                    key::CLIENT_CAPABILITIES.to_string(),
+                    Value::from(tokens.clone()),
+                );
+            }
+        }
         label_library(&mut properties);
         Self {
             name,
@@ -125,6 +135,7 @@ mod tests {
             client: Default::default(),
             server: Default::default(),
             server_build: None,
+            client_capabilities: None,
             host_properties: Map::new(),
             options: Map::new(),
         }
@@ -171,6 +182,27 @@ mod tests {
             let options = host_options(&host);
             assert_eq!(options.get(PROCESS_PERSON_PROFILE_OPT), expected.as_ref());
         }
+    }
+
+    #[test]
+    fn every_event_but_the_exception_carries_the_declared_capabilities() {
+        let mut declared = context(None);
+        declared.client_capabilities = Some(vec!["sampling".to_string()]);
+        let mut empty = context(None);
+        empty.client_capabilities = Some(Vec::new());
+        for name in [TOOL_CALL, TOOLS_LIST] {
+            let event = OutgoingEvent::new(name, &declared).bounded(&[]);
+            assert_eq!(
+                event.properties[key::CLIENT_CAPABILITIES],
+                json!(["sampling"])
+            );
+            let event = OutgoingEvent::new(name, &empty).into_posthog_event();
+            assert_eq!(event.properties()[key::CLIENT_CAPABILITIES], json!([]));
+            let event = OutgoingEvent::new(name, &context(None));
+            assert!(!event.properties.contains_key(key::CLIENT_CAPABILITIES));
+        }
+        let exception = OutgoingEvent::new(events::EXCEPTION, &declared);
+        assert!(!exception.properties.contains_key(key::CLIENT_CAPABILITIES));
     }
 
     #[test]

@@ -106,6 +106,7 @@ mod tests {
             client: Default::default(),
             server: Default::default(),
             server_build: None,
+            client_capabilities: None,
             host_properties: Default::default(),
             options: Default::default(),
         };

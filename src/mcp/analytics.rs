@@ -5,7 +5,9 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::call::RequestScope;
-use super::capture::{self, ClientIdentity, Delivery, EventContext, OutgoingEvent};
+use super::capture::{
+    self, client_capabilities, ClientIdentity, Delivery, EventContext, OutgoingEvent,
+};
 use super::contract::arguments::{CONTEXT_DESCRIPTION, LLM_MODEL_DESCRIPTION};
 use super::identity::Identity;
 use super::options::McpOptions;
@@ -123,6 +125,7 @@ impl Core {
             client,
             server: scope.server.clone(),
             server_build: self.options.server_build.clone(),
+            client_capabilities: client_capabilities::from_meta(scope.meta),
             host_properties,
         }
     }
