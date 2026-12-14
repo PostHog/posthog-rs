@@ -3010,8 +3010,17 @@ fn check_property_filter_type(property: &Property) -> Result<(), MatchError> {
 fn check_filter_definition(property: &Property) -> Result<(), MatchError> {
     match property.operator.as_str() {
         "exact" | "is_not" | "is_set" | "is_not_set" | "icontains" | "not_icontains"
-        | "starts_with" | "not_starts_with" | "ends_with" | "not_ends_with" | "gt" | "gte"
-        | "lt" | "lte" => Ok(()),
+        | "starts_with" | "not_starts_with" | "ends_with" | "not_ends_with" => Ok(()),
+        "gt" | "gte" | "lt" | "lte" => {
+            parse_finite_number(&property.value)
+                .map(|_| ())
+                .ok_or_else(|| {
+                    MatchError::new(&format!(
+                        "Unable to parse target numeric value: {:?}",
+                        property.value
+                    ))
+                })
+        }
         // Checked when the regex is matched, to lock the regex cache only once.
         "regex" | "not_regex" => Ok(()),
         "is_date_before" | "is_date_after" => parse_date_value(&property.value)
@@ -3278,42 +3287,35 @@ fn value_to_string(value: &serde_json::Value) -> String {
     }
 }
 
+fn parse_finite_number(value: &serde_json::Value) -> Option<f64> {
+    let number = match value {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.parse::<f64>().ok(),
+        _ => None,
+    };
+    number.filter(|n| n.is_finite())
+}
+
+/// Numeric comparison for `gt`/`gte`/`lt`/`lte`. A value that is not a finite
+/// number (`"abc"`, `"inf"`, `"NaN"`) never matches, like the other SDKs.
 fn compare_numeric(
     operator: &str,
     property_value: &serde_json::Value,
     value: &serde_json::Value,
 ) -> bool {
-    let prop_num = match property_value {
-        serde_json::Value::Number(n) => n.as_f64(),
-        serde_json::Value::String(s) => s.parse::<f64>().ok(),
-        _ => None,
+    let (Some(prop), Some(val)) = (
+        parse_finite_number(property_value),
+        parse_finite_number(value),
+    ) else {
+        return false;
     };
 
-    let val_num = match value {
-        serde_json::Value::Number(n) => n.as_f64(),
-        serde_json::Value::String(s) => s.parse::<f64>().ok(),
-        _ => None,
-    };
-
-    if let (Some(prop), Some(val)) = (prop_num, val_num) {
-        match operator {
-            "gt" => val > prop,
-            "gte" => val >= prop,
-            "lt" => val < prop,
-            "lte" => val <= prop,
-            _ => false,
-        }
-    } else {
-        // Fall back to string comparison
-        let prop_str = value_to_string(property_value);
-        let val_str = value_to_string(value);
-        match operator {
-            "gt" => val_str > prop_str,
-            "gte" => val_str >= prop_str,
-            "lt" => val_str < prop_str,
-            "lte" => val_str <= prop_str,
-            _ => false,
-        }
+    match operator {
+        "gt" => val > prop,
+        "gte" => val >= prop,
+        "lt" => val < prop,
+        "lte" => val <= prop,
+        _ => false,
     }
 }
 
@@ -3847,6 +3849,54 @@ mod tests {
 
         properties.insert("score".to_string(), json!(101));
         assert!(!match_property(&prop_lte, &properties).unwrap());
+    }
+
+    #[test]
+    fn numeric_operators_reject_non_numeric_and_non_finite_values() {
+        for operator in ["gt", "gte", "lt", "lte"] {
+            // Unusable property value: a definitive non-match.
+            for (condition, actual) in [
+                (json!(5), json!("abc")),
+                (json!(5), json!("inf")),
+                (json!(5), json!("-inf")),
+                (json!(5), json!("NaN")),
+                (json!(5), json!(" 5")),
+                (json!(5), json!(true)),
+            ] {
+                let prop = Property {
+                    key: "age".to_string(),
+                    value: condition.clone(),
+                    operator: operator.to_string(),
+                    property_type: None,
+                };
+                let mut properties = HashMap::new();
+                properties.insert("age".to_string(), actual.clone());
+                assert!(
+                    !match_property(&prop, &properties).unwrap(),
+                    "{} with property {} vs condition {} must not match",
+                    operator,
+                    actual,
+                    condition
+                );
+            }
+            // Unusable condition: the definition can't be evaluated locally.
+            for condition in [json!("abc"), json!("inf"), json!("NaN"), json!(" 5")] {
+                let prop = Property {
+                    key: "age".to_string(),
+                    value: condition.clone(),
+                    operator: operator.to_string(),
+                    property_type: None,
+                };
+                let mut properties = HashMap::new();
+                properties.insert("age".to_string(), json!(10));
+                assert!(
+                    match_property(&prop, &properties).is_err(),
+                    "{} with condition {} must be inconclusive",
+                    operator,
+                    condition
+                );
+            }
+        }
     }
 
     #[test]
