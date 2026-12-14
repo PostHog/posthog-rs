@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.21.1 — 2026-12-14
+
+### Patch changes
+
+- [1a1978e](https://github.com/posthog/posthog-rs/commit/1a1978e8f7b695a19817bb65f18f0f19aeb28f34) Fix local feature flag evaluation for `gt`, `gte`, `lt` and `lte`: a property value that is not a finite number, such as `"abc"`, `"inf"` or `"NaN"`, no longer matches. Before, it matched by string comparison or as infinity. — Thanks @pcbeingused33!
+
 ## 1.21.0 — 2026-12-14
 
 ### Minor changes
