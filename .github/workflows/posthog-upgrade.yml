@@ -55,6 +55,20 @@ jobs:
           token: ${{ steps.upgrader.outputs.token }}
           persist-credentials: false
 
+      # Revoke the upgrader token before installing the toolchain and running cargo.
+      # The action's post step then only warns that revoking the already-revoked token failed.
+      - name: Revoke upgrader token
+        id: revoke-token
+        if: always() && steps.upgrader.outputs.token != ''
+        env:
+          GH_APP_TOKEN: ${{ steps.upgrader.outputs.token }}
+        run: |
+          curl -fsS --connect-timeout 10 --max-time 30 -X DELETE \
+            -H "Authorization: Bearer $GH_APP_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/installation/token
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -98,13 +112,26 @@ jobs:
         run: |
           echo "branch_name=${PACKAGE_NAME}-$PACKAGE_VERSION" >> "$GITHUB_OUTPUT"
 
+      # A fresh token, minted after cargo ran, so its dependencies never run while a token exists.
+      - name: Get upgrader token for the pull request
+        id: upgrader-pr
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_JS_UPGRADER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_JS_UPGRADER_PRIVATE_KEY }}
+          owner: PostHog
+          repositories: ${{ steps.monorepo.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-members: read
+
       - name: Create main repo pull request
         id: main-repo-pr
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         env:
           HUSKY: "0"
         with:
-          token: ${{ steps.upgrader.outputs.token }}
+          token: ${{ steps.upgrader-pr.outputs.token }}
           # PostHog/posthog requires signed commits, so the bump has to be
           # committed through the GitHub API rather than pushed with git.
           # This works only because the token above comes from a GitHub App.
@@ -131,7 +158,7 @@ jobs:
 
       - name: Assign reviewers
         env:
-          GH_TOKEN: ${{ steps.upgrader.outputs.token }}
+          GH_TOKEN: ${{ steps.upgrader-pr.outputs.token }}
           PR_NUMBER: ${{ steps.main-repo-pr.outputs.pull-request-number }}
         run: |
           gh pr edit "$PR_NUMBER" --repo "$POSTHOG_MONOREPO" --add-reviewer PostHog/client-libraries-approvers --add-reviewer PostHog/team-client-libraries

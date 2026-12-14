@@ -106,14 +106,6 @@ jobs:
           message: "✅ Release approved! Version bump in progress..."
           emoji_reaction: "white_check_mark"
 
-      - name: Get GitHub App token
-        id: releaser
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_PRIVATE_KEY }}
-          permission-contents: write
-
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,8 +133,10 @@ jobs:
       - name: Prepare release with Sampo
         id: sampo-release
         env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
-          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+          # Read-only lookups. `github.token` can't see draft releases, so a draft shows as
+          # "release not found", which the checks below treat as unpublished, like a draft.
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           ABANDON_FFI_VERSION: ${{ inputs.abandon_ffi_version }}
         run: |
@@ -289,6 +283,15 @@ jobs:
             echo "committed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Get GitHub App token
+        id: releaser
+        if: steps.check-changes.outputs.committed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Commit release changes
         id: release-commit
         if: steps.check-changes.outputs.committed == 'true'
@@ -299,6 +302,23 @@ jobs:
           branch: main
         env:
           GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+
+      # Revoke the release token before the publish steps build and run third-party code.
+      # The action's post step then only warns that revoking the already-revoked token failed.
+      - name: Revoke GitHub App token
+        id: revoke-token
+        # A failed revoke doesn't stop the posthog-rs-ffi steps. It skips publishing posthog,
+        # and a later step fails the run.
+        continue-on-error: true
+        if: always() && steps.releaser.outputs.token != ''
+        env:
+          GH_APP_TOKEN: ${{ steps.releaser.outputs.token }}
+        run: |
+          curl -fsS --connect-timeout 10 --max-time 30 -X DELETE \
+            -H "Authorization: Bearer $GH_APP_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/installation/token
 
       # ghcommit-action commits via the GitHub API, so the local working
       # tree still has dirty, staged, and untracked files. Discard them (already committed remotely)
@@ -318,30 +338,40 @@ jobs:
           git checkout --detach "$RELEASE_SHA"
 
       - name: Publish dry-run
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true' && steps.revoke-token.outcome == 'success'
         run: scripts/check-compatibility-crate.sh && cargo publish --workspace --dry-run --locked --package posthog --package posthog-rs
 
       - name: Authenticate with crates.io
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true' && steps.revoke-token.outcome == 'success'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-auth
 
       - name: Configure git identity
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true' && steps.revoke-token.outcome == 'success'
         run: |
           git config user.name "posthog-rs-releaser[bot]"
           git config user.email "posthog-rs-releaser[bot]@users.noreply.github.com"
 
       - name: Publish with Sampo
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true' && steps.revoke-token.outcome == 'success'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: sampo publish
 
+      # A fresh token, minted after the publish steps ran, so their dependencies never run while a token exists.
+      - name: Get GitHub App token for the GitHub Releases
+        id: releaser-release
+        if: ${{ !cancelled() && (steps.sync.outcome == 'success' || steps.sampo-release.outputs.rerun == 'true') }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GH_APP_POSTHOG_RS_RELEASER_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Create GitHub Release
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true' && steps.revoke-token.outcome == 'success'
         env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.releaser-release.outputs.token }}
           NEW_VERSION: ${{ steps.sampo-release.outputs.new_version }}
         run: |
           CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '/^## /{if (flag) exit; flag=1; next} flag; END{if (!flag) print defText}' CHANGELOG.md | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
@@ -349,7 +379,7 @@ jobs:
           gh release create "posthog-v$NEW_VERSION" --target "$(git rev-parse HEAD)" --title "posthog-v$NEW_VERSION" --notes "$CHANGELOG_ENTRY"
 
       - name: Dispatch posthog upgrade for posthog
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true' && steps.revoke-token.outcome == 'success'
         env:
           PACKAGE_VERSION: ${{ steps.sampo-release.outputs.new_version }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -371,7 +401,7 @@ jobs:
         if: ${{ !cancelled() && (steps.sync.outcome == 'success' || steps.sampo-release.outputs.rerun == 'true') }}
         env:
           # The releaser token can see draft releases, which `github.token` can't.
-          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+          GH_TOKEN: ${{ steps.releaser-release.outputs.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           # Prints true or false. Fails on any lookup error other than "release not
@@ -408,7 +438,7 @@ jobs:
         # The GitHub Release is published later, once every platform archive is built.
         if: ${{ !cancelled() && steps.ffi-pending.outputs.version != '' }}
         env:
-          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+          GH_TOKEN: ${{ steps.releaser-release.outputs.token }}
           GH_REPO: ${{ github.repository }}
           FFI_VERSION: ${{ steps.ffi-pending.outputs.version }}
           RELEASE_SHA: ${{ steps.ffi-pending.outputs.sha }}
@@ -424,6 +454,12 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Fail if the GitHub App token wasn't revoked
+        if: ${{ !cancelled() && steps.revoke-token.outcome == 'failure' }}
+        run: |
+          echo "::error::Revoking the GitHub App token failed, so posthog wasn't published. Publish posthog and posthog-rs by hand from the release commit, as RELEASING.md describes under \"a failed crates.io publish isn't retried\"."
+          exit 1
 
       - name: Fail if the posthog release is unfinished
         if: ${{ !cancelled() && steps.sampo-release.outputs.rust_unpublished != '' }}
