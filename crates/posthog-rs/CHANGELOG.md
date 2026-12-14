@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.21.0 — 2026-12-14
+
+### Patch changes
+
+- Updated dependencies: posthog@1.21.0
+
 ## 1.20.2 — 2026-12-10
 
 ### Patch changes

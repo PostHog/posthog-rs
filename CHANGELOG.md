@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.21.0 — 2026-12-14
+
+### Minor changes
+
+- [acd4f51](https://github.com/posthog/posthog-rs/commit/acd4f518aae12c7e45ed25359c32e6607f30433b) `posthog::mcp` records the optional capabilities each request declares. Every MCP event of a request, except a failed call's `$exception`, carries `$mcp_client_capabilities`, the sorted tokens of the keys under `_meta["io.modelcontextprotocol/clientCapabilities"]`, such as `["elicitation", "elicitation.form", "sampling"]`, or `[]` when the request declared none. A request without the key carries no property. Servers on the manual API pass the request's `_meta` to `ToolCallRequest::meta`. — Thanks @gesh!
+
 ## 1.20.2 — 2026-12-10
 
 ### Patch changes
