@@ -1,5 +1,5 @@
 use super::*;
-use crate::client::stateful::{Config, Persistence, Snapshot};
+use crate::client::stateful::{Config, DeliveryOutcome, Persistence, PersistenceOutcome, Snapshot};
 use crate::feature_flag_evaluations::EvaluatedFlagRecord;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -125,6 +125,15 @@ fn config(host: &str) -> Config {
     config.shutdown_timeout = Duration::from_secs(1);
     config.before_send(|_| None);
     config
+}
+
+// Restart tests need a durable snapshot and a released namespace, not a race
+// between the filesystem sync and the fixture's short shutdown deadline.
+fn persist_and_shutdown(client: Client) {
+    assert_eq!(client.flush_blocking().state, PersistenceOutcome::Persisted);
+    let report = client.shutdown_blocking(None);
+    assert_eq!(report.state, PersistenceOutcome::Persisted);
+    assert_eq!(report.delivery, DeliveryOutcome::Stopped);
 }
 
 fn record(payload: Option<Value>) -> EvaluatedFlagRecord {
@@ -852,11 +861,7 @@ fn public_restart_restores_every_cached_record() {
             .len(),
         2
     );
-    assert_eq!(
-        client.shutdown_blocking(None).state,
-        crate::client::stateful::PersistenceOutcome::Persisted
-    );
-    drop(client);
+    persist_and_shutdown(client);
     let restored = Client::init_blocking(make_config());
     let snapshot = restored.state.as_ref().unwrap().snapshot();
     let cache = snapshot.flags.cache.as_ref().unwrap();
@@ -871,11 +876,7 @@ fn public_restart_restores_every_cached_record() {
         cache.flags["fresh"].context.person_properties["plan"],
         "pro"
     );
-    assert_eq!(
-        restored.shutdown_blocking(None).state,
-        crate::client::stateful::PersistenceOutcome::Persisted
-    );
-    drop(restored);
+    persist_and_shutdown(restored);
     server.finish();
     std::fs::remove_dir_all(path).unwrap();
 }
@@ -1015,19 +1016,15 @@ fn default_preload_does_not_delay_runtime_free_async_readiness() {
 
 #[test]
 fn preload_uses_restored_targeting_after_identified_bootstrap_reconciliation() {
-    let server = Server::new(vec![(200, json!({"featureFlags":{"current":true}}))]);
     let directory = std::env::temp_dir().join(format!("posthog-preload-{}", uuid::Uuid::now_v7()));
-    let mut initial = preload_config(&server.host);
+    let mut initial = preload_config("http://127.0.0.1:1");
     initial.preload_feature_flags = false;
     initial.persistence = Persistence::Directory(directory.clone());
     let client = Client::init_blocking(initial);
     client.set_person_properties_for_flags(HashMap::from([("plan".into(), json!("pro"))]), false);
     seed(&client);
-    assert_eq!(
-        client.shutdown_blocking(None).state,
-        crate::stateful::PersistenceOutcome::Persisted
-    );
-    drop(client);
+    persist_and_shutdown(client);
+    let server = Server::new(vec![(200, json!({"featureFlags":{"current":true}}))]);
     let mut next = preload_config(&server.host);
     next.persistence = Persistence::Directory(directory.clone());
     next.bootstrap_anonymous_id = None;
@@ -1057,8 +1054,7 @@ fn preload_uses_restored_targeting_after_identified_bootstrap_reconciliation() {
         .unwrap()
         .flags
         .contains_key("current"));
-    client.shutdown_blocking(None);
-    drop(client);
+    persist_and_shutdown(client);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

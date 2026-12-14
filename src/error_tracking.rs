@@ -2191,6 +2191,7 @@ mod tests {
         let mut reset = PanicHookReset::new(original_hook);
         panic::set_hook(Box::new(|_| {}));
 
+        struct AiBeforeSendPanic;
         let server = MockServer::start();
         let exception_mock = server.mock(|when, then| {
             when.method(POST).body_includes(r#""event":"$exception""#);
@@ -2207,14 +2208,26 @@ mod tests {
             )
             .before_send(|event| {
                 if event.event_name() == "$ai_generation" {
-                    panic!("ai before_send boom");
+                    panic::panic_any(AiBeforeSendPanic);
                 }
                 Some(event)
             })
             .build()
             .unwrap();
         let client = build_test_client(options);
-        install_panic_hook(Arc::clone(&client)).unwrap();
+        // The lock serializes hook installers, not other tests' caught panics.
+        // Route only this panic through the real worker-thread check.
+        let observed = Arc::new(AtomicBool::new(false));
+        let hook_observed = Arc::clone(&observed);
+        let hook_client = Arc::clone(&client);
+        install_hook(move |info| {
+            if !info.payload().is::<AiBeforeSendPanic>() {
+                return Ok(());
+            }
+            hook_observed.store(true, Ordering::Release);
+            capture_panic(&hook_client, info)
+        })
+        .unwrap();
 
         client.capture_ai(Event::new("$ai_generation", "user-1"));
         // The AI flush runs the panicking hook; the second flush delivers
@@ -2223,6 +2236,7 @@ mod tests {
         client.flush_blocking();
         reset.restore();
 
+        assert!(observed.load(Ordering::Acquire), "AI hook did not panic");
         exception_mock.assert_calls(0);
     }
 

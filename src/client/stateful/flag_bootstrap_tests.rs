@@ -128,8 +128,7 @@ fn absent_empty_and_configured_bootstrap_have_distinct_restored_cache_behavior()
         };
         let client = Client::init_blocking(make_config());
         seed(&client);
-        client.shutdown_blocking(None);
-        drop(client);
+        persist_and_shutdown(client);
         let mut next = make_config();
         next.bootstrap_feature_flag_payloads =
             Some(HashMap::from([("old".into(), json!("orphan"))]));
@@ -148,8 +147,7 @@ fn absent_empty_and_configured_bootstrap_have_distinct_restored_cache_behavior()
             assert_eq!(flags["old"].record.payload, Some(json!("old-payload")));
         }
         assert_eq!(state.flag_load.bootstrap.is_some(), mode != 0);
-        client.shutdown_blocking(None);
-        drop(client);
+        persist_and_shutdown(client);
         // Cached values may persist; the setup reporting marker and bootstrap
         // context must never be inferred from that cache on a subsequent start.
         let restored = Client::init_blocking(make_config());
@@ -160,8 +158,7 @@ fn absent_empty_and_configured_bootstrap_have_distinct_restored_cache_behavior()
             state.flags.cache.as_ref().unwrap().flags.len(),
             [1, 0, 2][mode]
         );
-        restored.shutdown_blocking(None);
-        drop(restored);
+        persist_and_shutdown(restored);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
@@ -170,12 +167,11 @@ fn absent_empty_and_configured_bootstrap_have_distinct_restored_cache_behavior()
 fn bootstrap_uses_final_reconciled_identity_before_preload() {
     let directory =
         std::env::temp_dir().join(format!("posthog-bootstrap-id-{}", uuid::Uuid::now_v7()));
-    let server = Server::new(vec![(200, json!({"featureFlags":{}}))]);
-    let mut first = config(&server.host);
+    let mut first = config("http://127.0.0.1:1");
     first.persistence = Persistence::Directory(directory.clone());
     let client = Client::init_blocking(first);
-    client.shutdown_blocking(None);
-    drop(client);
+    persist_and_shutdown(client);
+    let server = Server::new(vec![(200, json!({"featureFlags":{}}))]);
     let mut next = config(&server.host);
     next.persistence = Persistence::Directory(directory.clone());
     next.bootstrap_anonymous_id = None;
@@ -195,8 +191,7 @@ fn bootstrap_uses_final_reconciled_identity_before_preload() {
     assert_eq!(cache.context.distinct_id, "person");
     assert_eq!(cache.context.anonymous_id, "device");
     assert_eq!(cache.flags["keep"].context.distinct_id, "person");
-    client.shutdown_blocking(None);
-    drop(client);
+    persist_and_shutdown(client);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
