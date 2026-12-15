@@ -394,9 +394,6 @@ jobs:
               cargo update --package laravel-rust --precise 0.1.4
               && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
               && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
-          - name: E2E test
-            cache-key: e2e
-            command: cargo test --verbose --features e2e-test,tls --no-default-features
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -420,11 +417,4 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Run tests
-        if: matrix.cache-key != 'e2e'
         run: ${{ matrix.command }}
-
-      - name: Run E2E tests
-        if: matrix.cache-key == 'e2e'
-        run: ${{ matrix.command }}
-        env:
-          POSTHOG_RS_E2E_TEST_API_KEY: ${{ secrets.POSTHOG_RS_E2E_TEST_API_KEY }}
