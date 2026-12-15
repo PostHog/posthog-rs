@@ -2838,8 +2838,14 @@ fn parse_date_value(value: &serde_json::Value) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
 
-    // Try ISO datetime without timezone (treated as UTC, e.g., "2024-06-15T10:30:00" or "2024-06-15 10:30:00")
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+    // Try ISO datetime without timezone (treated as UTC, e.g., "2024-06-15T10:30:00",
+    // "2024-06-15 10:30:00", or "2024-06-15T10:30" with seconds omitted)
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(date_str, fmt) {
             return Some(dt.and_utc());
         }
@@ -4116,6 +4122,12 @@ mod tests {
 
         properties.insert("event_time".to_string(), json!("2024-06-15 10:30:00.001"));
         assert!(match_property(&prop_after, &properties).unwrap());
+
+        properties.insert("event_time".to_string(), json!("2024-06-15T10:31"));
+        assert!(match_property(&prop_after, &properties).unwrap());
+
+        properties.insert("event_time".to_string(), json!("2024-06-15 10:30"));
+        assert!(!match_property(&prop_after, &properties).unwrap());
     }
 
     #[test]
