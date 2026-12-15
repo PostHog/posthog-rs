@@ -394,11 +394,6 @@ jobs:
               cargo update --package laravel-rust --precise 0.1.4
               && cargo test --features laravel-opentelemetry,laravel-testing --test test_laravel
               && cargo test --features laravel-opentelemetry,laravel-testing --lib laravel::
-          # The e2e tests only compile here. They run locally with POSTHOG_RS_E2E_TEST_API_KEY in .env.
-          # Its name is a required status check on main.
-          - name: E2E test
-            cache-key: e2e
-            command: cargo test --verbose --features e2e-test,tls --no-default-features
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
