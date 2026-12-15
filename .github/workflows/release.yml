@@ -45,10 +45,11 @@ jobs:
         run: |
           changeset_count=$(find .sampo/changesets -name '*.md' 2>/dev/null | wc -l)
           ffi_version=$(grep -m1 '^version = ' crates/posthog-rs-ffi/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          published=$(scripts/ffi-release-published.sh "$ffi_version")
           if [ "$changeset_count" -gt 0 ]; then
             echo "has-changesets=true" >> "$GITHUB_OUTPUT"
             echo "Found $changeset_count changeset(s), ready to release"
-          elif [ "$ffi_version" != "0.0.0" ] && [ "$(scripts/ffi-release-published.sh "$ffi_version")" != true ]; then
+          elif [ "$ffi_version" != "0.0.0" ] && [ "$published" != true ]; then
             # Lets a manual run finish a bindings release, for example once a
             # failed run's archives have expired.
             echo "has-changesets=true" >> "$GITHUB_OUTPUT"
@@ -173,6 +174,7 @@ jobs:
             exit 1
           fi
           if [ "$ffi_version" != "$old_ffi_version" ]; then
+            echo "ffi_released=true" >> "$GITHUB_OUTPUT"
             released+=("posthog-rs-ffi-v$ffi_version")
           fi
           title=$(printf '%s, ' "${released[@]}")
@@ -237,6 +239,7 @@ jobs:
         if: steps.plan.outputs.mode == 'finish' || steps.patch.outputs.changed == 'true'
         env:
           MODE: ${{ steps.plan.outputs.mode }}
+          FFI_RELEASED: ${{ steps.plan.outputs.ffi_released }}
         run: |
           version=$(grep -m1 '^version = ' crates/posthog-rs-ffi/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
           if [ "$MODE" = finish ]; then
@@ -247,7 +250,7 @@ jobs:
               exit 1
             fi
             tree=$(git rev-parse "$ref^{tree}")
-          elif git diff --cached --quiet HEAD -- crates/posthog-rs-ffi/Cargo.toml; then
+          elif [ "$FFI_RELEASED" != true ]; then
             echo "This release doesn't bump posthog-rs-ffi."
             exit 0
           else
@@ -390,7 +393,7 @@ jobs:
           PATCH_FILE: ${{ runner.temp }}/release/release.patch
           PATCH_SHA256: ${{ needs.prepare-release.outputs.patch-sha256 }}
           FFI_VERSION: ${{ needs.prepare-release.outputs.ffi_version }}
-          FFI_TREE: ${{ needs.prepare-release.outputs.ffi_tree }}
+          SOURCE: ${{ needs.prepare-release.outputs.source }}
           ABANDON_FFI_VERSION: ${{ inputs.abandon_ffi_version }}
         run: |
           version_of() { grep -m1 '^version = ' "$1" | sed 's/version = "\(.*\)"/\1/'; }
@@ -398,9 +401,11 @@ jobs:
           # steps, so they must not report success over an unfinished posthog
           # release. A later step fails the run once the bindings work is done.
           check_posthog_release() {
-            local version
+            local version published
             version=$(version_of Cargo.toml)
-            if [ "$(scripts/posthog-release-published.sh "$version")" != true ]; then
+            # Called from `||`, where bash ignores `set -e`, so fail explicitly.
+            published=$(scripts/posthog-release-published.sh "$version") || exit 1
+            if [ "$published" != true ]; then
               echo "rust_unpublished=$version" >> "$GITHUB_OUTPUT"
             fi
           }
@@ -412,21 +417,22 @@ jobs:
           echo "$PATCH_SHA256  $PATCH_FILE" | sha256sum --check --strict
           [ -z "$ABANDON_FFI_VERSION" ] || check_posthog_release
           if git apply --index --check "$PATCH_FILE"; then
-            git apply --index "$PATCH_FILE"
-            # The C bindings archives were built before approval from main plus this
-            # patch. Committing on top of a newer main would release different code.
-            if [ -n "$FFI_TREE" ] && [ "$(git write-tree)" != "$FFI_TREE" ]; then
-              echo "::error::main changed while this release waited for approval, so the C bindings archives no longer match it. Nothing was released. Run the Release workflow on main from the Actions tab to prepare a new release."
+            # The patch, its changelog and the C bindings archives were all made
+            # from SOURCE. Committing on top of a newer main would release code
+            # nobody prepared.
+            if [ "$(git rev-parse HEAD)" != "$SOURCE" ]; then
+              echo "::error::main moved from $SOURCE to $(git rev-parse HEAD) while this release waited for approval. Nothing was released. Run the Release workflow on main from the Actions tab to prepare a new release."
               exit 1
             fi
+            git apply --index "$PATCH_FILE"
             echo "commit=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # A rerun of this job after its release commit landed finds this run's
           # bindings version on main, still unpublished. Finish it.
           main_ffi=$(version_of crates/posthog-rs-ffi/Cargo.toml)
-          if [ -n "$FFI_VERSION" ] && [ "$main_ffi" = "$FFI_VERSION" ] \
-            && [ "$(scripts/ffi-release-published.sh "$main_ffi")" != true ]; then
+          main_ffi_published=$(scripts/ffi-release-published.sh "$main_ffi")
+          if [ -n "$FFI_VERSION" ] && [ "$main_ffi" = "$FFI_VERSION" ] && [ "$main_ffi_published" != true ]; then
             echo "::notice::main already has this release's commit. Finishing the posthog-rs-ffi $main_ffi release."
             check_posthog_release
             echo "commit=false" >> "$GITHUB_OUTPUT"
@@ -610,6 +616,7 @@ jobs:
           sha256sum -c ./*.sha256
 
       - name: Check this version is still the one to publish
+        id: ffi-current
         # An old run's "Re-run failed jobs" reuses that run's outputs. After a
         # later run abandons the version and releases a new one, it must not
         # publish the abandoned version.
@@ -627,7 +634,7 @@ jobs:
           fi
 
       - name: Publish the C bindings GitHub Release
-        if: ${{ !cancelled() && steps.ffi-archives.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ffi-current.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ steps.releaser.outputs.token }}
           GH_REPO: ${{ github.repository }}
