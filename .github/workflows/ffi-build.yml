@@ -94,10 +94,11 @@ jobs:
           PATCH_SHA256: ${{ inputs.patch-sha256 }}
         working-directory: .
         run: |
+          # Hash stdin: sha256sum prefixes the line with \ for a Windows path.
           if command -v sha256sum >/dev/null; then
-            actual=$(sha256sum "$PATCH_FILE" | cut -d' ' -f1)
+            actual=$(sha256sum < "$PATCH_FILE" | cut -d' ' -f1)
           else
-            actual=$(shasum -a 256 "$PATCH_FILE" | cut -d' ' -f1)
+            actual=$(shasum -a 256 < "$PATCH_FILE" | cut -d' ' -f1)
           fi
           if [ "$actual" != "$PATCH_SHA256" ]; then
             echo "::error::release.patch has SHA-256 $actual, not $PATCH_SHA256"
