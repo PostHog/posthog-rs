@@ -398,19 +398,7 @@ jobs:
         run: |
           # This job holds the release credentials and has the latest main checked
           # out, which nobody approved, so it runs no scripts from the checkout.
-          # ffi_release_published is an inline copy of scripts/ffi-release-published.sh.
           version_of() { grep -m1 '^version = ' "$1" | sed 's/version = "\(.*\)"/\1/'; }
-          ffi_release_published() {
-            local out
-            if out=$(gh release view "posthog-rs-ffi-v$1" --json isDraft --jq '.isDraft == false' 2>&1); then
-              echo "$out"
-            elif [ "$out" = "release not found" ]; then
-              echo false
-            else
-              echo "::error::Couldn't look up the posthog-rs-ffi-v$1 release: $out" >&2
-              return 1
-            fi
-          }
           posthog_release_published() {
             local crate status tag out
             for crate in posthog posthog-rs; do
@@ -467,16 +455,16 @@ jobs:
             exit 0
           fi
           # A rerun of this job after its release commit landed finds this run's
-          # bindings version on main, still unpublished. Finish it.
+          # bindings version on main. Finish it. If it's already published, the
+          # later steps only check its downloads.
           main_ffi=$(version_of crates/posthog-rs-ffi/Cargo.toml)
-          main_ffi_published=$(ffi_release_published "$main_ffi")
-          if [ -n "$FFI_VERSION" ] && [ "$main_ffi" = "$FFI_VERSION" ] && [ "$main_ffi_published" != true ]; then
+          if [ -n "$FFI_VERSION" ] && [ "$main_ffi" = "$FFI_VERSION" ]; then
             echo "::notice::main already has this release's commit. Finishing the posthog-rs-ffi $main_ffi release."
             check_posthog_release
             echo "commit=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "::error::The release patch no longer applies to main, and main doesn't have this run's unpublished posthog-rs-ffi release. If this run's release commit landed but posthog wasn't published, see RELEASING.md under \"a failed crates.io publish isn't retried\". Otherwise use the latest Release run for main."
+          echo "::error::The release patch no longer applies to main, and main doesn't have this run's posthog-rs-ffi release. If this run's release commit landed but posthog wasn't published, see RELEASING.md under \"a failed crates.io publish isn't retried\". Otherwise use the latest Release run for main."
           exit 1
 
       - name: Commit release changes
