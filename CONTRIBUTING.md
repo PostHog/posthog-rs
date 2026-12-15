@@ -27,6 +27,8 @@ cargo clippy -- -D warnings
 scripts/check-public-api.sh
 ```
 
+The `e2e-test` tests send real events to PostHog. They skip unless `POSTHOG_RS_E2E_TEST_API_KEY` is set, so CI only compiles them. To run them, copy `.env.example` to `.env` and set a project API key.
+
 `crates/posthog-rs-ffi` (the C bindings) is a workspace member so Sampo can release it, but it builds only without `posthog`'s `async-client` feature. A workspace-wide build turns that feature on, so use `--workspace --exclude posthog-rs-ffi` and build the bindings with `-p posthog-rs-ffi`. See [its README](crates/posthog-rs-ffi/README.md#development).
 
 `check-public-api.sh` compares the public API in your working tree with the checked-in `api/public-api.txt` snapshot. If an API change is intentional, run `scripts/check-public-api.sh --update` and review the snapshot diff. It requires:
