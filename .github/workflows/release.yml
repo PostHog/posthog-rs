@@ -503,16 +503,10 @@ jobs:
           components: cargo
           toolchain: stable
 
-      - name: Cache Sampo CLI
-        id: cache-sampo
-        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/sampo
-          key: sampo-0.17.4-${{ runner.os }}-${{ runner.arch }}
-
+      # Not restored from the Actions cache: jobs before approval can write it, and
+      # this binary runs with the crates.io token.
       - name: Install Sampo CLI
-        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true' && steps.cache-sampo.outputs.cache-hit != 'true'
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
         run: cargo install sampo --version 0.17.4 --locked
 
       - name: Publish dry-run
