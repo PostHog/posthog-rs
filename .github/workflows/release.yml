@@ -396,7 +396,45 @@ jobs:
           SOURCE: ${{ needs.prepare-release.outputs.source }}
           ABANDON_FFI_VERSION: ${{ inputs.abandon_ffi_version }}
         run: |
+          # This job holds the release credentials and has the latest main checked
+          # out, which nobody approved, so it runs no scripts from the checkout.
+          # ffi_release_published is an inline copy of scripts/ffi-release-published.sh.
           version_of() { grep -m1 '^version = ' "$1" | sed 's/version = "\(.*\)"/\1/'; }
+          ffi_release_published() {
+            local out
+            if out=$(gh release view "posthog-rs-ffi-v$1" --json isDraft --jq '.isDraft == false' 2>&1); then
+              echo "$out"
+            elif [ "$out" = "release not found" ]; then
+              echo false
+            else
+              echo "::error::Couldn't look up the posthog-rs-ffi-v$1 release: $out" >&2
+              return 1
+            fi
+          }
+          posthog_release_published() {
+            local crate status tag out
+            for crate in posthog posthog-rs; do
+              status=$(curl -s -o /dev/null -w '%{http_code}' -A "posthog-rs-release (github.com/PostHog/posthog-rs)" \
+                "https://crates.io/api/v1/crates/$crate/$1")
+              if [ "$status" = 404 ]; then
+                echo false
+                return 0
+              elif [ "$status" != 200 ]; then
+                echo "::error::Couldn't check whether $crate $1 is on crates.io (HTTP $status)" >&2
+                return 1
+              fi
+            done
+            for tag in "posthog-v$1" "$1"; do
+              if out=$(gh release view "$tag" --json isDraft --jq '.isDraft == false' 2>&1); then
+                echo "$out"
+                return 0
+              elif [ "$out" != "release not found" ]; then
+                echo "::error::Couldn't look up the $tag release: $out" >&2
+                return 1
+              fi
+            done
+            echo false
+          }
           # Runs that finish or abandon a bindings release skip the posthog publish
           # steps, so they must not report success over an unfinished posthog
           # release. A later step fails the run once the bindings work is done.
@@ -404,7 +442,7 @@ jobs:
             local version published
             version=$(version_of Cargo.toml)
             # Called from `||`, where bash ignores `set -e`, so fail explicitly.
-            published=$(scripts/posthog-release-published.sh "$version") || exit 1
+            published=$(posthog_release_published "$version") || exit 1
             if [ "$published" != true ]; then
               echo "rust_unpublished=$version" >> "$GITHUB_OUTPUT"
             fi
@@ -431,7 +469,7 @@ jobs:
           # A rerun of this job after its release commit landed finds this run's
           # bindings version on main, still unpublished. Finish it.
           main_ffi=$(version_of crates/posthog-rs-ffi/Cargo.toml)
-          main_ffi_published=$(scripts/ffi-release-published.sh "$main_ffi")
+          main_ffi_published=$(ffi_release_published "$main_ffi")
           if [ -n "$FFI_VERSION" ] && [ "$main_ffi" = "$FFI_VERSION" ] && [ "$main_ffi_published" != true ]; then
             echo "::notice::main already has this release's commit. Finishing the posthog-rs-ffi $main_ffi release."
             check_posthog_release
