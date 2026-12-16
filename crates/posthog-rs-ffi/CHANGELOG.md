@@ -1,5 +1,15 @@
 # posthog-rs-ffi
 
+## 0.3.0 — 2026-12-16
+
+### Minor changes
+
+- [64f32fb](https://github.com/posthog/posthog-rs/commit/64f32fb98530747894198b4d6cc9c926c099807c) Add stateful client and session replay C bindings (`posthog_stateful_*` and `posthog_string_copy`) to `posthog-rs-ffi` and `include/posthog.h`, supporting persistent identity, consent, sessions, feature flags, callbacks (`before_send`, `on_feature_flags`, `on_error`), and BGRA8888 viewport session replay capture. — Thanks @dustinbyrne!
+
+### Patch changes
+
+- Updated dependencies: posthog@1.21.3
+
 ## 0.2.18 — 2026-12-16
 
 ### Patch changes
