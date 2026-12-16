@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.21.2 — 2026-12-16
+
+### Patch changes
+
+- [49c9d39](https://github.com/posthog/posthog-rs/commit/49c9d394fed50b3751ecac1173b41b7315a09698) Accept naive ISO 8601 datetime strings without a timezone (such as `"2024-06-15T10:30:00"`, `"2024-06-15 10:30:00"`, variants with fractional seconds, and variants without seconds such as `"2024-06-15T10:30"`) as UTC in local feature flag evaluation for `is_date_before` and `is_date_after`. — Thanks @pcbeingused33!
+
 ## 1.21.1 — 2026-12-14
 
 ### Patch changes
