@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use httpmock::{Method::POST, MockServer};
 use posthog::stateful::{
-    Capture, CaptureOutcome, Client, Config, Group, Persistence, PersistenceOutcome, PersonProfiles,
+    Capture, CaptureOutcome, Client, Config, DeliveryOutcome, DrainReport, Group, Persistence,
+    PersistenceOutcome, PersonProfiles,
 };
 use posthog::Event;
 use serde_json::{json, Value};
@@ -42,19 +43,34 @@ fn observed(mut conf: Config) -> (Client, Arc<Mutex<Vec<Event>>>) {
     (Client::init_blocking(conf), events)
 }
 
-struct Directory(std::path::PathBuf);
+struct Directory {
+    path: std::path::PathBuf,
+    server: MockServer,
+}
 impl Directory {
     fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("posthog-properties-{}", Uuid::now_v7())))
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST);
+            then.status(200);
+        });
+        Self {
+            path: std::env::temp_dir().join(format!("posthog-properties-{}", Uuid::now_v7())),
+            server,
+        }
     }
     fn config(&self) -> Config {
         let mut conf = config();
-        conf.persistence = Persistence::Directory(self.0.clone());
-        conf.shutdown_timeout = Duration::from_secs(2);
+        conf.persistence = Persistence::Directory(self.path.clone());
+        conf.host = self.server.base_url();
+        // Shutdown returns once the workers stop; the deadline only bounds the
+        // wait. A loaded runner must not expire it before state is persisted
+        // and storage is released.
+        conf.shutdown_timeout = Duration::from_secs(30);
         conf
     }
     fn state_path(&self) -> std::path::PathBuf {
-        std::fs::read_dir(&self.0)
+        std::fs::read_dir(&self.path)
             .unwrap()
             .next()
             .unwrap()
@@ -73,10 +89,9 @@ impl Directory {
             client.opt_out();
         }
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         let mut state = self.state();
         state["state"][field] = value;
         std::fs::write(self.state_path(), serde_json::to_vec(&state).unwrap()).unwrap();
@@ -86,14 +101,23 @@ impl Directory {
         self.saved_user(false, field, value);
         let client = Client::init_blocking(self.config());
         let id = client.get_distinct_id();
-        client.shutdown_blocking(None);
+        close_before_reopen(client);
         id
     }
 }
 impl Drop for Directory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Shuts down a client whose storage is opened again. The client releases its
+/// storage only after delivery stops, so a reopen after a timed-out shutdown
+/// falls back to memory.
+fn close_before_reopen(client: Client) -> DrainReport {
+    let report = client.shutdown_blocking(None);
+    assert_eq!(report.delivery, DeliveryOutcome::Stopped);
+    report
 }
 
 #[test]
@@ -256,10 +280,9 @@ fn removal_while_out_or_never_and_reset_clear_context_without_events() {
     client.register(properties(json!({"plan":"pro"})));
     client.group(("company", "a"));
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    drop(client);
     let mut conf = directory.config();
     conf.person_profiles = PersonProfiles::Never;
     conf.opt_out = true;
@@ -306,8 +329,10 @@ fn disabled_and_closed_operations_do_not_mutate_persisted_context() {
         let (seed, _) = observed(directory.config());
         seed.register(properties(json!({"plan":"old"})));
         seed.group(("company", "old"));
-        seed.shutdown_blocking(None);
-        drop(seed);
+        assert_eq!(
+            close_before_reopen(seed).state,
+            PersistenceOutcome::Persisted
+        );
         let bytes = std::fs::read(directory.state_path()).unwrap();
         let mut conf = directory.config();
         conf.disabled = disabled;
@@ -335,10 +360,9 @@ fn restart_restores_owned_context_and_removals() {
     ));
     client.group(("company", "a"));
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    drop(client);
     let (client, events) = observed(directory.config());
     client.capture("restored");
     assert_eq!(
@@ -352,10 +376,9 @@ fn restart_restores_owned_context_and_removals() {
     client.remove_group("company");
     client.unregister("object");
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    drop(client);
     let (client, events) = observed(directory.config());
     client.capture("removed");
     let seen = events.lock().unwrap();
@@ -373,10 +396,9 @@ fn invalid_current_records_use_configured_fallback_and_allow_replacement() {
         client.opt_in();
         client.register(properties(json!({"stored":true})));
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         let mut state = directory.state();
         state["state"]["distinct_id"] = invalid;
         std::fs::write(directory.state_path(), serde_json::to_vec(&state).unwrap()).unwrap();
@@ -399,10 +421,9 @@ fn invalid_current_records_use_configured_fallback_and_allow_replacement() {
         client.register(properties(json!({"replacement":true})));
         client.group(("company", "valid"));
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         assert_eq!(
             directory.state()["state"]["groups"],
             json!({"company":"valid"})
@@ -614,10 +635,14 @@ fn queued_context_survives_reset_restart_and_retry_without_reenrichment() {
     let server = MockServer::start();
     let mut offline = server.mock(|when, then| {
         when.method(POST).path("/i/v1/analytics/events");
-        then.status(500);
+        then.status(500).header("Retry-After", "3600");
     });
     let mut conf = directory.config();
     conf.host = server.base_url();
+    // Keep the shutdown budget shorter than the clamped 30 s retry wait so
+    // shutdown stops without resending the 500 batch, while still leaving
+    // enough headroom for a loaded runner to release storage before reopen.
+    conf.shutdown_timeout = Duration::from_secs(15);
     let client = Client::init_blocking(conf);
     client.flush_blocking(); // Initialization readiness does not promise recovery capacity.
     client.register(properties(json!({"plan":"old"})));
@@ -630,12 +655,11 @@ fn queued_context_survives_reset_restart_and_retry_without_reenrichment() {
     offline.assert_calls(1);
     client.reset();
     client.register(properties(json!({"plan":"new"})));
+    let fresh_id = client.get_distinct_id();
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    let fresh_id = client.get_distinct_id();
-    drop(client);
     offline.delete();
     let recovered = server.mock(|when, then| {
         when.method(POST)
@@ -725,10 +749,9 @@ fn registered_depth_boundary_rejects_whole_update_and_preserves_other_durable_st
         client.group(("company", "a"));
         client.opt_out();
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         let (client, _) = observed(directory.config());
         assert!(client.is_opt_out());
         assert_eq!(directory.state()["state"]["groups"], json!({"company":"a"}));
