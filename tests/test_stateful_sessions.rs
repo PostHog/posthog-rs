@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use httpmock::{Method::POST, MockServer};
 use posthog::stateful::{
-    Capture, CaptureOutcome, Client, Config, Persistence, PersistenceOutcome, SessionMode,
-    SessionPersistence,
+    Capture, CaptureOutcome, Client, Config, DeliveryOutcome, DrainReport, Persistence,
+    PersistenceOutcome, SessionMode, SessionPersistence,
 };
 use posthog::Event;
 use serde_json::{json, Value};
@@ -42,7 +42,10 @@ impl Directory {
         let mut conf = config();
         conf.persistence = Persistence::Directory(self.0.clone());
         conf.session_persistence = SessionPersistence::Persistent;
-        conf.shutdown_timeout = Duration::from_secs(2);
+        // Shutdown returns once the workers stop; the deadline only bounds the
+        // wait. A loaded runner must not expire it before state is persisted
+        // and storage is released.
+        conf.shutdown_timeout = Duration::from_secs(30);
         conf.before_send(|_| None);
         conf
     }
@@ -66,6 +69,22 @@ impl Drop for Directory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Shuts down a client whose storage is opened again. The client releases its
+/// storage only after delivery stops, so a reopen after a timed-out shutdown
+/// falls back to memory.
+fn close_before_reopen(client: Client) -> DrainReport {
+    let report = client.shutdown_blocking(None);
+    assert_eq!(report.delivery, DeliveryOutcome::Stopped);
+    report
+}
+
+#[cfg(feature = "async-client")]
+async fn close_before_reopen_async(client: Client) -> DrainReport {
+    let report = client.shutdown(None).await;
+    assert_eq!(report.delivery, DeliveryOutcome::Stopped);
+    report
 }
 
 #[test]
@@ -225,17 +244,15 @@ fn persistent_session_continues_but_memory_mode_clears_disk_session() {
     let id = client.get_session_id().unwrap();
     client.capture("touch");
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    drop(client);
     assert_eq!(directory.state()["version"], 1);
     assert_eq!(directory.state()["state"]["session"]["id"], id.to_string());
     let client = Client::init_blocking(directory.config());
     assert!(client.is_session_active());
     assert_eq!(client.get_session_id(), Some(id));
-    client.shutdown_blocking(None);
-    drop(client);
+    close_before_reopen(client);
     let mut conf = directory.config();
     conf.session_persistence = SessionPersistence::Memory;
     let client = Client::init_blocking(conf);
@@ -243,10 +260,9 @@ fn persistent_session_continues_but_memory_mode_clears_disk_session() {
     assert_ne!(client.get_session_id(), Some(id));
     client.register(HashMap::from([("plan".into(), json!("pro"))]));
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    drop(client);
     assert_eq!(directory.state()["state"]["session"], Value::Null);
     let client = Client::init_blocking(directory.config());
     assert!(!client.is_session_active());
@@ -277,8 +293,10 @@ fn reset_clears_persisted_session_and_retains_manual_policy() {
     assert!(client.is_session_active());
     client.reset();
     assert_eq!(client.get_session_id(), None);
-    client.shutdown_blocking(None);
-    drop(client);
+    assert_eq!(
+        close_before_reopen(client).state,
+        PersistenceOutcome::Persisted
+    );
     assert_eq!(directory.state()["state"]["session"], Value::Null);
 }
 
@@ -289,8 +307,7 @@ fn invalid_optional_session_cache_is_repaired_without_discarding_identity() {
     let identity = client.get_distinct_id();
     client.session_activity();
     assert_eq!(client.flush_blocking().state, PersistenceOutcome::Persisted);
-    client.shutdown_blocking(None);
-    drop(client);
+    close_before_reopen(client);
     let valid = directory.state();
     assert_eq!(valid["version"], 1);
     for invalid in [
@@ -307,10 +324,9 @@ fn invalid_optional_session_cache_is_repaired_without_discarding_identity() {
         assert!(!client.is_session_active());
         assert!(client.get_session_id().is_some());
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         assert!(directory.state()["state"]["session"].is_object());
     }
 }
@@ -321,8 +337,10 @@ fn expired_or_future_wall_timing_is_not_restored_but_identity_survives() {
     let client = Client::init_blocking(directory.config());
     client.identify("person");
     client.start_session();
-    client.shutdown_blocking(None);
-    drop(client);
+    assert_eq!(
+        close_before_reopen(client).state,
+        PersistenceOutcome::Persisted
+    );
     let original = directory.state();
     for (started, activity) in [(1u64, 1u64), (u64::MAX, u64::MAX)] {
         let mut value = original.clone();
@@ -332,8 +350,10 @@ fn expired_or_future_wall_timing_is_not_restored_but_identity_survives() {
         let client = Client::init_blocking(directory.config());
         assert_eq!(client.get_distinct_id(), "person");
         assert!(!client.is_session_active());
-        client.shutdown_blocking(None);
-        drop(client);
+        assert_eq!(
+            close_before_reopen(client).state,
+            PersistenceOutcome::Persisted
+        );
         assert_eq!(directory.state()["state"]["session"], Value::Null);
     }
 }
@@ -358,10 +378,9 @@ fn session_state_write_failure_preserves_live_session_and_retries() {
     let next = client.get_session_id();
     std::fs::remove_dir(temp).unwrap();
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    drop(client);
     let client = Client::init_blocking(directory.config());
     assert!(client.is_session_active());
     assert_eq!(client.get_session_id(), next);
@@ -437,13 +456,16 @@ fn recovery_sends_queued_events_with_their_original_session() {
     let server = MockServer::start();
     let mut reject = server.mock(|when, then| {
         when.method(POST);
-        then.status(503);
+        then.status(503).header("Retry-After", "3600");
     });
     let configure = || {
         let mut conf = config();
         conf.host = server.base_url();
         conf.persistence = Persistence::Directory(directory.0.clone());
-        conf.shutdown_timeout = Duration::from_millis(100);
+        // Keep the shutdown budget shorter than the clamped 30 s retry wait so
+        // shutdown stops without resending the 503 batch, while still leaving
+        // enough headroom for a loaded runner to release storage before reopen.
+        conf.shutdown_timeout = Duration::from_secs(15);
         conf
     };
     let client = Client::init_blocking(configure());
@@ -459,8 +481,10 @@ fn recovery_sends_queued_events_with_their_original_session() {
     client.session_activity();
     assert!(client.is_session_active());
     assert_ne!(client.get_session_id(), Some(old));
-    client.shutdown_blocking(None);
-    drop(client);
+    assert_eq!(
+        close_before_reopen(client).state,
+        PersistenceOutcome::Persisted
+    );
     reject.delete();
     let accept = server.mock(|when, then| {
         when.method(POST)
@@ -474,8 +498,11 @@ fn recovery_sends_queued_events_with_their_original_session() {
     let client = Client::init_blocking(conf);
     client.flush_blocking();
     assert!(!client.is_session_active());
-    client.shutdown_blocking(None);
     accept.assert_calls(1);
+    assert_eq!(
+        client.shutdown_blocking(None).delivery,
+        DeliveryOutcome::Stopped
+    );
 }
 
 #[test]
@@ -516,11 +543,13 @@ fn async_initialization_and_drains_share_session_persistence_without_runtime() {
         let client = Client::init(directory.config()).await;
         let id = client.get_session_id();
         assert_eq!(client.flush().await.state, PersistenceOutcome::Persisted);
-        client.shutdown(None).await;
-        drop(client);
+        close_before_reopen_async(client).await;
         let client = Client::init(directory.config()).await;
         assert_eq!(client.get_session_id(), id);
-        client.shutdown(None).await;
+        assert_eq!(
+            client.shutdown(None).await.delivery,
+            DeliveryOutcome::Stopped
+        );
     });
 }
 
