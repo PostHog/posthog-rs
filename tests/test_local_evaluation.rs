@@ -1326,14 +1326,14 @@ async fn test_no_etag_from_server() {
     let mut poller = AsyncFlagPoller::new(config, cache.clone());
     poller.start().await;
 
-    wait_for_calls_async(&mock, 2).await;
+    wait_for_calls_async(&mock, 3).await;
 
     poller.stop().await;
     unexpected_etag.assert_calls(0);
 
     // Should have made multiple requests (initial + polls), all without If-None-Match
     assert!(
-        mock.calls() >= 2,
+        mock.calls() >= 3,
         "Should have made multiple requests without ETag"
     );
 
@@ -1539,14 +1539,14 @@ fn test_sync_no_etag_from_server() {
     let mut poller = FlagPoller::new(config, cache.clone());
     poller.start();
 
-    wait_for_calls(&mock, 2);
+    wait_for_calls(&mock, 3);
 
     poller.stop();
     unexpected_etag.assert_calls(0);
 
     // Should have made multiple requests (initial + polls), all without If-None-Match
     assert!(
-        mock.calls() >= 2,
+        mock.calls() >= 3,
         "Should have made multiple requests without ETag"
     );
 
