@@ -1183,7 +1183,7 @@ async fn test_etag_sent_on_second_poll() {
     let mut poller = AsyncFlagPoller::new(config, cache.clone());
     poller.start().await;
 
-    wait_for_calls_async(&etag_mock, 1).await;
+    wait_for_calls_async(&etag_mock, 2).await;
     poller.stop().await;
     assert!(no_etag_mock.calls() >= 1);
 
@@ -1264,7 +1264,7 @@ async fn test_304_preserves_cache() {
         "Flag should be loaded initially"
     );
 
-    wait_for_calls_async(&etag_mock, 1).await;
+    wait_for_calls_async(&etag_mock, 2).await;
 
     poller.stop().await;
 
@@ -1400,7 +1400,7 @@ fn test_sync_etag_sent_on_second_poll() {
     let mut poller = FlagPoller::new(config, cache.clone());
     poller.start();
 
-    wait_for_calls(&etag_mock, 1);
+    wait_for_calls(&etag_mock, 2);
     poller.stop();
     assert!(no_etag_mock.calls() >= 1);
 
@@ -1478,7 +1478,7 @@ fn test_sync_304_preserves_cache() {
         "Flag should be loaded initially"
     );
 
-    wait_for_calls(&etag_mock, 1);
+    wait_for_calls(&etag_mock, 2);
 
     poller.stop();
 

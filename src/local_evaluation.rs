@@ -1157,6 +1157,16 @@ impl AsyncFlagPoller {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        // Hold the task slot from the stop check until the handle is stored.
+        // `signal_stop` sets the stop flag before taking the slot, so it either
+        // makes this check fail or finds the stored handle and aborts it.
+        let mut read_retry_task = self
+            .read_retry_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.stop_signal.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(load) = FirstLoadRetry::start_read_retry(&self.first_load_retry, Instant::now())
         else {
             return;
@@ -1176,10 +1186,7 @@ impl AsyncFlagPoller {
                     .await;
             let _ = load.finish(result);
         });
-        *self
-            .read_retry_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(task);
+        *read_retry_task = Some(task);
     }
 
     fn abort_read_retry(&self) {
