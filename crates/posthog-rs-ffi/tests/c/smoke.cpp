@@ -9,6 +9,14 @@
 
 static_assert(sizeof(PostHogStatus) == sizeof(int32_t), "PostHogStatus must match the library");
 static_assert(sizeof(PostHogFlagState) == sizeof(int32_t), "PostHogFlagState must match the library");
+static_assert(sizeof(PostHogPersonProfiles) == sizeof(int32_t), "PostHogPersonProfiles must match the library");
+static_assert(sizeof(PostHogSessionMode) == sizeof(int32_t), "PostHogSessionMode must match the library");
+static_assert(sizeof(PostHogFlagReporting) == sizeof(int32_t), "PostHogFlagReporting must match the library");
+static_assert(sizeof(PostHogCaptureOutcome) == sizeof(int32_t), "PostHogCaptureOutcome must match the library");
+static_assert(sizeof(PostHogPersistenceOutcome) == sizeof(int32_t), "PostHogPersistenceOutcome must match the library");
+static_assert(sizeof(PostHogDeliveryOutcome) == sizeof(int32_t), "PostHogDeliveryOutcome must match the library");
+static_assert(sizeof(PostHogFrameUnavailable) == sizeof(int32_t), "PostHogFrameUnavailable must match the library");
+static_assert(sizeof(PostHogSubmitOutcome) == sizeof(int32_t), "PostHogSubmitOutcome must match the library");
 
 int main() {
   std::unique_ptr<PostHogOptions, decltype(&posthog_options_free)> options(
@@ -30,6 +38,21 @@ int main() {
   if (posthog_flags_get_flag(flags, "beta", &state, nullptr) != POSTHOG_STATUS_OK) return 7;
   posthog_flags_free(flags);
   if (state != POSTHOG_FLAG_STATE_NOT_FOUND) return 6;
+
+  std::unique_ptr<PostHogStatefulConfig, decltype(&posthog_stateful_config_free)> stateful_cfg(
+      posthog_stateful_config_new("phc_smoke"), posthog_stateful_config_free);
+  if (!stateful_cfg) return 8;
+  if (posthog_stateful_config_set_storage_dir(stateful_cfg.get(), nullptr) != POSTHOG_STATUS_OK) return 9;
+  if (posthog_stateful_config_set_disabled(stateful_cfg.get(), true) != POSTHOG_STATUS_OK) return 10;
+  std::unique_ptr<PostHogStatefulClient, decltype(&posthog_stateful_client_free)> stateful_client(
+      posthog_stateful_client_new(stateful_cfg.get()), posthog_stateful_client_free);
+  if (!stateful_client) return 11;
+  if (!posthog_stateful_is_disabled(stateful_client.get())) return 12;
+  if (posthog_stateful_is_session_active(stateful_client.get())) return 13;
+  if (posthog_stateful_replay_is_active(stateful_client.get())) return 14;
+  PostHogCaptureOutcome capture_outcome = POSTHOG_CAPTURE_ACCEPTED;
+  if (posthog_stateful_capture(stateful_client.get(), "smoke", nullptr, nullptr, &capture_outcome) != POSTHOG_STATUS_OK) return 15;
+  if (capture_outcome != POSTHOG_CAPTURE_DISABLED) return 16;
 
   std::printf("posthog-rs-ffi OK\n");
   return 0;
