@@ -30,6 +30,15 @@ use crate::client::{OnErrorHook, StorageOperation};
 #[non_exhaustive]
 pub enum Persistence {
     /// OS local application-data directory, with a project/instance namespace.
+    ///
+    /// Resolves `$HOME/Library/Application Support` on Apple platforms and
+    /// `$XDG_DATA_HOME` (or `$HOME/.local/share`) on other Unix platforms,
+    /// falling back to the user's passwd entry when `$HOME` is unset. On
+    /// Windows, resolves `%LOCALAPPDATA%` (or `%USERPROFILE%\AppData\Local`)
+    /// rather than querying Win32 `SHGetKnownFolderPath`; applications that
+    /// rely on redirected Known Folders without `%LOCALAPPDATA%` or run in
+    /// stripped environments should pass [`Persistence::Directory`] explicitly.
+    ///
     /// The directory is per user, not per application: applications that use
     /// the same project token and instance name share one identity and queue.
     /// Use [`Persistence::Directory`] with an application-specific root to
@@ -416,14 +425,23 @@ fn resolve_windows_data_local_dir(
     non_empty_path(user_profile).map(|path| path.join("AppData").join("Local"))
 }
 
+#[cfg(unix)]
+fn unix_home_dir() -> Option<std::ffi::OsString> {
+    // `std::env::home_dir` checks `$HOME` and falls back to the Unix passwd entry
+    // without extra dependencies or `unsafe`. Undeprecated in Rust 1.87; keep
+    // `#[allow(deprecated)]` for MSRV 1.78.
+    #[allow(deprecated)]
+    std::env::home_dir().map(PathBuf::into_os_string)
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn data_local_dir() -> Option<PathBuf> {
-    resolve_apple_data_local_dir(std::env::var_os("HOME"))
+    resolve_apple_data_local_dir(unix_home_dir())
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
 fn data_local_dir() -> Option<PathBuf> {
-    resolve_xdg_data_local_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    resolve_xdg_data_local_dir(std::env::var_os("XDG_DATA_HOME"), unix_home_dir())
 }
 
 #[cfg(windows)]

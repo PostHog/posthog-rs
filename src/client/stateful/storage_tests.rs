@@ -161,11 +161,12 @@ fn platform_default_matches_the_os_local_data_directory_without_creating_it() {
     let actual = Persistence::Automatic.path("scope", data_local_dir);
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let expected = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|home| home.join("Library/Application Support"));
+    let expected = {
+        #[allow(deprecated)]
+        std::env::home_dir()
+            .filter(|path| path.is_absolute())
+            .map(|home| home.join("Library/Application Support"))
+    };
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
     let expected = std::env::var_os("XDG_DATA_HOME")
@@ -173,9 +174,8 @@ fn platform_default_matches_the_os_local_data_directory_without_creating_it() {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+            #[allow(deprecated)]
+            std::env::home_dir()
                 .filter(|path| path.is_absolute())
                 .map(|home| home.join(".local/share"))
         });
