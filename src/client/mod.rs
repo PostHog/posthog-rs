@@ -308,6 +308,9 @@ pub struct ClientOptions {
     enable_local_evaluation: bool,
 
     /// Interval for polling flag definitions, in seconds. Defaults to `30`.
+    /// Values below `5` are raised to `5` with a warning. `0` disables
+    /// automatic polling; definitions still load at startup and on
+    /// `reload_feature_flags`.
     #[builder(default = "30")]
     poll_interval_seconds: u64,
 
@@ -647,6 +650,12 @@ pub(crate) mod tests {
 
     use super::{redirect_policy, ClientOptions, ClientOptionsBuilder, MAX_REDIRECTS};
     use crate::endpoints::{EU_INGESTION_ENDPOINT, US_INGESTION_ENDPOINT};
+
+    #[test]
+    fn poll_interval_defaults_to_30_seconds() {
+        let options = ClientOptionsBuilder::default().build().unwrap();
+        assert_eq!(options.poll_interval_seconds, 30);
+    }
 
     #[test]
     fn trims_whitespace_sensitive_options() {

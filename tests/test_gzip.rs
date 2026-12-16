@@ -113,7 +113,7 @@ fn local_evaluation_config(server: &MockServer) -> LocalEvaluationConfig {
         secret_key: "test_personal_key".to_string(),
         project_api_key: "test_project_key".to_string(),
         api_host: server.base_url(),
-        poll_interval: Duration::from_millis(50),
+        poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
     }
 }
@@ -126,8 +126,8 @@ fn blocking_local_evaluation_decodes_gzip_definitions_and_keeps_them_on_304() {
     let mut poller = FlagPoller::new(local_evaluation_config(&server), cache.clone());
     poller.start();
     assert!(cache.get_flag("gzipped-flag").is_some());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while not_modified.calls() < 2 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while not_modified.calls() < 1 {
         assert!(
             Instant::now() < deadline,
             "the poller sent no If-None-Match"
@@ -239,8 +239,8 @@ mod nonblocking {
         let mut poller = AsyncFlagPoller::new(local_evaluation_config(&server), cache.clone());
         poller.start().await;
         assert!(cache.get_flag("gzipped-flag").is_some());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while not_modified.calls_async().await < 2 {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while not_modified.calls_async().await < 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

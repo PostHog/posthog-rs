@@ -46,6 +46,23 @@ fn sleep_until_stop(stop_signal: &AtomicBool, duration: Duration) -> bool {
     stop_signal.load(Ordering::Relaxed)
 }
 
+/// Shortest interval between automatic definition polls.
+const MIN_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Raise a positive interval below [`MIN_POLL_INTERVAL`] to the minimum,
+/// logging a warning. Zero, which disables automatic polling, is kept.
+fn normalize_poll_interval(poll_interval: Duration) -> Duration {
+    if poll_interval.is_zero() || poll_interval >= MIN_POLL_INTERVAL {
+        return poll_interval;
+    }
+    warn!(
+        requested_ms = poll_interval.as_millis() as u64,
+        minimum_secs = MIN_POLL_INTERVAL.as_secs(),
+        "Feature flag poll interval is below the minimum; raised to the minimum"
+    );
+    MIN_POLL_INTERVAL
+}
+
 /// Fire the `on_error` hooks for a failed definitions poll. The personal API
 /// key is never included — only the cause and HTTP status are surfaced.
 fn report_local_eval_error(hooks: &[OnErrorHook], status: Option<u16>, error: &Error) {
@@ -439,7 +456,10 @@ pub struct LocalEvaluationConfig {
     /// PostHog API host URL (for example, `https://us.i.posthog.com`).
     /// Use `https://eu.i.posthog.com` for EU-hosted projects.
     pub api_host: String,
-    /// How often to poll for updated flag definitions
+    /// How often to poll for updated flag definitions. Intervals below 5
+    /// seconds are raised to 5 seconds with a warning. Zero disables automatic
+    /// polling: the pollers still load definitions on start and on
+    /// `load_flags`, but schedule no recurring fetch.
     pub poll_interval: Duration,
     /// Timeout for API requests
     pub request_timeout: Duration,
@@ -495,10 +515,11 @@ impl FlagPoller {
     }
 
     pub(crate) fn with_http_client(
-        config: LocalEvaluationConfig,
+        mut config: LocalEvaluationConfig,
         cache: FlagCache,
         client: Option<reqwest::blocking::Client>,
     ) -> Self {
+        config.poll_interval = normalize_poll_interval(config.poll_interval);
         let client = client.or_else(|| {
             http_client_or_warn(
                 reqwest::blocking::Client::builder()
@@ -542,6 +563,7 @@ impl FlagPoller {
     ///
     /// Performs an initial synchronous load, then refreshes definitions in the
     /// background until [`FlagPoller::stop`] is called or the poller is dropped.
+    /// With a zero poll interval, only the initial load runs.
     pub fn start(&mut self) {
         // Without an HTTP client the thread could only log failures, so keep
         // the poller stopped instead of starting it.
@@ -559,6 +581,11 @@ impl FlagPoller {
         match self.load_flags() {
             Ok(()) => info!("Initial flag definitions loaded successfully"),
             Err(e) => warn!(error = %e, "Failed to load initial flags, will retry on next poll"),
+        }
+
+        if self.config.poll_interval.is_zero() {
+            info!("Automatic flag definition polling is disabled");
+            return;
         }
 
         let config = self.config.clone();
@@ -752,10 +779,11 @@ impl AsyncFlagPoller {
     }
 
     pub(crate) fn with_http_client(
-        config: LocalEvaluationConfig,
+        mut config: LocalEvaluationConfig,
         cache: FlagCache,
         client: Option<reqwest::Client>,
     ) -> Self {
+        config.poll_interval = normalize_poll_interval(config.poll_interval);
         let client = client.or_else(|| {
             http_client_or_warn(
                 reqwest::Client::builder()
@@ -798,6 +826,7 @@ impl AsyncFlagPoller {
     /// Performs an initial async load, then refreshes definitions in the
     /// background until [`AsyncFlagPoller::stop`] is called or the poller is
     /// dropped.
+    /// With a zero poll interval, only the initial load runs.
     pub async fn start(&mut self) {
         // Without an HTTP client the task could only log failures, so keep the
         // poller stopped instead of starting it.
@@ -825,6 +854,12 @@ impl AsyncFlagPoller {
         match self.load_flags().await {
             Ok(()) => info!("Initial flag definitions loaded successfully"),
             Err(e) => warn!(error = %e, "Failed to load initial flags, will retry on next poll"),
+        }
+
+        if self.config.poll_interval.is_zero() {
+            info!("Automatic flag definition polling is disabled");
+            *self.is_running.write().await = false;
+            return;
         }
 
         let config = self.config.clone();
@@ -1304,6 +1339,154 @@ mod tests {
             poll_interval: Duration::from_secs(30),
             request_timeout: Duration::from_secs(1),
         }
+    }
+
+    fn definitions_server() -> (httpmock::MockServer, LocalEvaluationConfig) {
+        let server = httpmock::MockServer::start();
+        let config = LocalEvaluationConfig {
+            api_host: server.base_url(),
+            ..poller_config()
+        };
+        (server, config)
+    }
+
+    fn definitions_mock(server: &httpmock::MockServer) -> httpmock::Mock<'_> {
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(200)
+                .json_body(json!({"flags": [], "group_type_mapping": {}, "cohorts": {}}));
+        })
+    }
+
+    #[test]
+    fn poll_intervals_below_the_minimum_are_raised_with_a_warning() {
+        for requested in [
+            Duration::from_millis(1),
+            Duration::from_secs(1),
+            Duration::from_millis(4999),
+        ] {
+            let (poller, logs) = crate::client::tests::with_logs(|| {
+                FlagPoller::new(
+                    LocalEvaluationConfig {
+                        poll_interval: requested,
+                        ..poller_config()
+                    },
+                    FlagCache::new(),
+                )
+            });
+            assert_eq!(poller.config.poll_interval, MIN_POLL_INTERVAL);
+            assert_eq!(
+                logs.matches("poll interval is below the minimum").count(),
+                1,
+                "{}",
+                logs
+            );
+        }
+    }
+
+    #[test]
+    fn poll_intervals_at_or_above_the_minimum_and_zero_are_kept_without_a_warning() {
+        for requested in [Duration::ZERO, MIN_POLL_INTERVAL, Duration::from_secs(30)] {
+            let (poller, logs) = crate::client::tests::with_logs(|| {
+                FlagPoller::new(
+                    LocalEvaluationConfig {
+                        poll_interval: requested,
+                        ..poller_config()
+                    },
+                    FlagCache::new(),
+                )
+            });
+            assert_eq!(poller.config.poll_interval, requested);
+            assert!(!logs.contains("below the minimum"), "{}", logs);
+        }
+    }
+
+    #[test]
+    fn a_zero_poll_interval_loads_once_and_starts_no_polling_thread() {
+        let (server, config) = definitions_server();
+        let definitions = definitions_mock(&server);
+        let mut poller = FlagPoller::new(
+            LocalEvaluationConfig {
+                poll_interval: Duration::ZERO,
+                ..config
+            },
+            FlagCache::new(),
+        );
+
+        poller.start();
+        definitions.assert_calls(1);
+        assert!(poller.thread_handle.is_none());
+
+        poller.load_flags().unwrap();
+        definitions.assert_calls(2);
+        poller.stop();
+    }
+
+    #[test]
+    fn a_zero_poll_interval_starts_no_polling_thread_after_a_failed_initial_load() {
+        let mut poller = FlagPoller::new(
+            LocalEvaluationConfig {
+                poll_interval: Duration::ZERO,
+                ..poller_config()
+            },
+            FlagCache::new(),
+        );
+
+        poller.start();
+        assert!(poller.thread_handle.is_none());
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test]
+    async fn an_async_poller_raises_poll_intervals_below_the_minimum() {
+        let poller = AsyncFlagPoller::new(
+            LocalEvaluationConfig {
+                poll_interval: Duration::from_secs(1),
+                ..poller_config()
+            },
+            FlagCache::new(),
+        );
+        assert_eq!(poller.config.poll_interval, MIN_POLL_INTERVAL);
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test]
+    async fn an_async_zero_poll_interval_loads_once_and_starts_no_polling_task() {
+        let (server, config) = definitions_server();
+        let definitions = definitions_mock(&server);
+        let mut poller = AsyncFlagPoller::new(
+            LocalEvaluationConfig {
+                poll_interval: Duration::ZERO,
+                ..config
+            },
+            FlagCache::new(),
+        );
+
+        poller.start().await;
+        definitions.assert_calls_async(1).await;
+        assert!(poller.task_handle.is_none());
+        assert!(!poller.is_running().await);
+
+        poller.load_flags().await.unwrap();
+        definitions.assert_calls_async(2).await;
+        poller.stop().await;
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test]
+    async fn an_async_zero_poll_interval_starts_no_polling_task_after_a_failed_initial_load() {
+        let mut poller = AsyncFlagPoller::new(
+            LocalEvaluationConfig {
+                poll_interval: Duration::ZERO,
+                ..poller_config()
+            },
+            FlagCache::new(),
+        );
+
+        poller.start().await;
+        assert!(poller.task_handle.is_none());
+        assert!(!poller.is_running().await);
     }
 
     #[test]

@@ -411,6 +411,9 @@ pub unsafe extern "C" fn posthog_options_set_max_capture_attempts(
 }
 
 /// Interval for polling local evaluation definitions in seconds. Defaults to 30.
+/// Values below 5 are raised to 5 with a warning. 0 disables automatic polling;
+/// definitions still load when the client is created and on
+/// `posthog_reload_feature_flags`.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_options_set_poll_interval_seconds(
     options: *mut PostHogOptions,

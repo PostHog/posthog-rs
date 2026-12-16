@@ -601,8 +601,9 @@ fn shutdown_stops_flag_requests_and_the_poller() {
         let status = posthog_reload_feature_flags(client);
         assert_eq!(status, PostHogStatus::POSTHOG_STATUS_INVALID_ARGUMENT);
 
-        // Longer than the poll interval, so a running poller would have fetched again.
-        std::thread::sleep(std::time::Duration::from_millis(1600));
+        // Longer than the 5-second minimum interval the 1-second setting is
+        // raised to, so a running poller would have fetched again.
+        std::thread::sleep(std::time::Duration::from_millis(5600));
         assert_eq!(
             definitions.calls(),
             definitions_at_shutdown,
