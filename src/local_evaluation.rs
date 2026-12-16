@@ -80,13 +80,16 @@ fn first_load_retry_backoff(failed_attempts: u32) -> Duration {
 
 /// Tracks definition loads so that, while automatic polling is disabled, flag
 /// reads retry a failed first load with a backoff, one load at a time, until
-/// any load succeeds.
+/// any load succeeds. It also orders loads so an older one never replaces
+/// definitions published by a newer one.
 #[derive(Default)]
 struct FirstLoadRetry {
     loaded: bool,
     loads_in_flight: u32,
     failed_attempts: u32,
     next_attempt_at: Option<Instant>,
+    loads_started: u64,
+    published_load: u64,
 }
 
 impl FirstLoadRetry {
@@ -100,22 +103,21 @@ impl FirstLoadRetry {
         {
             return None;
         }
-        state.loads_in_flight += 1;
-        drop(state);
-        Some(LoadInFlight {
-            retry: retry.clone(),
-            succeeded: false,
-        })
+        Some(state.begin(retry))
     }
 
     /// Starts a manual or startup load, which the backoff does not limit.
     fn start_load(retry: &Arc<Mutex<Self>>) -> LoadInFlight {
-        retry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .loads_in_flight += 1;
+        retry.lock().unwrap_or_else(|p| p.into_inner()).begin(retry)
+    }
+
+    fn begin(&mut self, retry: &Arc<Mutex<Self>>) -> LoadInFlight {
+        self.loads_in_flight += 1;
+        self.loads_started += 1;
         LoadInFlight {
             retry: retry.clone(),
+            load: self.loads_started,
+            stop_signal: None,
             succeeded: false,
         }
     }
@@ -139,10 +141,47 @@ impl FirstLoadRetry {
 /// cancelled async load counts as failed instead of staying in flight.
 struct LoadInFlight {
     retry: Arc<Mutex<FirstLoadRetry>>,
+    /// Start order of this load, used to drop results older than the cache's.
+    load: u64,
+    /// The poller's stop signal for read retries, which must not publish
+    /// definitions or fire hooks once the poller stops.
+    stop_signal: Option<Arc<AtomicBool>>,
     succeeded: bool,
 }
 
 impl LoadInFlight {
+    fn stop_with(mut self, stop_signal: &Arc<AtomicBool>) -> Self {
+        self.stop_signal = Some(stop_signal.clone());
+        self
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop_signal
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
+    fn report_error(&self, hooks: &[OnErrorHook], status: Option<u16>, error: &Error) {
+        if !self.stopped() {
+            report_local_eval_error(hooks, status, error);
+        }
+    }
+
+    /// Replaces the cache with `data` unless the poller stopped or a load
+    /// started later already published its definitions.
+    fn publish(&self, cache: &FlagCache, data: LocalEvaluationResponse) {
+        let mut state = self.retry.lock().unwrap_or_else(|p| p.into_inner());
+        if self.stopped() {
+            return;
+        }
+        if self.load < state.published_load {
+            debug!("Discarding flag definitions from a load overtaken by a newer one");
+            return;
+        }
+        state.published_load = self.load;
+        cache.update(data);
+    }
+
     fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
         self.succeeded = result.is_ok();
         result
@@ -766,7 +805,8 @@ impl FlagPoller {
     pub fn load_flags(&self) -> Result<(), Error> {
         let http = self.http()?;
         let load = FirstLoadRetry::start_load(&self.first_load_retry);
-        load.finish(self.fetch_definitions(http))
+        let result = self.fetch_definitions(http, &load);
+        load.finish(result)
     }
 
     /// With automatic polling disabled and no definitions loaded yet, retry
@@ -774,7 +814,7 @@ impl FlagPoller {
     /// Called by flag reads; does nothing otherwise.
     #[cfg_attr(feature = "async-client", allow(dead_code))]
     pub(crate) fn retry_first_load_on_read(&self) {
-        if !self.config.poll_interval.is_zero() {
+        if !self.config.poll_interval.is_zero() || self.stop_signal.load(Ordering::Relaxed) {
             return;
         }
         let Some(http) = self.client.as_ref() else {
@@ -784,11 +824,17 @@ impl FlagPoller {
         else {
             return;
         };
+        let load = load.stop_with(&self.stop_signal);
         debug!("Retrying the failed initial flag definitions load");
-        let _ = load.finish(self.fetch_definitions(http));
+        let result = self.fetch_definitions(http, &load);
+        let _ = load.finish(result);
     }
 
-    fn fetch_definitions(&self, http: &reqwest::blocking::Client) -> Result<(), Error> {
+    fn fetch_definitions(
+        &self,
+        http: &reqwest::blocking::Client,
+        load: &LoadInFlight,
+    ) -> Result<(), Error> {
         let url = format!(
             "{}/flags/definitions/?send_cohorts",
             self.config.api_host.trim_end_matches('/')
@@ -808,7 +854,7 @@ impl FlagPoller {
             Err(e) => {
                 let err = Error::Connection(request_error_message(&e));
                 error!(error = %err, "Connection error loading flags");
-                report_local_eval_error(&self.on_error, None, &err);
+                load.report_error(&self.on_error, None, &err);
                 return Err(err);
             }
         };
@@ -817,7 +863,7 @@ impl FlagPoller {
             let status = response.status();
             error!(status = %status, "HTTP error loading flags");
             let err = Error::Connection(format!("HTTP {}", status));
-            report_local_eval_error(&self.on_error, Some(status.as_u16()), &err);
+            load.report_error(&self.on_error, Some(status.as_u16()), &err);
             return Err(err);
         }
 
@@ -827,12 +873,12 @@ impl FlagPoller {
             Err(e) => {
                 error!(error = %e, "Failed to parse flag response");
                 let err = Error::Serialization(e.to_string());
-                report_local_eval_error(&self.on_error, Some(status), &err);
+                load.report_error(&self.on_error, Some(status), &err);
                 return Err(err);
             }
         };
 
-        self.cache.update(data);
+        load.publish(&self.cache, data);
         Ok(())
     }
 
@@ -881,6 +927,7 @@ pub struct AsyncFlagPoller {
     stop_signal: Arc<AtomicBool>,
     task_handle: Option<tokio::task::JoinHandle<()>>,
     first_load_retry: Arc<Mutex<FirstLoadRetry>>,
+    read_retry_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     is_running: Arc<tokio::sync::RwLock<bool>>,
     /// Observability hooks, injected by the client builder before `start`.
     /// Kept here rather than on `LocalEvaluationConfig` so the public config
@@ -927,6 +974,7 @@ impl AsyncFlagPoller {
             stop_signal: Arc::new(AtomicBool::new(false)),
             task_handle: None,
             first_load_retry: Arc::default(),
+            read_retry_task: Mutex::default(),
             is_running: Arc::new(tokio::sync::RwLock::new(false)),
             on_error: Vec::new(),
             user_agent: SdkIdentity::DEFAULT.user_agent(),
@@ -1083,23 +1131,24 @@ impl AsyncFlagPoller {
     pub async fn load_flags(&self) -> Result<(), Error> {
         let http = self.http()?;
         let load = FirstLoadRetry::start_load(&self.first_load_retry);
-        load.finish(
-            fetch_definitions_async(
-                http,
-                &self.config,
-                &self.user_agent,
-                &self.on_error,
-                &self.cache,
-            )
-            .await,
+        let result = fetch_definitions_async(
+            http,
+            &self.config,
+            &self.user_agent,
+            &self.on_error,
+            &self.cache,
+            &load,
         )
+        .await;
+        load.finish(result)
     }
 
     /// With automatic polling disabled and no definitions loaded yet, start a
     /// background retry of the load once the backoff after the last failed
     /// attempt has passed. Called by flag reads, which don't wait for it.
+    /// Stopping the poller cancels the retry.
     pub(crate) fn retry_first_load_on_read(&self) {
-        if !self.config.poll_interval.is_zero() {
+        if !self.config.poll_interval.is_zero() || self.stop_signal.load(Ordering::Relaxed) {
             return;
         }
         let Some(http) = self.client.clone() else {
@@ -1112,16 +1161,36 @@ impl AsyncFlagPoller {
         else {
             return;
         };
+        let load = load.stop_with(&self.stop_signal);
         debug!("Retrying the failed initial flag definitions load");
         let config = self.config.clone();
         let cache = self.cache.clone();
         let on_error = self.on_error.clone();
         let user_agent = self.user_agent.clone();
-        runtime.spawn(async move {
-            let _ = load.finish(
-                fetch_definitions_async(&http, &config, &user_agent, &on_error, &cache).await,
-            );
+        let task = runtime.spawn(async move {
+            if load.stopped() {
+                return;
+            }
+            let result =
+                fetch_definitions_async(&http, &config, &user_agent, &on_error, &cache, &load)
+                    .await;
+            let _ = load.finish(result);
         });
+        *self
+            .read_retry_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(task);
+    }
+
+    fn abort_read_retry(&self) {
+        if let Some(task) = self
+            .read_retry_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
     }
 
     /// Lets a read retry the first load now, as if the backoff had passed.
@@ -1136,11 +1205,13 @@ impl AsyncFlagPoller {
     /// poller mutably.
     pub(crate) fn signal_stop(&self) {
         self.stop_signal.store(true, Ordering::Relaxed);
+        self.abort_read_retry();
     }
 
     pub async fn stop(&mut self) {
         debug!("Stopping async flag poller");
         self.stop_signal.store(true, Ordering::Relaxed);
+        self.abort_read_retry();
         if let Some(handle) = self.task_handle.take() {
             handle.abort();
         }
@@ -1160,6 +1231,7 @@ impl Drop for AsyncFlagPoller {
         if let Some(handle) = self.task_handle.take() {
             handle.abort();
         }
+        self.abort_read_retry();
     }
 }
 
@@ -1171,6 +1243,7 @@ async fn fetch_definitions_async(
     user_agent: &str,
     on_error: &[OnErrorHook],
     cache: &FlagCache,
+    load: &LoadInFlight,
 ) -> Result<(), Error> {
     let url = format!(
         "{}/flags/definitions/?send_cohorts",
@@ -1188,7 +1261,7 @@ async fn fetch_definitions_async(
         Err(e) => {
             let err = Error::Connection(request_error_message(&e));
             error!(error = %err, "Connection error loading flags");
-            report_local_eval_error(on_error, None, &err);
+            load.report_error(on_error, None, &err);
             return Err(err);
         }
     };
@@ -1197,7 +1270,7 @@ async fn fetch_definitions_async(
         let status = response.status();
         error!(status = %status, "HTTP error loading flags");
         let err = Error::Connection(format!("HTTP {}", status));
-        report_local_eval_error(on_error, Some(status.as_u16()), &err);
+        load.report_error(on_error, Some(status.as_u16()), &err);
         return Err(err);
     }
 
@@ -1207,12 +1280,12 @@ async fn fetch_definitions_async(
         Err(e) => {
             error!(error = %e, "Failed to parse flag response");
             let err = Error::Serialization(e.to_string());
-            report_local_eval_error(on_error, Some(status), &err);
+            load.report_error(on_error, Some(status), &err);
             return Err(err);
         }
     };
 
-    cache.update(data);
+    load.publish(cache, data);
     Ok(())
 }
 
@@ -1770,6 +1843,79 @@ mod tests {
         poller.stop();
     }
 
+    fn definitions_with_flag(key: &str) -> serde_json::Value {
+        json!({
+            "flags": [{
+                "key": key,
+                "active": true,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+            }],
+            "group_type_mapping": {},
+            "cohorts": {}
+        })
+    }
+
+    fn disabled_polling_poller(config: LocalEvaluationConfig) -> FlagPoller {
+        FlagPoller::new(
+            LocalEvaluationConfig {
+                poll_interval: Duration::ZERO,
+                ..config
+            },
+            FlagCache::new(),
+        )
+    }
+
+    #[test]
+    fn a_read_retry_after_stop_sends_no_request() {
+        let (server, config) = definitions_server();
+        let failing = failing_definitions_mock(&server);
+        let poller = disabled_polling_poller(config);
+        assert!(poller.load_flags().is_err());
+
+        poller.signal_stop();
+        poller.expire_first_load_retry_backoff();
+        poller.retry_first_load_on_read();
+        failing.assert_calls(1);
+    }
+
+    #[test]
+    fn a_slow_read_retry_does_not_overwrite_a_newer_manual_load() {
+        let (server, config) = definitions_server();
+        let mut failing = failing_definitions_mock(&server);
+        let poller = disabled_polling_poller(config);
+        assert!(poller.load_flags().is_err());
+        failing.delete();
+
+        let mut slow_old = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(200)
+                .json_body(definitions_with_flag("old-flag"))
+                .delay(Duration::from_millis(500));
+        });
+        std::thread::scope(|scope| {
+            poller.expire_first_load_retry_backoff();
+            let retry = scope.spawn(|| poller.retry_first_load_on_read());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while slow_old.calls() == 0 {
+                assert!(Instant::now() < deadline, "retry never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            slow_old.delete();
+            server.mock(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/flags/definitions/");
+                then.status(200)
+                    .json_body(definitions_with_flag("new-flag"));
+            });
+            assert!(poller.load_flags().is_ok());
+            retry.join().unwrap();
+        });
+
+        assert!(poller.cache.get_flag("new-flag").is_some());
+        assert!(poller.cache.get_flag("old-flag").is_none());
+    }
+
     #[test]
     fn a_read_does_not_retry_the_first_load_while_polling_is_enabled() {
         let (server, config) = definitions_server();
@@ -1842,6 +1988,100 @@ mod tests {
         poller.retry_first_load_on_read();
         tokio::time::sleep(Duration::from_millis(500)).await;
         failing.assert_calls_async(2).await;
+    }
+
+    #[cfg(feature = "async-client")]
+    fn disabled_polling_async_poller(config: LocalEvaluationConfig) -> AsyncFlagPoller {
+        AsyncFlagPoller::new(
+            LocalEvaluationConfig {
+                poll_interval: Duration::ZERO,
+                ..config
+            },
+            FlagCache::new(),
+        )
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test]
+    async fn stopping_the_async_poller_cancels_a_read_retry_and_its_error_hooks() {
+        let (server, config) = definitions_server();
+        let failing = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(500).delay(Duration::from_millis(200));
+        });
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut poller = disabled_polling_async_poller(config);
+        let counter = hook_calls.clone();
+        poller.set_on_error(vec![OnErrorHook::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })]);
+        assert!(poller.load_flags().await.is_err());
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+
+        // A retry with its request in flight publishes nothing after stop.
+        poller.expire_first_load_retry_backoff();
+        poller.retry_first_load_on_read();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        failing.assert_calls_async(2).await;
+        poller.signal_stop();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test]
+    async fn a_read_retry_pending_at_stop_sends_no_request() {
+        let (server, config) = definitions_server();
+        let failing = failing_definitions_mock(&server);
+        let poller = disabled_polling_async_poller(config);
+        assert!(poller.load_flags().await.is_err());
+
+        poller.expire_first_load_retry_backoff();
+        poller.retry_first_load_on_read();
+        poller.signal_stop();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        failing.assert_calls_async(1).await;
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test]
+    async fn a_slow_async_read_retry_does_not_overwrite_a_newer_manual_load() {
+        let (server, config) = definitions_server();
+        let mut failing = failing_definitions_mock(&server);
+        let poller = disabled_polling_async_poller(config);
+        assert!(poller.load_flags().await.is_err());
+        failing.delete();
+
+        let slow_old = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(200)
+                .json_body(definitions_with_flag("old-flag"))
+                .delay(Duration::from_millis(300));
+        });
+        poller.expire_first_load_retry_backoff();
+        poller.retry_first_load_on_read();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while slow_old.calls_async().await == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "retry never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        slow_old.delete_async().await;
+        server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(200)
+                .json_body(definitions_with_flag("new-flag"));
+        });
+        assert!(poller.load_flags().await.is_ok());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert!(poller.cache.get_flag("new-flag").is_some());
+        assert!(poller.cache.get_flag("old-flag").is_none());
     }
 
     #[test]
