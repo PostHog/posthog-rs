@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use httpmock::{Method::POST, MockServer};
 use posthog::stateful::{
-    CaptureOutcome, Client, Config, Identify, Persistence, PersistenceOutcome,
+    CaptureOutcome, Client, Config, DeliveryOutcome, DrainReport, Identify, Persistence,
+    PersistenceOutcome,
 };
 use posthog::Event;
 use serde_json::{json, Value};
@@ -43,19 +44,34 @@ fn accepted(outcome: CaptureOutcome) {
     );
 }
 
-struct Directory(std::path::PathBuf);
+struct Directory {
+    path: std::path::PathBuf,
+    server: MockServer,
+}
 impl Directory {
     fn new() -> Self {
-        Self(std::env::temp_dir().join(format!("posthog-consent-{}", Uuid::now_v7())))
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST);
+            then.status(200);
+        });
+        Self {
+            path: std::env::temp_dir().join(format!("posthog-consent-{}", Uuid::now_v7())),
+            server,
+        }
     }
     fn config(&self) -> Config {
         let mut conf = config();
-        conf.persistence = Persistence::Directory(self.0.clone());
-        conf.shutdown_timeout = Duration::from_secs(2);
+        conf.persistence = Persistence::Directory(self.path.clone());
+        conf.host = self.server.base_url();
+        // Shutdown returns once the workers stop; the deadline only bounds the
+        // wait. A loaded runner must not expire it before state is persisted
+        // and storage is released.
+        conf.shutdown_timeout = Duration::from_secs(30);
         conf
     }
     fn state_path(&self) -> std::path::PathBuf {
-        std::fs::read_dir(&self.0)
+        std::fs::read_dir(&self.path)
             .unwrap()
             .next()
             .unwrap()
@@ -69,8 +85,24 @@ impl Directory {
 }
 impl Drop for Directory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Shuts down a client whose storage is opened again. The client releases its
+/// storage only after delivery stops, so a reopen after a timed-out shutdown
+/// falls back to memory.
+fn close_before_reopen(client: Client) -> DrainReport {
+    let report = client.shutdown_blocking(None);
+    assert_eq!(report.delivery, DeliveryOutcome::Stopped);
+    report
+}
+
+#[cfg(feature = "async-client")]
+async fn close_before_reopen_async(client: Client) -> DrainReport {
+    let report = client.shutdown(None).await;
+    assert_eq!(report.delivery, DeliveryOutcome::Stopped);
+    report
 }
 
 #[test]
@@ -158,10 +190,9 @@ fn reset_restores_configured_default_and_clears_persisted_override() {
         assert_eq!(client.is_opt_out(), default);
         assert_ne!(client.get_distinct_id(), "anonymous");
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         assert!(directory.state()["state"]["opt_out"].is_null());
         // Absence is not frozen to the previous launch's default.
         let mut conf = directory.config();
@@ -182,10 +213,9 @@ fn persisted_explicit_choice_wins_over_opposite_startup_default() {
             client.opt_in()
         }
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         assert_eq!(directory.state()["version"], 1);
         assert_eq!(directory.state()["state"]["opt_out"], choice);
         let mut conf = directory.config();
@@ -267,10 +297,9 @@ fn restored_opt_out_precedes_bootstrap_reconciliation_and_hooks() {
         let client = Client::init_blocking(directory.config());
         client.opt_out();
         assert_eq!(
-            client.shutdown_blocking(None).state,
+            close_before_reopen(client).state,
             PersistenceOutcome::Persisted
         );
-        drop(client);
         let mut conf = directory.config();
         conf.bootstrap_anonymous_id = None;
         let id = if same_id { "anonymous" } else { "A" };
@@ -331,8 +360,7 @@ fn a_missing_consent_choice_follows_the_configured_default_and_keeps_the_identit
     let directory = Directory::new();
     let client = Client::init_blocking(directory.config());
     assert_eq!(client.flush_blocking().state, PersistenceOutcome::Persisted);
-    client.shutdown_blocking(None);
-    drop(client);
+    close_before_reopen(client);
     let mut state = directory.state();
     state["state"].as_object_mut().unwrap().remove("opt_out");
     let bytes = serde_json::to_vec(&state).unwrap();
@@ -357,8 +385,7 @@ fn a_missing_consent_choice_follows_the_configured_default_and_keeps_the_identit
         0,
         "the state file is still readable"
     );
-    client.shutdown_blocking(None);
-    drop(client);
+    close_before_reopen(client);
     assert_eq!(directory.state()["state"]["opt_out"], Value::Null);
     let restored = Client::init_blocking(directory.config());
     assert!(!restored.is_opt_out());
@@ -384,10 +411,9 @@ fn failed_write_does_not_revert_live_consent_and_recovery_persists_latest() {
     client.opt_out();
     std::fs::remove_dir(temporary).unwrap();
     assert_eq!(
-        client.shutdown_blocking(None).state,
+        close_before_reopen(client).state,
         PersistenceOutcome::Persisted
     );
-    drop(client);
     let client = Client::init_blocking(directory.config());
     assert!(client.is_opt_out());
 }
@@ -398,20 +424,24 @@ fn admitted_event_recovers_and_delivers_with_restored_opt_out() {
     let server = MockServer::start();
     let mut reject = server.mock(|when, then| {
         when.method(POST);
-        then.status(503);
+        then.status(503).header("Retry-After", "3600");
     });
     let mut conf = directory.config();
     conf.host = server.base_url();
+    // Keep the shutdown budget shorter than the clamped 30 s retry wait so
+    // shutdown stops without resending the 503 batch, while still leaving
+    // enough headroom for a loaded runner to release storage before reopen.
+    conf.shutdown_timeout = Duration::from_secs(15);
     let client = Client::init_blocking(conf);
     // Readiness does not wait for recovery's temporary capacity reservations.
     assert_eq!(client.flush_blocking().state, PersistenceOutcome::Persisted);
     accepted(client.capture("admitted-before-opt-out"));
     client.opt_out();
     assert_eq!(client.flush_blocking().state, PersistenceOutcome::Persisted);
-    let report = client.shutdown_blocking(None);
-    assert_eq!(report.state, PersistenceOutcome::Persisted);
-    assert_eq!(report.delivery, posthog::stateful::DeliveryOutcome::Stopped);
-    drop(client);
+    assert_eq!(
+        close_before_reopen(client).state,
+        PersistenceOutcome::Persisted
+    );
     assert!(reject.calls() >= 1);
     reject.delete();
     let accept = server.mock(|when, then| {
@@ -440,7 +470,7 @@ fn async_initialization_and_drains_resolve_consent_without_an_application_runtim
         client.opt_in();
         assert!(!client.is_opt_out());
         assert_eq!(client.flush().await.state, PersistenceOutcome::Persisted);
-        client.shutdown(None).await;
+        close_before_reopen_async(client).await;
     });
     let client = Client::init_blocking(directory.config());
     assert!(!client.is_opt_out());
