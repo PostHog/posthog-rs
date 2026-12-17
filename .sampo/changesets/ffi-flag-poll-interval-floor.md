@@ -2,6 +2,9 @@
 cargo/posthog-rs-ffi: minor
 ---
 
-`posthog_options_set_poll_interval_seconds` follows the new posthog rules. `0` disables automatic polling of local evaluation flag definitions, which still load at startup and on reload. An interval from 1 to 4 seconds is raised to 5 seconds with a warning. The header docs describe these rules.
+`posthog_options_set_poll_interval_seconds` follows the new posthog rules. Local evaluation now polls flag definitions no more often than every 5 seconds. `0` disables automatic polling; definitions still load at startup and on `posthog_reload_feature_flags`, and the client logs a warning that they refresh only through reload. If the startup load fails, flag reads retry it with a backoff that starts at 5 seconds, doubles after each failure, and stops at 60 seconds, until a load succeeds. The header docs describe these rules.
 
-**Breaking change:** `posthog_options_set_poll_interval_seconds(options, 0)` used to fetch definitions continuously and now disables automatic polling. Set at least 5 seconds to keep polling.
+**Breaking changes:**
+
+- `posthog_options_set_poll_interval_seconds(options, 0)` used to fetch definitions continuously. It now disables automatic polling. To keep polling, set at least 5 seconds.
+- An interval between 1 and 4 seconds used to poll at that rate. It now polls every 5 seconds and logs a warning.
