@@ -620,6 +620,37 @@ fn shutdown_stops_flag_requests_and_the_poller() {
 }
 
 #[test]
+fn zero_poll_interval_loads_at_startup_and_on_reload_only() {
+    let server = MockServer::start();
+    let definitions = server.mock(|when, then| {
+        when.method(GET).path("/flags/definitions/");
+        then.status(200)
+            .json_body(json!({"flags": [], "group_type_mapping": {}, "cohorts": {}}));
+    });
+
+    unsafe {
+        let options = posthog_options_new(c("phc_test").as_ptr());
+        posthog_options_set_host(options, c(&server.base_url()).as_ptr());
+        posthog_options_set_secret_key(options, c("phs_test").as_ptr());
+        posthog_options_set_enable_local_evaluation(options, true);
+        posthog_options_set_poll_interval_seconds(options, 0);
+        let client = posthog_client_new(options);
+        posthog_options_free(options);
+        assert!(!client.is_null(), "{:?}", last_error());
+        assert_eq!(definitions.calls(), 1, "initial definitions load");
+
+        assert_eq!(
+            posthog_reload_feature_flags(client),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(definitions.calls(), 2, "reload fetches definitions");
+
+        posthog_client_free(client);
+    }
+    definitions.assert_calls(2);
+}
+
+#[test]
 fn malformed_flags_response_is_a_request_failure() {
     let server = MockServer::start();
     server.mock(|when, then| {

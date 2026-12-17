@@ -692,6 +692,19 @@ pub(crate) mod tests {
         assert!(options.is_disabled());
     }
 
+    /// Flag definitions with one active flag, `key`, rolled out to everyone.
+    pub(crate) fn definitions_with_flag(key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "flags": [{
+                "key": key,
+                "active": true,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+            }],
+            "group_type_mapping": {},
+            "cohorts": {}
+        })
+    }
+
     /// Run `f` and return its result with every log line it emitted on this thread.
     pub(crate) fn with_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
         let logs = CapturedLogs::start();

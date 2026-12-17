@@ -1880,18 +1880,6 @@ mod first_load_retry_tests {
         .await
     }
 
-    fn rollout_definitions() -> serde_json::Value {
-        json!({
-            "flags": [{
-                "key": "retry-flag",
-                "active": true,
-                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
-            }],
-            "group_type_mapping": {},
-            "cohorts": {}
-        })
-    }
-
     #[tokio::test]
     async fn evaluate_flags_retries_a_failed_first_load_in_the_background_after_the_backoff() {
         let server = httpmock::MockServer::start_async().await;
@@ -1915,7 +1903,8 @@ mod first_load_retry_tests {
         let definitions = server.mock(|when, then| {
             when.method(httpmock::Method::GET)
                 .path("/flags/definitions/");
-            then.status(200).json_body(rollout_definitions());
+            then.status(200)
+                .json_body(crate::client::tests::definitions_with_flag("retry-flag"));
         });
         let poller = client.flag_poller.as_ref().unwrap();
         poller.expire_first_load_retry_backoff();
