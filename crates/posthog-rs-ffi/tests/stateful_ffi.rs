@@ -1440,6 +1440,1014 @@ fn shutdown_does_not_block_on_stalled_callback_and_suppresses_subsequent_callbac
 }
 
 #[test]
+fn detach_callbacks_rejects_null_client() {
+    unsafe {
+        assert_eq!(
+            posthog_stateful_detach_callbacks(ptr::null()),
+            PostHogStatus::POSTHOG_STATUS_NULL_ARGUMENT
+        );
+        assert!(last_error().unwrap().contains("client"));
+    }
+}
+
+#[test]
+fn detach_callbacks_blocks_until_stalled_callback_exits_and_suppresses_future_callbacks() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct SendClient(*mut PostHogStatefulClient);
+    unsafe impl Send for SendClient {}
+
+    struct HookState {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        calls: AtomicUsize,
+        received_release: AtomicBool,
+        exited: AtomicBool,
+        error_calls: AtomicUsize,
+    }
+
+    unsafe extern "C" fn stalled_before_send(
+        user_data: *mut c_void,
+        _event_json: *const c_char,
+        out_event_json: *mut *mut c_char,
+    ) -> bool {
+        let state = &*(user_data as *const HookState);
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = state.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let got_release = state
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        state.received_release.store(got_release, Ordering::SeqCst);
+        state.exited.store(true, Ordering::SeqCst);
+        // Return invalid JSON to verify emit_error is suppressed once detached.
+        let bad = CString::new("not-json").unwrap();
+        *out_event_json = posthog_string_copy(bad.as_ptr());
+        true
+    }
+
+    unsafe extern "C" fn count_errors(user_data: *mut c_void, _message: *const c_char) {
+        let state = &*(user_data as *const HookState);
+        state.error_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let server = MockServer::start();
+    let _config_mock = server.mock(|when, then| {
+        when.method(GET).path("/array/phc_test/config");
+        then.status(200)
+            .json_body(json!({"hasFeatureFlags": false, "sessionRecording": false}));
+    });
+    let _capture_mock = server.mock(|when, then| {
+        when.method(POST).path(CAPTURE_PATH);
+        then.status(200).json_body(json!({"results": {}}));
+    });
+
+    let dir = TempDir::new();
+    let storage = dir.path().to_string_lossy().into_owned();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (detach_started_tx, detach_started_rx) = mpsc::channel();
+    let (detach_done_tx, detach_done_rx) = mpsc::channel();
+    let state = Box::new(HookState {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        calls: AtomicUsize::new(0),
+        received_release: AtomicBool::new(false),
+        exited: AtomicBool::new(false),
+        error_calls: AtomicUsize::new(0),
+    });
+    let state_ptr = &*state as *const HookState as *mut c_void;
+
+    let (
+        entered_ok,
+        detach_started_ok,
+        returned_early,
+        detach_result,
+        worker_result,
+        detach_join_result,
+        after_detach_status,
+        after_detach_outcome,
+        second_detach_status,
+    ) = unsafe {
+        let cfg = posthog_stateful_config_new(c("phc_test").as_ptr());
+        assert_eq!(
+            posthog_stateful_config_set_host(cfg, c(&server.base_url()).as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_storage_dir(cfg, c(&storage).as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_preload_feature_flags(cfg, false),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_shutdown_timeout_ms(cfg, 100),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_before_send(cfg, Some(stalled_before_send), state_ptr),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_on_error(cfg, Some(count_errors), state_ptr),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        let client = posthog_stateful_client_new(cfg);
+        posthog_stateful_config_free(cfg);
+        assert!(!client.is_null());
+
+        let send_client = SendClient(client);
+        let worker = std::thread::spawn(move || {
+            let send_client = send_client;
+            let mut outcome = PostHogCaptureOutcome::POSTHOG_CAPTURE_INVALID;
+            let status = posthog_stateful_capture(
+                send_client.0,
+                c("stalled_event").as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut outcome,
+            );
+            assert_eq!(status, PostHogStatus::POSTHOG_STATUS_OK);
+        });
+
+        let entered_ok = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+
+        let detach_client = SendClient(client);
+        let state_addr = &*state as *const HookState as usize;
+        let detacher = std::thread::spawn(move || {
+            let detach_client = detach_client;
+            let _ = detach_started_tx.send(());
+            let status = posthog_stateful_detach_callbacks(detach_client.0);
+            let exited_on_return = (*(state_addr as *const HookState))
+                .exited
+                .load(Ordering::SeqCst);
+            let _ = detach_done_tx.send((status, exited_on_return));
+        });
+
+        let detach_started_ok = detach_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        // detach_callbacks must stay blocked while stalled_before_send is still in flight.
+        let returned_early = detach_done_rx
+            .recv_timeout(Duration::from_millis(150))
+            .is_ok();
+
+        // Release the stalled callback, then wait for detach and join threads before freeing.
+        let _ = release_tx.send(());
+        let detach_result = detach_done_rx.recv_timeout(Duration::from_secs(5));
+        let worker_result = worker.join();
+        let detach_join_result = detacher.join();
+
+        // Subsequent captures must not invoke before_send after detach.
+        let mut after_detach_outcome = PostHogCaptureOutcome::POSTHOG_CAPTURE_INVALID;
+        let after_detach_status = posthog_stateful_capture(
+            client,
+            c("after_detach").as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            &mut after_detach_outcome,
+        );
+        // Calling detach a second time is idempotent.
+        let second_detach_status = posthog_stateful_detach_callbacks(client);
+
+        posthog_stateful_client_free(client);
+        (
+            entered_ok,
+            detach_started_ok,
+            returned_early,
+            detach_result,
+            worker_result,
+            detach_join_result,
+            after_detach_status,
+            after_detach_outcome,
+            second_detach_status,
+        )
+    };
+
+    assert!(entered_ok, "before_send should enter");
+    assert!(detach_started_ok, "detach thread should start");
+    assert!(
+        !returned_early,
+        "posthog_stateful_detach_callbacks must block while callback is in flight"
+    );
+    let (detach_status, exited_on_return) =
+        detach_result.expect("detach should return once callback exits");
+    assert_eq!(detach_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        exited_on_return,
+        "in-flight callback must have exited before posthog_stateful_detach_callbacks returned"
+    );
+    worker_result.expect("worker should finish");
+    detach_join_result.expect("detach thread should finish");
+    assert!(
+        state.received_release.load(Ordering::SeqCst),
+        "stalled callback should only exit after explicit release"
+    );
+    assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.error_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(after_detach_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert_eq!(
+        after_detach_outcome,
+        PostHogCaptureOutcome::POSTHOG_CAPTURE_DROPPED
+    );
+    assert_eq!(second_detach_status, PostHogStatus::POSTHOG_STATUS_OK);
+    drop(state);
+}
+
+#[test]
+fn detach_callbacks_blocks_after_nonblocking_shutdown_until_stalled_callback_exits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    struct SendClient(*mut PostHogStatefulClient);
+    unsafe impl Send for SendClient {}
+
+    struct HookState {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        exited: AtomicBool,
+    }
+
+    unsafe extern "C" fn stalled_before_send(
+        user_data: *mut c_void,
+        _event_json: *const c_char,
+        _out_event_json: *mut *mut c_char,
+    ) -> bool {
+        let state = &*(user_data as *const HookState);
+        if let Some(tx) = state.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = state
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5));
+        state.exited.store(true, Ordering::SeqCst);
+        true
+    }
+
+    let dir = TempDir::new();
+    let storage = dir.path().to_string_lossy().into_owned();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (detach_started_tx, detach_started_rx) = mpsc::channel();
+    let (detach_done_tx, detach_done_rx) = mpsc::channel();
+    let state = Box::new(HookState {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        exited: AtomicBool::new(false),
+    });
+    let state_ptr = &*state as *const HookState as *mut c_void;
+
+    let (
+        entered_ok,
+        shutdown_status,
+        exited_during_shutdown,
+        detach_started_ok,
+        returned_early,
+        detach_result,
+        worker_result,
+        detach_join_result,
+    ) = unsafe {
+        let cfg = posthog_stateful_config_new(c("phc_test").as_ptr());
+        assert_eq!(
+            posthog_stateful_config_set_host(cfg, c("http://127.0.0.1:9").as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_storage_dir(cfg, c(&storage).as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_preload_feature_flags(cfg, false),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_shutdown_timeout_ms(cfg, 100),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_before_send(cfg, Some(stalled_before_send), state_ptr),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        let client = posthog_stateful_client_new(cfg);
+        posthog_stateful_config_free(cfg);
+        assert!(!client.is_null());
+
+        let send_client = SendClient(client);
+        let worker = std::thread::spawn(move || {
+            let send_client = send_client;
+            let _ = posthog_stateful_capture(
+                send_client.0,
+                c("stalled_event").as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+            );
+        });
+
+        let entered_ok = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+
+        // First: shutdown returns non-blocking while callback is still in flight.
+        let shutdown_status = posthog_stateful_shutdown(client, ptr::null_mut());
+        let exited_during_shutdown = state.exited.load(Ordering::SeqCst);
+
+        // Second: detach_callbacks blocks until the still-in-flight callback finishes.
+        let detach_client = SendClient(client);
+        let state_addr = &*state as *const HookState as usize;
+        let detacher = std::thread::spawn(move || {
+            let detach_client = detach_client;
+            let _ = detach_started_tx.send(());
+            let status = posthog_stateful_detach_callbacks(detach_client.0);
+            let exited_on_return = (*(state_addr as *const HookState))
+                .exited
+                .load(Ordering::SeqCst);
+            let _ = detach_done_tx.send((status, exited_on_return));
+        });
+
+        let detach_started_ok = detach_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        let returned_early = detach_done_rx
+            .recv_timeout(Duration::from_millis(150))
+            .is_ok();
+
+        let _ = release_tx.send(());
+        let detach_result = detach_done_rx.recv_timeout(Duration::from_secs(5));
+        let worker_result = worker.join();
+        let detach_join_result = detacher.join();
+        posthog_stateful_client_free(client);
+        (
+            entered_ok,
+            shutdown_status,
+            exited_during_shutdown,
+            detach_started_ok,
+            returned_early,
+            detach_result,
+            worker_result,
+            detach_join_result,
+        )
+    };
+
+    assert!(entered_ok, "before_send should enter");
+    assert_eq!(shutdown_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        !exited_during_shutdown,
+        "posthog_stateful_shutdown must remain non-blocking"
+    );
+    assert!(detach_started_ok, "detach thread should start");
+    assert!(
+        !returned_early,
+        "posthog_stateful_detach_callbacks must still block after shutdown"
+    );
+    let (detach_status, exited_on_return) =
+        detach_result.expect("detach should return once callback exits");
+    assert_eq!(detach_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(exited_on_return);
+    worker_result.expect("worker should finish");
+    detach_join_result.expect("detach thread should finish");
+    drop(state);
+}
+
+#[test]
+fn detach_callbacks_is_safe_from_inside_callback() {
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    struct HookState {
+        client_ptr: AtomicPtr<PostHogStatefulClient>,
+        calls: AtomicUsize,
+        error_calls: AtomicUsize,
+    }
+
+    unsafe extern "C" fn detach_inside_before_send(
+        user_data: *mut c_void,
+        _event_json: *const c_char,
+        out_event_json: *mut *mut c_char,
+    ) -> bool {
+        let state = &*(user_data as *const HookState);
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        let client = state.client_ptr.load(Ordering::SeqCst);
+        if !client.is_null() {
+            let status = posthog_stateful_detach_callbacks(client);
+            assert_eq!(status, PostHogStatus::POSTHOG_STATUS_OK);
+        }
+        // Return invalid JSON to verify future callbacks (emit_error) are suppressed.
+        let bad = CString::new("not-json").unwrap();
+        *out_event_json = posthog_string_copy(bad.as_ptr());
+        true
+    }
+
+    unsafe extern "C" fn count_errors(user_data: *mut c_void, _message: *const c_char) {
+        let state = &*(user_data as *const HookState);
+        state.error_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let server = MockServer::start();
+    let _config_mock = server.mock(|when, then| {
+        when.method(GET).path("/array/phc_test/config");
+        then.status(200)
+            .json_body(json!({"hasFeatureFlags": false, "sessionRecording": false}));
+    });
+    let _capture_mock = server.mock(|when, then| {
+        when.method(POST).path(CAPTURE_PATH);
+        then.status(200).json_body(json!({"results": {}}));
+    });
+
+    let dir = TempDir::new();
+    let storage = dir.path().to_string_lossy().into_owned();
+    let state = Box::new(HookState {
+        client_ptr: AtomicPtr::new(ptr::null_mut()),
+        calls: AtomicUsize::new(0),
+        error_calls: AtomicUsize::new(0),
+    });
+    let state_ptr = &*state as *const HookState as *mut c_void;
+
+    let (
+        first_capture_status,
+        second_capture_status,
+        second_capture_outcome,
+        off_callback_detach_status,
+    ) = unsafe {
+        let cfg = posthog_stateful_config_new(c("phc_test").as_ptr());
+        assert_eq!(
+            posthog_stateful_config_set_host(cfg, c(&server.base_url()).as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_storage_dir(cfg, c(&storage).as_ptr()),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_preload_feature_flags(cfg, false),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_shutdown_timeout_ms(cfg, 200),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_before_send(
+                cfg,
+                Some(detach_inside_before_send),
+                state_ptr,
+            ),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_on_error(cfg, Some(count_errors), state_ptr),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        let client = posthog_stateful_client_new(cfg);
+        posthog_stateful_config_free(cfg);
+        assert!(!client.is_null());
+        state.client_ptr.store(client, Ordering::SeqCst);
+
+        // Must not deadlock when posthog_stateful_detach_callbacks is invoked from before_send.
+        let mut first_outcome = PostHogCaptureOutcome::POSTHOG_CAPTURE_INVALID;
+        let first_capture_status = posthog_stateful_capture(
+            client,
+            c("trigger").as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            &mut first_outcome,
+        );
+
+        // Subsequent capture must not invoke before_send again.
+        let mut second_capture_outcome = PostHogCaptureOutcome::POSTHOG_CAPTURE_INVALID;
+        let second_capture_status = posthog_stateful_capture(
+            client,
+            c("after_reentrant_detach").as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            &mut second_capture_outcome,
+        );
+
+        // Calling detach off the callback thread clears the slots cleanly.
+        let off_callback_detach_status = posthog_stateful_detach_callbacks(client);
+        posthog_stateful_client_free(client);
+        (
+            first_capture_status,
+            second_capture_status,
+            second_capture_outcome,
+            off_callback_detach_status,
+        )
+    };
+
+    assert_eq!(first_capture_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert_eq!(second_capture_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert_eq!(
+        second_capture_outcome,
+        PostHogCaptureOutcome::POSTHOG_CAPTURE_DROPPED
+    );
+    assert_eq!(off_callback_detach_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.error_calls.load(Ordering::SeqCst), 0);
+    drop(state);
+}
+
+#[test]
+fn detach_callbacks_blocks_until_stalled_on_feature_flags_exits() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct SendClient(*mut PostHogStatefulClient);
+    unsafe impl Send for SendClient {}
+
+    struct HookState {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        calls: AtomicUsize,
+        received_release: AtomicBool,
+        exited: AtomicBool,
+    }
+
+    unsafe extern "C" fn stalled_on_feature_flags(
+        user_data: *mut c_void,
+        _update_json: *const c_char,
+    ) {
+        let state = &*(user_data as *const HookState);
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = state.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+            let got_release = state
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok();
+            state.received_release.store(got_release, Ordering::SeqCst);
+            state.exited.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let server = MockServer::start();
+    let _config_mock = server.mock(|when, then| {
+        when.method(GET).path("/array/phc_test/config");
+        then.status(200)
+            .json_body(json!({"hasFeatureFlags": true, "sessionRecording": false}));
+    });
+    let reload_phase = Arc::new(AtomicUsize::new(0));
+    let initial_phase = reload_phase.clone();
+    let _initial_flags_mock = server.mock(move |when, then| {
+        when.method(POST)
+            .path(FLAGS_PATH)
+            .is_true(move |_| initial_phase.load(Ordering::SeqCst) == 0);
+        then.status(200).json_body(json!({
+            "flags": {
+                "beta-ui": {
+                    "key": "beta-ui",
+                    "enabled": true,
+                    "variant": "control"
+                }
+            },
+            "errorsWhileComputingFlags": false,
+            "requestId": "req-detach-flags-1"
+        }));
+    });
+    let second_phase = reload_phase.clone();
+    let _reloaded_flags_mock = server.mock(move |when, then| {
+        when.method(POST)
+            .path(FLAGS_PATH)
+            .is_true(move |_| second_phase.load(Ordering::SeqCst) == 1);
+        then.status(200).json_body(json!({
+            "flags": {
+                "beta-ui": {
+                    "key": "beta-ui",
+                    "enabled": true,
+                    "variant": "control"
+                },
+                "after-detach-flag": {
+                    "key": "after-detach-flag",
+                    "enabled": true,
+                    "variant": "v2"
+                }
+            },
+            "errorsWhileComputingFlags": false,
+            "requestId": "req-detach-flags-2"
+        }));
+    });
+    let sentinel_phase = reload_phase.clone();
+    let _sentinel_flags_mock = server.mock(move |when, then| {
+        when.method(POST)
+            .path(FLAGS_PATH)
+            .is_true(move |_| sentinel_phase.load(Ordering::SeqCst) == 2);
+        then.status(200).json_body(json!({
+            "flags": {
+                "beta-ui": {
+                    "key": "beta-ui",
+                    "enabled": true,
+                    "variant": "control"
+                },
+                "after-detach-flag": {
+                    "key": "after-detach-flag",
+                    "enabled": true,
+                    "variant": "v2"
+                },
+                "after-detach-sentinel": {
+                    "key": "after-detach-sentinel",
+                    "enabled": true,
+                    "variant": "v3"
+                }
+            },
+            "errorsWhileComputingFlags": false,
+            "requestId": "req-detach-flags-3"
+        }));
+    });
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (detach_started_tx, detach_started_rx) = mpsc::channel();
+    let (detach_done_tx, detach_done_rx) = mpsc::channel();
+    let state = Box::new(HookState {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        calls: AtomicUsize::new(0),
+        received_release: AtomicBool::new(false),
+        exited: AtomicBool::new(false),
+    });
+    let state_ptr = &*state as *const HookState as *mut c_void;
+
+    let (
+        entered_ok,
+        detach_started_ok,
+        returned_early,
+        detach_result,
+        detach_join_result,
+        reload_status,
+        reloaded_flag_seen,
+        sentinel_reload_status,
+        sentinel_flag_seen,
+    ) = unsafe {
+        let cfg = make_config(&server, None);
+        assert_eq!(
+            posthog_stateful_config_set_preload_feature_flags(cfg, true),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_shutdown_timeout_ms(cfg, 200),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_on_feature_flags(
+                cfg,
+                Some(stalled_on_feature_flags),
+                state_ptr,
+            ),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        let client = posthog_stateful_client_new(cfg);
+        posthog_stateful_config_free(cfg);
+        assert!(!client.is_null());
+
+        let entered_ok = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+
+        let detach_client = SendClient(client);
+        let state_addr = &*state as *const HookState as usize;
+        let detacher = std::thread::spawn(move || {
+            let detach_client = detach_client;
+            let _ = detach_started_tx.send(());
+            let status = posthog_stateful_detach_callbacks(detach_client.0);
+            let exited_on_return = (*(state_addr as *const HookState))
+                .exited
+                .load(Ordering::SeqCst);
+            let _ = detach_done_tx.send((status, exited_on_return));
+        });
+
+        let detach_started_ok = detach_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        // detach_callbacks must stay blocked while stalled_on_feature_flags is in flight.
+        let returned_early = detach_done_rx
+            .recv_timeout(Duration::from_millis(150))
+            .is_ok();
+
+        let _ = release_tx.send(());
+        let detach_result = detach_done_rx.recv_timeout(Duration::from_secs(5));
+        let detach_join_result = detacher.join();
+
+        // Subsequent feature flag reload must complete without invoking on_feature_flags again.
+        reload_phase.store(1, Ordering::SeqCst);
+        let reload_status = posthog_stateful_reload_feature_flags(client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reloaded_flag_seen = false;
+        while Instant::now() < deadline {
+            let mut flag_ptr = ptr::null_mut();
+            let get_status = posthog_stateful_get_feature_flag_json(
+                client,
+                c("after-detach-flag").as_ptr(),
+                PostHogFlagReporting::POSTHOG_FLAG_REPORTING_SILENT as i32,
+                &mut flag_ptr,
+            );
+            if get_status == PostHogStatus::POSTHOG_STATUS_OK && !flag_ptr.is_null() {
+                posthog_string_free(flag_ptr);
+                reloaded_flag_seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Queue a sentinel reload on the sequential request worker so observing it in cache
+        // guarantees the prior reload finished listener notification while the client was open.
+        let mut sentinel_reload_status = PostHogStatus::POSTHOG_STATUS_OK;
+        let mut sentinel_flag_seen = false;
+        if reloaded_flag_seen {
+            reload_phase.store(2, Ordering::SeqCst);
+            sentinel_reload_status = posthog_stateful_reload_feature_flags(client);
+            let sentinel_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < sentinel_deadline {
+                let mut flag_ptr = ptr::null_mut();
+                let get_status = posthog_stateful_get_feature_flag_json(
+                    client,
+                    c("after-detach-sentinel").as_ptr(),
+                    PostHogFlagReporting::POSTHOG_FLAG_REPORTING_SILENT as i32,
+                    &mut flag_ptr,
+                );
+                if get_status == PostHogStatus::POSTHOG_STATUS_OK && !flag_ptr.is_null() {
+                    posthog_string_free(flag_ptr);
+                    sentinel_flag_seen = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        posthog_stateful_client_free(client);
+        (
+            entered_ok,
+            detach_started_ok,
+            returned_early,
+            detach_result,
+            detach_join_result,
+            reload_status,
+            reloaded_flag_seen,
+            sentinel_reload_status,
+            sentinel_flag_seen,
+        )
+    };
+
+    assert!(entered_ok, "on_feature_flags should enter");
+    assert!(detach_started_ok, "detach thread should start");
+    assert!(
+        !returned_early,
+        "posthog_stateful_detach_callbacks must block while on_feature_flags is in flight"
+    );
+    let (detach_status, exited_on_return) =
+        detach_result.expect("detach should return once on_feature_flags exits");
+    assert_eq!(detach_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        exited_on_return,
+        "in-flight on_feature_flags must have exited before posthog_stateful_detach_callbacks returned"
+    );
+    detach_join_result.expect("detach thread should finish");
+    assert_eq!(reload_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        reloaded_flag_seen,
+        "post-detach reload should complete and update cached flags"
+    );
+    assert_eq!(sentinel_reload_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        sentinel_flag_seen,
+        "sentinel reload should complete after prior reload finished listener notification"
+    );
+    assert!(
+        state.received_release.load(Ordering::SeqCst),
+        "stalled on_feature_flags should only exit after explicit release"
+    );
+    assert_eq!(
+        state.calls.load(Ordering::SeqCst),
+        1,
+        "post-detach reload must not invoke on_feature_flags again"
+    );
+    drop(state);
+}
+
+#[test]
+fn detach_callbacks_blocks_until_stalled_on_error_exits() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct SendClient(*mut PostHogStatefulClient);
+    unsafe impl Send for SendClient {}
+
+    struct HookState {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+        calls: AtomicUsize,
+        received_release: AtomicBool,
+        exited: AtomicBool,
+    }
+
+    unsafe extern "C" fn stalled_on_error(user_data: *mut c_void, _message: *const c_char) {
+        let state = &*(user_data as *const HookState);
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = state.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+            let got_release = state
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok();
+            state.received_release.store(got_release, Ordering::SeqCst);
+            state.exited.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let server = MockServer::start();
+    let _config_mock = server.mock(|when, then| {
+        when.method(GET).path("/array/phc_test/config");
+        then.status(200)
+            .json_body(json!({"hasFeatureFlags": true, "sessionRecording": false}));
+    });
+    let sentinel_phase = Arc::new(AtomicBool::new(false));
+    let failing_phase = sentinel_phase.clone();
+    let flags_mock = server.mock(move |when, then| {
+        when.method(POST)
+            .path(FLAGS_PATH)
+            .is_true(move |_| !failing_phase.load(Ordering::SeqCst));
+        then.status(500);
+    });
+    let ok_phase = sentinel_phase.clone();
+    let _sentinel_flags_mock = server.mock(move |when, then| {
+        when.method(POST)
+            .path(FLAGS_PATH)
+            .is_true(move |_| ok_phase.load(Ordering::SeqCst));
+        then.status(200).json_body(json!({
+            "flags": {
+                "after-detach-error-sentinel": {
+                    "key": "after-detach-error-sentinel",
+                    "enabled": true,
+                    "variant": "v1"
+                }
+            },
+            "errorsWhileComputingFlags": false,
+            "requestId": "req-detach-error-sentinel"
+        }));
+    });
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (detach_started_tx, detach_started_rx) = mpsc::channel();
+    let (detach_done_tx, detach_done_rx) = mpsc::channel();
+    let state = Box::new(HookState {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        calls: AtomicUsize::new(0),
+        received_release: AtomicBool::new(false),
+        exited: AtomicBool::new(false),
+    });
+    let state_ptr = &*state as *const HookState as *mut c_void;
+
+    let (
+        entered_ok,
+        detach_started_ok,
+        returned_early,
+        detach_result,
+        detach_join_result,
+        reload_status,
+        reloaded_after_detach,
+        sentinel_reload_status,
+        sentinel_flag_seen,
+    ) = unsafe {
+        let cfg = make_config(&server, None);
+        assert_eq!(
+            posthog_stateful_config_set_preload_feature_flags(cfg, true),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_shutdown_timeout_ms(cfg, 200),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        assert_eq!(
+            posthog_stateful_config_set_on_error(cfg, Some(stalled_on_error), state_ptr),
+            PostHogStatus::POSTHOG_STATUS_OK
+        );
+        let client = posthog_stateful_client_new(cfg);
+        posthog_stateful_config_free(cfg);
+        assert!(!client.is_null());
+
+        let entered_ok = entered_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+
+        let detach_client = SendClient(client);
+        let state_addr = &*state as *const HookState as usize;
+        let detacher = std::thread::spawn(move || {
+            let detach_client = detach_client;
+            let _ = detach_started_tx.send(());
+            let status = posthog_stateful_detach_callbacks(detach_client.0);
+            let exited_on_return = (*(state_addr as *const HookState))
+                .exited
+                .load(Ordering::SeqCst);
+            let _ = detach_done_tx.send((status, exited_on_return));
+        });
+
+        let detach_started_ok = detach_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        // detach_callbacks must stay blocked while stalled_on_error is in flight.
+        let returned_early = detach_done_rx
+            .recv_timeout(Duration::from_millis(150))
+            .is_ok();
+
+        let _ = release_tx.send(());
+        let detach_result = detach_done_rx.recv_timeout(Duration::from_secs(5));
+        let detach_join_result = detacher.join();
+
+        // Trigger another failing flag load after detach and verify on_error is not invoked again.
+        let calls_before_reload = flags_mock.calls();
+        let reload_status = posthog_stateful_reload_feature_flags(client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reloaded_after_detach = false;
+        while Instant::now() < deadline {
+            if flags_mock.calls() > calls_before_reload {
+                reloaded_after_detach = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Queue a sentinel reload on the sequential request worker so observing it in cache
+        // guarantees the prior 500 reload finished error reporting while the client was open.
+        let mut sentinel_reload_status = PostHogStatus::POSTHOG_STATUS_OK;
+        let mut sentinel_flag_seen = false;
+        if reloaded_after_detach {
+            sentinel_phase.store(true, Ordering::SeqCst);
+            sentinel_reload_status = posthog_stateful_reload_feature_flags(client);
+            let sentinel_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < sentinel_deadline {
+                let mut flag_ptr = ptr::null_mut();
+                let get_status = posthog_stateful_get_feature_flag_json(
+                    client,
+                    c("after-detach-error-sentinel").as_ptr(),
+                    PostHogFlagReporting::POSTHOG_FLAG_REPORTING_SILENT as i32,
+                    &mut flag_ptr,
+                );
+                if get_status == PostHogStatus::POSTHOG_STATUS_OK && !flag_ptr.is_null() {
+                    posthog_string_free(flag_ptr);
+                    sentinel_flag_seen = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        posthog_stateful_client_free(client);
+        (
+            entered_ok,
+            detach_started_ok,
+            returned_early,
+            detach_result,
+            detach_join_result,
+            reload_status,
+            reloaded_after_detach,
+            sentinel_reload_status,
+            sentinel_flag_seen,
+        )
+    };
+
+    assert!(entered_ok, "on_error should enter");
+    assert!(detach_started_ok, "detach thread should start");
+    assert!(
+        !returned_early,
+        "posthog_stateful_detach_callbacks must block while on_error is in flight"
+    );
+    let (detach_status, exited_on_return) =
+        detach_result.expect("detach should return once on_error exits");
+    assert_eq!(detach_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        exited_on_return,
+        "in-flight on_error must have exited before posthog_stateful_detach_callbacks returned"
+    );
+    detach_join_result.expect("detach thread should finish");
+    assert_eq!(reload_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        reloaded_after_detach,
+        "post-detach failing reload should reach /flags/"
+    );
+    assert_eq!(sentinel_reload_status, PostHogStatus::POSTHOG_STATUS_OK);
+    assert!(
+        sentinel_flag_seen,
+        "sentinel reload should complete after prior failing reload finished error reporting"
+    );
+    assert!(
+        state.received_release.load(Ordering::SeqCst),
+        "stalled on_error should only exit after explicit release"
+    );
+    assert_eq!(
+        state.calls.load(Ordering::SeqCst),
+        1,
+        "post-detach error must not invoke on_error again"
+    );
+    drop(state);
+}
+
+#[test]
 fn is_session_active_tracks_session_lifecycle_and_null_client() {
     let server = MockServer::start();
     unsafe {

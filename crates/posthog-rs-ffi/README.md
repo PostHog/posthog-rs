@@ -156,6 +156,7 @@ The callback is process-wide and receives messages at `min_level` and above. Onl
 - **Inputs:** input strings are borrowed for the duration of the call and must be NUL-terminated UTF-8.
 - **Sharing:** you can share a `PostHogClient`, `PostHogFlags`, or `PostHogStatefulClient` between threads. Use each `PostHogOptions`, `PostHogEvent`, `PostHogStatefulConfig`, and `PostHogReplayFrame` from one thread at a time, and do not free a `PostHogStatefulClient` while other threads are calling into it or from inside one of its callbacks.
 - **Stateful ownership transfers:** `posthog_stateful_client_new` consumes the inner config (still free the outer handle with `posthog_stateful_config_free`), and `posthog_stateful_replay_submit_frame` always consumes and frees `frame` even on error (use `posthog_stateful_replay_frame_free` only to abandon an unsubmitted frame).
+- **Stateful callback teardown:** `posthog_stateful_shutdown` prevents new callback invocations without waiting for callbacks already in flight (preserving `shutdown_timeout_ms`). Call `posthog_stateful_detach_callbacks` when you must wait for all in-flight callbacks to exit before unloading a plugin or module without freeing the client handle; `posthog_stateful_client_free` also waits before freeing.
 
 ### Feature flag options
 

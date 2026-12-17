@@ -53,6 +53,7 @@ int main() {
   PostHogCaptureOutcome capture_outcome = POSTHOG_CAPTURE_ACCEPTED;
   if (posthog_stateful_capture(stateful_client.get(), "smoke", nullptr, nullptr, &capture_outcome) != POSTHOG_STATUS_OK) return 15;
   if (capture_outcome != POSTHOG_CAPTURE_DISABLED) return 16;
+  if (posthog_stateful_detach_callbacks(stateful_client.get()) != POSTHOG_STATUS_OK) return 17;
 
   std::printf("posthog-rs-ffi OK\n");
   return 0;
