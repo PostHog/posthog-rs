@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -32,18 +33,71 @@ fn extract_etag(headers: &HeaderMap) -> Option<String> {
 /// waiting). Polling in short steps keeps shutdown latency bounded even when
 /// the poll interval is large — a plain `sleep(poll_interval)` would make
 /// `stop`/`Drop` block for the remainder of the current interval.
-fn sleep_until_stop(stop_signal: &AtomicBool, duration: Duration) -> bool {
+fn sleep_until_stop(stop_signal: &StopSignal, duration: Duration) -> bool {
     const STEP: Duration = Duration::from_millis(200);
     let mut remaining = duration;
     while !remaining.is_zero() {
-        if stop_signal.load(Ordering::Relaxed) {
+        if stop_signal.is_set() {
             return true;
         }
         let step = remaining.min(STEP);
         std::thread::sleep(step);
         remaining -= step;
     }
-    stop_signal.load(Ordering::Relaxed)
+    stop_signal.is_set()
+}
+
+/// A poller's stop flag. Read retries run their side effects (publishing
+/// definitions, firing `on_error` hooks) through [`Self::run_unless_stopped`],
+/// and [`Self::set`] waits for one in progress, so none starts after `set`
+/// returns. A hook that stops the poller on its own thread does not wait for
+/// itself, but one that waits on another thread stopping the poller deadlocks.
+/// Read retries run one at a time, so at most one side effect is in progress.
+#[derive(Default)]
+struct StopSignal {
+    stopped: AtomicBool,
+    /// The thread running a guarded side effect, if any.
+    running_on: Mutex<Option<ThreadId>>,
+    side_effect_done: Condvar,
+}
+
+impl StopSignal {
+    fn is_set(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn set(&self) {
+        let mut running_on = self.running_on.lock().unwrap_or_else(|p| p.into_inner());
+        self.stopped.store(true, Ordering::Relaxed);
+        let current = std::thread::current().id();
+        while running_on.is_some_and(|thread| thread != current) {
+            running_on = self
+                .side_effect_done
+                .wait(running_on)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    /// Runs `side_effect` unless the stop flag is set. The check and the
+    /// start of `side_effect` are atomic with respect to [`Self::set`].
+    fn run_unless_stopped(&self, side_effect: impl FnOnce()) {
+        {
+            let mut running_on = self.running_on.lock().unwrap_or_else(|p| p.into_inner());
+            if self.is_set() {
+                return;
+            }
+            *running_on = Some(std::thread::current().id());
+        }
+        struct Finished<'a>(&'a StopSignal);
+        impl Drop for Finished<'_> {
+            fn drop(&mut self) {
+                *self.0.running_on.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                self.0.side_effect_done.notify_all();
+            }
+        }
+        let _finished = Finished(self);
+        side_effect();
+    }
 }
 
 /// Shortest interval between automatic definition polls.
@@ -153,41 +207,45 @@ struct LoadInFlight {
     load: u64,
     /// The poller's stop signal for read retries, which must not publish
     /// definitions or fire hooks once the poller stops.
-    stop_signal: Option<Arc<AtomicBool>>,
+    stop_signal: Option<Arc<StopSignal>>,
     succeeded: bool,
 }
 
 impl LoadInFlight {
-    fn stop_with(mut self, stop_signal: &Arc<AtomicBool>) -> Self {
+    fn stop_with(mut self, stop_signal: &Arc<StopSignal>) -> Self {
         self.stop_signal = Some(stop_signal.clone());
         self
     }
 
+    #[cfg(feature = "async-client")]
     fn stopped(&self) -> bool {
-        self.stop_signal
-            .as_ref()
-            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        self.stop_signal.as_ref().is_some_and(|stop| stop.is_set())
+    }
+
+    /// Runs `side_effect` unless this is a read retry whose poller stopped.
+    fn unless_stopped(&self, side_effect: impl FnOnce()) {
+        match &self.stop_signal {
+            Some(stop) => stop.run_unless_stopped(side_effect),
+            None => side_effect(),
+        }
     }
 
     fn report_error(&self, hooks: &[OnErrorHook], status: Option<u16>, error: &Error) {
-        if !self.stopped() {
-            report_local_eval_error(hooks, status, error);
-        }
+        self.unless_stopped(|| report_local_eval_error(hooks, status, error));
     }
 
     /// Replaces the cache with `data` unless the poller stopped or a load
     /// started later already published its definitions.
     fn publish(&self, cache: &FlagCache, data: LocalEvaluationResponse) {
-        let mut state = self.retry.lock().unwrap_or_else(|p| p.into_inner());
-        if self.stopped() {
-            return;
-        }
-        if self.load < state.published_load {
-            debug!("Discarding flag definitions from a load overtaken by a newer one");
-            return;
-        }
-        state.published_load = self.load;
-        cache.update(data);
+        self.unless_stopped(|| {
+            let mut state = self.retry.lock().unwrap_or_else(|p| p.into_inner());
+            if self.load < state.published_load {
+                debug!("Discarding flag definitions from a load overtaken by a newer one");
+                return;
+            }
+            state.published_load = self.load;
+            cache.update(data);
+        });
     }
 
     fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
@@ -631,7 +689,7 @@ pub struct FlagPoller {
     /// `None` when the HTTP client could not be built, which leaves the poller
     /// unable to fetch anything.
     client: Option<reqwest::blocking::Client>,
-    stop_signal: Arc<AtomicBool>,
+    stop_signal: Arc<StopSignal>,
     thread_handle: Option<std::thread::JoinHandle<()>>,
     first_load_retry: Arc<Mutex<FirstLoadRetry>>,
     /// Observability hooks, injected by the client builder before `start`.
@@ -675,7 +733,7 @@ impl FlagPoller {
             config,
             cache,
             client,
-            stop_signal: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::default(),
             thread_handle: None,
             first_load_retry: Arc::default(),
             on_error: Vec::new(),
@@ -822,7 +880,7 @@ impl FlagPoller {
     /// Called by flag reads; does nothing otherwise.
     #[cfg_attr(feature = "async-client", allow(dead_code))]
     pub(crate) fn retry_first_load_on_read(&self) {
-        if !self.config.poll_interval.is_zero() || self.stop_signal.load(Ordering::Relaxed) {
+        if !self.config.poll_interval.is_zero() || self.stop_signal.is_set() {
             return;
         }
         let Some(http) = self.client.as_ref() else {
@@ -901,13 +959,13 @@ impl FlagPoller {
     /// the poller mutably.
     #[cfg_attr(feature = "async-client", allow(dead_code))]
     pub(crate) fn signal_stop(&self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
+        self.stop_signal.set();
     }
 
     /// Stop the polling thread and wait for it to exit.
     pub fn stop(&mut self) {
         debug!("Stopping flag poller");
-        self.stop_signal.store(true, Ordering::Relaxed);
+        self.stop_signal.set();
         if let Some(handle) = self.thread_handle.take() {
             handle.join().ok();
         }
@@ -932,7 +990,7 @@ pub struct AsyncFlagPoller {
     /// `None` when the HTTP client could not be built, which leaves the poller
     /// unable to fetch anything.
     client: Option<reqwest::Client>,
-    stop_signal: Arc<AtomicBool>,
+    stop_signal: Arc<StopSignal>,
     task_handle: Option<tokio::task::JoinHandle<()>>,
     first_load_retry: Arc<Mutex<FirstLoadRetry>>,
     read_retry_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -979,7 +1037,7 @@ impl AsyncFlagPoller {
             config,
             cache,
             client,
-            stop_signal: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::default(),
             task_handle: None,
             first_load_retry: Arc::default(),
             read_retry_task: Mutex::default(),
@@ -1063,7 +1121,7 @@ impl AsyncFlagPoller {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if stop_signal.load(Ordering::Relaxed) {
+                        if stop_signal.is_set() {
                             debug!("Async flag poller received stop signal");
                             break;
                         }
@@ -1156,7 +1214,7 @@ impl AsyncFlagPoller {
     /// attempt has passed. Called by flag reads, which don't wait for it.
     /// Stopping the poller cancels the retry.
     pub(crate) fn retry_first_load_on_read(&self) {
-        if !self.config.poll_interval.is_zero() || self.stop_signal.load(Ordering::Relaxed) {
+        if !self.config.poll_interval.is_zero() || self.stop_signal.is_set() {
             return;
         }
         let Some(http) = self.client.clone() else {
@@ -1172,7 +1230,7 @@ impl AsyncFlagPoller {
             .read_retry_task
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if self.stop_signal.load(Ordering::Relaxed) {
+        if self.stop_signal.is_set() {
             return;
         }
         let Some(load) = FirstLoadRetry::start_read_retry(&self.first_load_retry, Instant::now())
@@ -1219,13 +1277,13 @@ impl AsyncFlagPoller {
     /// next tick. The client's `shutdown` calls this, since it can't take the
     /// poller mutably.
     pub(crate) fn signal_stop(&self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
+        self.stop_signal.set();
         self.abort_read_retry();
     }
 
     pub async fn stop(&mut self) {
         debug!("Stopping async flag poller");
-        self.stop_signal.store(true, Ordering::Relaxed);
+        self.stop_signal.set();
         self.abort_read_retry();
         if let Some(handle) = self.task_handle.take() {
             handle.abort();
@@ -1243,7 +1301,7 @@ impl AsyncFlagPoller {
 impl Drop for AsyncFlagPoller {
     fn drop(&mut self) {
         // Stop a read retry past its last await from publishing or firing hooks.
-        self.stop_signal.store(true, Ordering::Relaxed);
+        self.stop_signal.set();
         // Abort the task if still running
         if let Some(handle) = self.task_handle.take() {
             handle.abort();
@@ -1964,6 +2022,60 @@ mod tests {
     }
 
     #[test]
+    fn stopping_waits_for_a_read_retry_error_hook_in_progress() {
+        use std::sync::mpsc;
+        let (server, config) = definitions_server();
+        failing_definitions_mock(&server);
+        let mut poller = disabled_polling_poller(config);
+        assert!(poller.load_flags().is_err());
+
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        poller.set_on_error(vec![OnErrorHook::new(move |_| {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        })]);
+
+        std::thread::scope(|scope| {
+            // Dropped if an assertion fails, so the hook stops blocking.
+            let release = release;
+            poller.expire_first_load_retry_backoff();
+            let retry = scope.spawn(|| poller.retry_first_load_on_read());
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let (stopped_tx, stopped) = mpsc::channel();
+            let poller = &poller;
+            scope.spawn(move || {
+                poller.signal_stop();
+                stopped_tx.send(()).unwrap();
+            });
+            assert!(
+                stopped.recv_timeout(Duration::from_millis(200)).is_err(),
+                "stop returned while a read retry's error hook was running"
+            );
+            release.send(()).unwrap();
+            stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+            retry.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn an_error_hook_can_stop_the_poller_from_a_read_retry() {
+        let (server, config) = definitions_server();
+        failing_definitions_mock(&server);
+        let mut poller = disabled_polling_poller(config);
+        assert!(poller.load_flags().is_err());
+
+        let stop_signal = poller.stop_signal.clone();
+        poller.set_on_error(vec![OnErrorHook::new(move |_| stop_signal.set())]);
+        poller.expire_first_load_retry_backoff();
+        poller.retry_first_load_on_read();
+        assert!(poller.stop_signal.is_set());
+    }
+
+    #[test]
     fn a_slow_read_retry_does_not_overwrite_a_newer_manual_load() {
         let (server, config) = definitions_server();
         let mut failing = failing_definitions_mock(&server);
@@ -2127,6 +2239,46 @@ mod tests {
     }
 
     #[cfg(feature = "async-client")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_async_poller_waits_for_a_read_retry_error_hook_in_progress() {
+        use std::sync::mpsc;
+        let (server, config) = definitions_server();
+        failing_definitions_mock(&server);
+        let mut poller = disabled_polling_async_poller(config);
+        assert!(poller.load_flags().await.is_err());
+
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let release_rx = Mutex::new(release_rx);
+        poller.set_on_error(vec![OnErrorHook::new(move |_| {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        })]);
+        let poller = Arc::new(poller);
+
+        poller.expire_first_load_retry_backoff();
+        poller.retry_first_load_on_read();
+        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (stopped_tx, stopped) = mpsc::channel();
+        let stopping = poller.clone();
+        std::thread::spawn(move || {
+            stopping.signal_stop();
+            stopped_tx.send(()).unwrap();
+        });
+        assert!(
+            stopped.recv_timeout(Duration::from_millis(200)).is_err(),
+            "stop returned while a read retry's error hook was running"
+        );
+        release.send(()).unwrap();
+        stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[cfg(feature = "async-client")]
     #[tokio::test]
     async fn a_read_retry_pending_at_stop_sends_no_request() {
         let (server, config) = definitions_server();
@@ -2147,7 +2299,7 @@ mod tests {
         let poller = disabled_polling_async_poller(poller_config());
         let stop_signal = poller.stop_signal.clone();
         drop(poller);
-        assert!(stop_signal.load(Ordering::Relaxed));
+        assert!(stop_signal.is_set());
     }
 
     #[cfg(feature = "async-client")]
