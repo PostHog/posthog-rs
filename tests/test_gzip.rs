@@ -127,7 +127,7 @@ fn blocking_local_evaluation_decodes_gzip_definitions_and_keeps_them_on_304() {
     poller.start();
     assert!(cache.get_flag("gzipped-flag").is_some());
     let deadline = Instant::now() + Duration::from_secs(20);
-    while not_modified.calls() < 1 {
+    while not_modified.calls() < 2 {
         assert!(
             Instant::now() < deadline,
             "the poller sent no If-None-Match"
@@ -240,7 +240,7 @@ mod nonblocking {
         poller.start().await;
         assert!(cache.get_flag("gzipped-flag").is_some());
         tokio::time::timeout(Duration::from_secs(20), async {
-            while not_modified.calls_async().await < 1 {
+            while not_modified.calls_async().await < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

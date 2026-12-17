@@ -56,7 +56,7 @@ fn normalize_poll_interval(poll_interval: Duration) -> Duration {
         return poll_interval;
     }
     warn!(
-        requested_ms = poll_interval.as_millis() as u64,
+        requested = ?poll_interval,
         minimum_secs = MIN_POLL_INTERVAL.as_secs(),
         "Feature flag poll interval is below the minimum; raised to the minimum"
     );
@@ -71,6 +71,14 @@ const MAX_FIRST_LOAD_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 const POLLING_DISABLED_MESSAGE: &str = "Automatic flag definition polling is disabled; \
      definitions refresh only through reload_feature_flags (or load_flags on a standalone poller)";
+
+fn warn_initial_load_failed(error: &Error, poll_interval: Duration) {
+    if poll_interval.is_zero() {
+        warn!(error = %error, "Failed to load initial flags; flag reads will retry with backoff");
+    } else {
+        warn!(error = %error, "Failed to load initial flags, will retry on next poll");
+    }
+}
 
 /// The wait after `failed_attempts` failed loads: 5s, doubling, capped at 60s.
 fn first_load_retry_backoff(failed_attempts: u32) -> Duration {
@@ -716,7 +724,7 @@ impl FlagPoller {
         // Initial load
         match self.load_flags() {
             Ok(()) => info!("Initial flag definitions loaded successfully"),
-            Err(e) => warn!(error = %e, "Failed to load initial flags, will retry on next poll"),
+            Err(e) => warn_initial_load_failed(&e, self.config.poll_interval),
         }
 
         if self.config.poll_interval.is_zero() {
@@ -1030,7 +1038,7 @@ impl AsyncFlagPoller {
         // Initial load
         match self.load_flags().await {
             Ok(()) => info!("Initial flag definitions loaded successfully"),
-            Err(e) => warn!(error = %e, "Failed to load initial flags, will retry on next poll"),
+            Err(e) => warn_initial_load_failed(&e, self.config.poll_interval),
         }
 
         if self.config.poll_interval.is_zero() {
@@ -1234,6 +1242,8 @@ impl AsyncFlagPoller {
 #[cfg(feature = "async-client")]
 impl Drop for AsyncFlagPoller {
     fn drop(&mut self) {
+        // Stop a read retry past its last await from publishing or firing hooks.
+        self.stop_signal.store(true, Ordering::Relaxed);
         // Abort the task if still running
         if let Some(handle) = self.task_handle.take() {
             handle.abort();
@@ -1625,6 +1635,7 @@ mod tests {
     #[test]
     fn poll_intervals_below_the_minimum_are_raised_with_a_warning() {
         for requested in [
+            Duration::from_micros(500),
             Duration::from_millis(1),
             Duration::from_secs(1),
             Duration::from_millis(4999),
@@ -1642,6 +1653,11 @@ mod tests {
             assert_eq!(
                 logs.matches("poll interval is below the minimum").count(),
                 1,
+                "{}",
+                logs
+            );
+            assert!(
+                logs.contains(&format!("requested={requested:?}")),
                 "{}",
                 logs
             );
@@ -1885,6 +1901,68 @@ mod tests {
         failing.assert_calls(1);
     }
 
+    /// Starts a read retry against `response` (delayed so the request is in
+    /// flight), stops the poller once the server has received it, and waits
+    /// for the retry to finish.
+    fn stop_during_a_read_retry(
+        server: &httpmock::MockServer,
+        poller: &FlagPoller,
+        response: impl FnOnce(httpmock::Then),
+    ) {
+        let in_flight = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            response(then.delay(Duration::from_millis(500)));
+        });
+        std::thread::scope(|scope| {
+            poller.expire_first_load_retry_backoff();
+            let retry = scope.spawn(|| poller.retry_first_load_on_read());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while in_flight.calls() == 0 {
+                assert!(Instant::now() < deadline, "retry never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            poller.signal_stop();
+            retry.join().unwrap();
+        });
+        in_flight.assert_calls(1);
+    }
+
+    #[test]
+    fn stopping_during_a_read_retry_skips_its_error_hooks() {
+        let (server, config) = definitions_server();
+        let mut failing = failing_definitions_mock(&server);
+        let mut poller = disabled_polling_poller(config);
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hook_calls.clone();
+        poller.set_on_error(vec![OnErrorHook::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })]);
+        assert!(poller.load_flags().is_err());
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        failing.delete();
+
+        stop_during_a_read_retry(&server, &poller, |then| {
+            then.status(500);
+        });
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stopping_during_a_read_retry_skips_publishing_its_definitions() {
+        let (server, config) = definitions_server();
+        let mut failing = failing_definitions_mock(&server);
+        let poller = disabled_polling_poller(config);
+        assert!(poller.load_flags().is_err());
+        failing.delete();
+
+        stop_during_a_read_retry(&server, &poller, |then| {
+            then.status(200)
+                .json_body(definitions_with_flag("late-flag"));
+        });
+        assert!(poller.cache.get_flag("late-flag").is_none());
+    }
+
     #[test]
     fn a_slow_read_retry_does_not_overwrite_a_newer_manual_load() {
         let (server, config) = definitions_server();
@@ -1952,6 +2030,12 @@ mod tests {
         assert_eq!(lines.len(), 1, "{}", logs);
         assert!(lines[0].contains("WARN"), "{}", lines[0]);
         assert!(lines[0].contains("reload_feature_flags"), "{}", lines[0]);
+        assert!(
+            logs.contains("flag reads will retry with backoff"),
+            "{}",
+            logs
+        );
+        assert!(!logs.contains("will retry on next poll"), "{}", logs);
 
         let mut polling = FlagPoller::new(poller_config(), FlagCache::new());
         let ((), logs) = crate::client::tests::with_logs(|| polling.start());
@@ -1981,6 +2065,12 @@ mod tests {
         let logs = logs.read();
         assert_eq!(logs.matches("polling is disabled").count(), 1, "{}", logs);
         assert!(logs.contains("reload_feature_flags"), "{}", logs);
+        assert!(
+            logs.contains("flag reads will retry with backoff"),
+            "{}",
+            logs
+        );
+        assert!(!logs.contains("will retry on next poll"), "{}", logs);
         failing.assert_calls_async(1).await;
 
         poller.retry_first_load_on_read();
@@ -2049,6 +2139,15 @@ mod tests {
         poller.signal_stop();
         tokio::time::sleep(Duration::from_millis(200)).await;
         failing.assert_calls_async(1).await;
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test]
+    async fn dropping_the_async_poller_sets_its_stop_signal() {
+        let poller = disabled_polling_async_poller(poller_config());
+        let stop_signal = poller.stop_signal.clone();
+        drop(poller);
+        assert!(stop_signal.load(Ordering::Relaxed));
     }
 
     #[cfg(feature = "async-client")]
