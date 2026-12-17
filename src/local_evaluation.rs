@@ -952,8 +952,10 @@ impl FlagPoller {
     /// its next fetch. The client's `shutdown` calls this, since it can't take
     /// the poller mutably.
     ///
-    /// After this returns, a read retry starts no new request, cache update,
-    /// or `on_error` hook, but one already running may finish shortly after.
+    /// This doesn't wait for a read retry on another thread. A retry checks
+    /// for the stop before its request, its cache update and each `on_error`
+    /// hook, and skips any it hasn't started. One that passed a check just
+    /// before the stop can still run that step.
     #[cfg_attr(feature = "async-client", allow(dead_code))]
     pub(crate) fn signal_stop(&self) {
         self.stop_signal.set();
@@ -961,9 +963,10 @@ impl FlagPoller {
 
     /// Stop the polling thread and wait for it to exit.
     ///
-    /// A read retry running on another thread is not waited for: after this
-    /// returns it starts no new request, cache update, or `on_error` hook, but
-    /// one already running may finish shortly after.
+    /// This doesn't wait for a read retry on another thread. A retry checks
+    /// for the stop before its request, its cache update and each `on_error`
+    /// hook, and skips any it hasn't started. One that passed a check just
+    /// before the stop can still run that step.
     pub fn stop(&mut self) {
         debug!("Stopping flag poller");
         self.stop_signal.set();
@@ -1279,16 +1282,19 @@ impl AsyncFlagPoller {
     /// next tick. The client's `shutdown` calls this, since it can't take the
     /// poller mutably.
     ///
-    /// After this returns, a read retry starts no new request, cache update,
-    /// or `on_error` hook, but one already running may finish shortly after.
+    /// This doesn't wait for a read retry on another thread. A retry checks
+    /// for the stop before its request, its cache update and each `on_error`
+    /// hook, and skips any it hasn't started. One that passed a check just
+    /// before the stop can still run that step.
     pub(crate) fn signal_stop(&self) {
         self.stop_signal.set();
         self.abort_read_retry();
     }
 
     /// Stop the polling task and cancel any read retry, without waiting for
-    /// them. After this returns, they start no new request, cache update, or
-    /// `on_error` hook, but one already running may finish shortly after.
+    /// them. A retry checks for the stop before its request, its cache update
+    /// and each `on_error` hook, and skips any it hasn't started. One that
+    /// passed a check just before the stop can still run that step.
     pub async fn stop(&mut self) {
         debug!("Stopping async flag poller");
         self.stop_signal.set();
