@@ -46,7 +46,7 @@ Each `posthog-rs-ffi` release is tagged `posthog-rs-ffi-v<version>` and gets its
 - `posthog-rs-ffi-<version>-aarch64-apple-darwin.tar.gz`
 - `posthog-rs-ffi-<version>-x86_64-pc-windows-msvc.zip`
 
-Each archive contains the shared and static libraries, `posthog.h`, the C and C++ examples, the README, the license, `lib/native-static-libs.txt` (the system libraries to link with the static library), a CMake package in `lib/cmake/posthog-rs-ffi/`, and pkg-config files in `lib/pkgconfig/` on Linux and macOS. [`crates/posthog-rs-ffi/packaging/package.sh`](crates/posthog-rs-ffi/packaging/package.sh) builds it. Each archive has a `.sha256` file next to it.
+Each archive contains the shared and static libraries, `posthog.h`, the C and C++ examples, the README, the license, `THIRD_PARTY_NOTICES.txt`, Rust standard-library notices in `rust-notices/`, `lib/native-static-libs.txt` (the system libraries to link with the static library), a CMake package in `lib/cmake/posthog-rs-ffi/`, and pkg-config files in `lib/pkgconfig/` on Linux and macOS. [`crates/posthog-rs-ffi/packaging/package.sh`](crates/posthog-rs-ffi/packaging/package.sh) builds it. Each archive has a `.sha256` file next to it.
 
 All of this runs in [`release.yml`](.github/workflows/release.yml), in the same approved release as `posthog`:
 
