@@ -231,7 +231,17 @@ impl LoadInFlight {
     }
 
     fn report_error(&self, hooks: &[OnErrorHook], status: Option<u16>, error: &Error) {
-        self.unless_stopped(|| report_local_eval_error(hooks, status, error));
+        match &self.stop_signal {
+            // Checked before each hook, so hooks after one that stops the poller don't run.
+            Some(stop) => {
+                for hook in hooks {
+                    stop.run_unless_stopped(|| {
+                        report_local_eval_error(std::slice::from_ref(hook), status, error)
+                    });
+                }
+            }
+            None => report_local_eval_error(hooks, status, error),
+        }
     }
 
     /// Replaces the cache with `data` unless the poller stopped or a load
@@ -2069,10 +2079,22 @@ mod tests {
         assert!(poller.load_flags().is_err());
 
         let stop_signal = poller.stop_signal.clone();
-        poller.set_on_error(vec![OnErrorHook::new(move |_| stop_signal.set())]);
+        let later_hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let later = later_hook_calls.clone();
+        poller.set_on_error(vec![
+            OnErrorHook::new(move |_| stop_signal.set()),
+            OnErrorHook::new(move |_| {
+                later.fetch_add(1, Ordering::SeqCst);
+            }),
+        ]);
         poller.expire_first_load_retry_backoff();
         poller.retry_first_load_on_read();
         assert!(poller.stop_signal.is_set());
+        assert_eq!(
+            later_hook_calls.load(Ordering::SeqCst),
+            0,
+            "a hook after the one that stopped the poller must not run"
+        );
     }
 
     #[test]
