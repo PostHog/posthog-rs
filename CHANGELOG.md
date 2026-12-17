@@ -1,5 +1,11 @@
 # posthog-rs
 
+## 1.21.3 — 2026-12-16
+
+### Patch changes
+
+- [eb34cbd](https://github.com/posthog/posthog-rs/commit/eb34cbdf16d320a3bf533297b6afcc7711eb1356) Remove the `dirs` dependency from the `stateful` feature; `Persistence::Automatic` now resolves the local application data directory via standard OS conventions (`$HOME`/passwd and XDG on Unix, `%LOCALAPPDATA%`/`%USERPROFILE%` on Windows). — Thanks @dustinbyrne!
+
 ## 1.21.2 — 2026-12-16
 
 ### Patch changes

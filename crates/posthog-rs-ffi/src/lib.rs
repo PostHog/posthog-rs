@@ -1,13 +1,14 @@
 //! C bindings for the PostHog Rust SDK.
 //!
-//! The bindings wrap the blocking [`posthog::Client`]. Capture is
-//! fire-and-forget: events are queued and a background thread batches and
-//! sends them. Feature flag evaluation blocks the calling thread for the
-//! duration of the `/flags` request.
+//! The bindings wrap both the blocking [`posthog::Client`] and the stateful
+//! [`posthog::stateful::Client`] (including session replay frame capture).
 //!
 //! See `include/posthog.h` for the C API and its ownership rules.
 
 #![allow(clippy::missing_safety_doc)]
+
+mod stateful;
+pub use stateful::*;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -235,6 +236,20 @@ pub unsafe extern "C" fn posthog_string_free(value: *mut c_char) {
     if !value.is_null() {
         drop(CString::from_raw(value));
     }
+}
+
+/// Copies a NUL-terminated UTF-8 string into an SDK-owned allocation.
+/// Useful for returning replacement JSON from a `PostHogBeforeSendFn` callback.
+/// Returns `NULL` on error.
+#[no_mangle]
+pub unsafe extern "C" fn posthog_string_copy(value: *const c_char) -> *mut c_char {
+    let mut out = ptr::null_mut();
+    ffi_call(|| {
+        let s = str_arg(value, "value")?;
+        out = into_c_string(s.to_owned())?;
+        Ok(())
+    });
+    out
 }
 
 /// Creates client options for a project API key (`phc_...`). Returns `NULL`

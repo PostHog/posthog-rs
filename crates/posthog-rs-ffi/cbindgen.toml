@@ -18,8 +18,19 @@ header = """
  * before freeing it. `const char *` arguments are borrowed for
  * the duration of the call and must be NUL-terminated UTF-8.
  *
- * Threads: a `PostHogClient` and `PostHogFlags` can be shared between threads.
- * Do not use one `PostHogOptions` or `PostHogEvent` from several threads at once.
+ * Special stateful ownership transfers:
+ * - `posthog_stateful_client_new` consumes the inner configuration (so `config`
+ *   cannot be mutated or reused for a second client), while the caller must
+ *   still free the outer handle with `posthog_stateful_config_free(config)`.
+ * - `posthog_stateful_replay_submit_frame` ALWAYS consumes and frees `frame`
+ *   (even on error); never call `posthog_stateful_replay_frame_free` afterwards.
+ *   Use `posthog_stateful_replay_frame_free` only to abandon an unsubmitted frame.
+ *
+ * Threads: `PostHogClient`, `PostHogFlags`, and `PostHogStatefulClient` can be
+ * shared between threads. Do not use one `PostHogOptions`, `PostHogEvent`,
+ * `PostHogStatefulConfig`, or `PostHogReplayFrame` from several threads at once,
+ * and do not free a `PostHogStatefulClient` while other threads are calling
+ * into it or from inside one of its callbacks.
  *
  * Errors: calls return `POSTHOG_STATUS_OK` or an error status, and
  * constructors return NULL on error. `posthog_last_error` describes the last
@@ -28,4 +39,15 @@ header = """
 """
 
 [export]
-include = ["PostHogStatus", "PostHogFlagState"]
+include = [
+  "PostHogStatus",
+  "PostHogFlagState",
+  "PostHogPersonProfiles",
+  "PostHogSessionMode",
+  "PostHogFlagReporting",
+  "PostHogCaptureOutcome",
+  "PostHogPersistenceOutcome",
+  "PostHogDeliveryOutcome",
+  "PostHogFrameUnavailable",
+  "PostHogSubmitOutcome",
+]

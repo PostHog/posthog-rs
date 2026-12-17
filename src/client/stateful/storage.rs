@@ -30,6 +30,15 @@ use crate::client::{OnErrorHook, StorageOperation};
 #[non_exhaustive]
 pub enum Persistence {
     /// OS local application-data directory, with a project/instance namespace.
+    ///
+    /// Resolves `$HOME/Library/Application Support` on Apple platforms and
+    /// `$XDG_DATA_HOME` (or `$HOME/.local/share`) on other Unix platforms,
+    /// falling back to the user's passwd entry when `$HOME` is unset. On
+    /// Windows, resolves `%LOCALAPPDATA%` (or `%USERPROFILE%\AppData\Local`)
+    /// rather than querying Win32 `SHGetKnownFolderPath`; applications that
+    /// rely on redirected Known Folders without `%LOCALAPPDATA%` or run in
+    /// stripped environments should pass [`Persistence::Directory`] explicitly.
+    ///
     /// The directory is per user, not per application: applications that use
     /// the same project token and instance name share one identity and queue.
     /// Use [`Persistence::Directory`] with an application-specific root to
@@ -102,7 +111,7 @@ impl RestoredStorage {
         event_limits: StoreLimits,
         hooks: &[OnErrorHook],
     ) -> Self {
-        let path = match persistence.path(namespace, dirs::data_local_dir) {
+        let path = match persistence.path(namespace, data_local_dir) {
             Ok(Some(path)) => path,
             Ok(None) => return Self::default(),
             Err(error) => {
@@ -378,6 +387,74 @@ fn remove_temporary(path: &Path) -> io::Result<()> {
 fn invalid_state() -> io::Error {
     // Decoder diagnostics can include identity/property values.
     io::Error::new(io::ErrorKind::InvalidData, "Invalid persisted client state")
+}
+
+#[cfg(any(test, unix, windows))]
+fn non_empty_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "ios"))]
+fn resolve_apple_data_local_dir(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    non_empty_path(home).map(|path| path.join("Library/Application Support"))
+}
+
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios")))))]
+fn resolve_xdg_data_local_dir(
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = non_empty_path(xdg_data_home) {
+        if xdg.is_absolute() {
+            return Some(xdg);
+        }
+    }
+    non_empty_path(home).map(|path| path.join(".local/share"))
+}
+
+#[cfg(any(test, windows))]
+fn resolve_windows_data_local_dir(
+    local_app_data: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(local) = non_empty_path(local_app_data) {
+        if local.is_absolute() {
+            return Some(local);
+        }
+    }
+    non_empty_path(user_profile).map(|path| path.join("AppData").join("Local"))
+}
+
+#[cfg(unix)]
+fn unix_home_dir() -> Option<std::ffi::OsString> {
+    // `std::env::home_dir` checks `$HOME` and falls back to the Unix passwd entry
+    // without extra dependencies or `unsafe`. Undeprecated in Rust 1.87; keep
+    // `#[allow(deprecated)]` for MSRV 1.78.
+    #[allow(deprecated)]
+    std::env::home_dir().map(PathBuf::into_os_string)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn data_local_dir() -> Option<PathBuf> {
+    resolve_apple_data_local_dir(unix_home_dir())
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+fn data_local_dir() -> Option<PathBuf> {
+    resolve_xdg_data_local_dir(std::env::var_os("XDG_DATA_HOME"), unix_home_dir())
+}
+
+#[cfg(windows)]
+fn data_local_dir() -> Option<PathBuf> {
+    resolve_windows_data_local_dir(
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn data_local_dir() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]
