@@ -1118,6 +1118,9 @@ impl AsyncFlagPoller {
 
         let task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(config.poll_interval);
+            // After a poll slower than the interval, wait a full interval
+            // instead of firing the missed ticks back to back.
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await; // Skip the first immediate tick
 
             let mut last_etag: Option<String> = None;
@@ -2198,6 +2201,112 @@ mod tests {
         poller.retry_first_load_on_read();
         tokio::time::sleep(Duration::from_millis(500)).await;
         failing.assert_calls_async(2).await;
+    }
+
+    /// Serve `/flags/definitions/` on the test runtime, delaying the response
+    /// to request number `slow_request` (0-based) by `delay` of tokio time,
+    /// and record when each request arrives.
+    #[cfg(feature = "async-client")]
+    async fn slow_definitions_server(
+        slow_request: usize,
+        delay: Duration,
+    ) -> (String, Arc<Mutex<Vec<tokio::time::Instant>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let arrivals = Arc::new(Mutex::new(Vec::new()));
+        let recorded = arrivals.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buf[..n]);
+                        if !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            continue;
+                        }
+                        request.clear();
+                        let index = {
+                            let mut arrivals = recorded.lock().unwrap();
+                            arrivals.push(tokio::time::Instant::now());
+                            arrivals.len() - 1
+                        };
+                        if index == slow_request {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let body = r#"{"flags":[],"group_type_mapping":{},"cohorts":{}}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if socket.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (host, arrivals)
+    }
+
+    #[cfg(feature = "async-client")]
+    #[tokio::test(start_paused = true)]
+    async fn the_async_poller_waits_a_full_interval_after_a_slow_poll() {
+        let poll_interval = MIN_POLL_INTERVAL;
+        // Request 0 is the initial load; make the first poll take over three intervals.
+        let (api_host, arrivals) =
+            slow_definitions_server(1, poll_interval * 3 + Duration::from_secs(2)).await;
+        let mut poller = AsyncFlagPoller::new(
+            LocalEvaluationConfig {
+                api_host,
+                poll_interval,
+                request_timeout: Duration::from_secs(3600),
+                ..poller_config()
+            },
+            FlagCache::new(),
+        );
+
+        poller.start().await;
+        // Advance the paused clock by hand: real socket IO would otherwise let
+        // it jump straight to the next timer. Each step briefly sleeps in real
+        // time so localhost IO completes within a step or two.
+        let step = Duration::from_millis(10);
+        for _ in 0..(poll_interval * 8).as_millis() / step.as_millis() {
+            std::thread::sleep(Duration::from_micros(200));
+            tokio::time::advance(step).await;
+            tokio::task::yield_now().await;
+        }
+        poller.stop().await;
+
+        let arrivals = arrivals.lock().unwrap().clone();
+        assert!(
+            arrivals.len() >= 4,
+            "only {} requests: {:?}",
+            arrivals.len(),
+            arrivals
+        );
+        // Allow for IO landing some steps late in tokio time; requests sent
+        // for missed ticks arrive milliseconds apart.
+        let tolerance = poll_interval / 2;
+        for pair in arrivals.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap + tolerance >= poll_interval,
+                "requests {:?} apart, less than the {:?} interval: {:?}",
+                gap,
+                poll_interval,
+                arrivals
+            );
+        }
     }
 
     #[cfg(feature = "async-client")]
