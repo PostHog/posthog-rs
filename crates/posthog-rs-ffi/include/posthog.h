@@ -455,12 +455,16 @@ PostHogStatus posthog_options_set_max_queue_size(struct PostHogOptions *options,
 
 /**
  * Timeout for capture and flag definition requests in seconds. Defaults to 30.
+ * A flag read's retry of a failed startup definitions load uses
+ * `posthog_options_set_feature_flags_request_timeout_seconds` instead.
  */
 PostHogStatus posthog_options_set_request_timeout_seconds(struct PostHogOptions *options,
                                                           uint64_t value);
 
 /**
  * Timeout for remote `/flags` requests in seconds. Defaults to 3.
+ * Also bounds a flag read's retry of a failed startup definitions load,
+ * which the read waits for.
  */
 PostHogStatus posthog_options_set_feature_flags_request_timeout_seconds(struct PostHogOptions *options,
                                                                         uint64_t value);

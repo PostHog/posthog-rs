@@ -382,6 +382,8 @@ pub unsafe extern "C" fn posthog_options_set_max_queue_size(
 }
 
 /// Timeout for capture and flag definition requests in seconds. Defaults to 30.
+/// A flag read's retry of a failed startup definitions load uses
+/// `posthog_options_set_feature_flags_request_timeout_seconds` instead.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_options_set_request_timeout_seconds(
     options: *mut PostHogOptions,
@@ -393,6 +395,8 @@ pub unsafe extern "C" fn posthog_options_set_request_timeout_seconds(
 }
 
 /// Timeout for remote `/flags` requests in seconds. Defaults to 3.
+/// Also bounds a flag read's retry of a failed startup definitions load,
+/// which the read waits for.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_options_set_feature_flags_request_timeout_seconds(
     options: *mut PostHogOptions,

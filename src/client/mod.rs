@@ -248,7 +248,9 @@ pub struct ClientOptions {
     /// Per-request timeout in seconds for capture, batch, and local evaluation
     /// definition requests. Defaults to `30`.
     /// Also applies to custom HTTP clients, replacing their request timeout even
-    /// when that timeout is shorter. Remote flags use `feature_flags_request_timeout_seconds`.
+    /// when that timeout is shorter. Remote flags, and the blocking client's
+    /// retry of a failed startup definitions load from a flag read, use
+    /// `feature_flags_request_timeout_seconds`.
     #[builder(default = "30")]
     request_timeout_seconds: u64,
 
@@ -330,9 +332,11 @@ pub struct ClientOptions {
     is_server: bool,
 
     /// Per-request timeout in seconds for remote `/flags` requests. Defaults to `3`.
+    /// In the blocking client it also bounds the flag-read retry of a failed
+    /// startup definitions load, which the read waits for.
     /// Also applies to custom HTTP clients, replacing their request timeout even
-    /// when that timeout is shorter. Capture and local-evaluation polling use
-    /// `request_timeout_seconds`.
+    /// when that timeout is shorter. Capture, local-evaluation polling and other
+    /// definition loads use `request_timeout_seconds`.
     #[builder(default = "3")]
     feature_flags_request_timeout_seconds: u64,
 
