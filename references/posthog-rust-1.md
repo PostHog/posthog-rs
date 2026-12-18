@@ -2349,6 +2349,7 @@ Start the polling thread.
 
 Performs an initial synchronous load, then refreshes definitions in the
 background until [`FlagPoller::stop`](#flagpollerstop) is called or the poller is dropped.
+With a zero poll interval, only the initial load runs.
 
 ### `FlagPoller::load_flags`
 
@@ -2371,6 +2372,11 @@ pub fn stop(&mut self)
 ```
 
 Stop the polling thread and wait for it to exit.
+
+This doesn't wait for a read retry on another thread. A retry checks
+for the stop before its request, its cache update and each `on_error`
+hook, and skips any it hasn't started. One that passed a check just
+before the stop can still run that step.
 
 ## LocalEvaluator
 
@@ -2815,7 +2821,9 @@ pub fn request_timeout_seconds(&mut self, value: u64) -> &mut Self
 Per-request timeout in seconds for capture, batch, and local evaluation
 definition requests. Defaults to `30`.
 Also applies to custom HTTP clients, replacing their request timeout even
-when that timeout is shorter. Remote flags use `feature_flags_request_timeout_seconds`.
+when that timeout is shorter. Remote flags, and the blocking client's
+retry of a failed startup definitions load from a flag read, use
+`feature_flags_request_timeout_seconds`.
 
 #### `ClientOptionsBuilder::secret_key`
 
@@ -2903,6 +2911,9 @@ pub fn poll_interval_seconds(&mut self, value: u64) -> &mut Self
 ```
 
 Interval for polling flag definitions, in seconds. Defaults to `30`.
+Values below `5` are raised to `5` with a warning. `0` disables
+automatic polling; definitions still load at startup and on
+`reload_feature_flags`.
 
 #### `ClientOptionsBuilder::disabled`
 
@@ -2938,9 +2949,11 @@ pub fn feature_flags_request_timeout_seconds(&mut self, value: u64) -> &mut Self
 ```
 
 Per-request timeout in seconds for remote `/flags` requests. Defaults to `3`.
+In the blocking client it also bounds the flag-read retry of a failed
+startup definitions load, which the read waits for.
 Also applies to custom HTTP clients, replacing their request timeout even
-when that timeout is shorter. Capture and local-evaluation polling use
-`request_timeout_seconds`.
+when that timeout is shorter. Capture, local-evaluation polling and other
+definition loads use `request_timeout_seconds`.
 
 #### `ClientOptionsBuilder::feature_flags_request_max_retries`
 
@@ -4878,7 +4891,7 @@ pub struct LocalEvaluationConfig
 - `secret_key: String` - Secret key for authentication.
 - `project_api_key: String` - Project API key to identify which project's flags to fetch
 - `api_host: String` - PostHog API host URL (for example, `https://us.i.posthog.com`). Use `https://eu.i.posthog.com` for EU-hosted projects.
-- `poll_interval: std::time::Duration` - How often to poll for updated flag definitions
+- `poll_interval: std::time::Duration` - How often to poll for updated flag definitions. Intervals below 5 seconds are raised to 5 seconds with a warning. Zero disables automatic polling: the pollers still load definitions on start and on `load_flags`, but schedule no recurring fetch.
 - `request_timeout: std::time::Duration` - Timeout for API requests
 
 Configuration for local flag evaluation.
@@ -4955,6 +4968,7 @@ Start the polling task.
 Performs an initial async load, then refreshes definitions in the
 background until [`AsyncFlagPoller::stop`](#asyncflagpollerstop) is called or the poller is
 dropped.
+With a zero poll interval, only the initial load runs.
 
 #### `AsyncFlagPoller::load_flags`
 
@@ -4975,6 +4989,11 @@ parsed.
 ```rust
 pub async fn stop(&mut self)
 ```
+
+Stop the polling task and cancel any read retry, without waiting for
+them. A retry checks for the stop before its request, its cache update
+and each `on_error` hook, and skips any it hasn't started. One that
+passed a check just before the stop can still run that step.
 
 #### `AsyncFlagPoller::is_running`
 
