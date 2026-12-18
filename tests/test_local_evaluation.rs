@@ -13,8 +13,11 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+// Long enough for two polls at the 5-second minimum interval.
+const POLL_WAIT: Duration = Duration::from_secs(20);
+
 fn wait_for_calls(mock: &httpmock::Mock<'_>, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + POLL_WAIT;
     while mock.calls() < count {
         assert!(
             Instant::now() < deadline,
@@ -27,7 +30,7 @@ fn wait_for_calls(mock: &httpmock::Mock<'_>, count: usize) {
 
 #[cfg(feature = "async-client")]
 async fn wait_for_calls_async(mock: &httpmock::Mock<'_>, count: usize) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(POLL_WAIT, async {
         while mock.calls_async().await < count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1173,7 +1176,7 @@ async fn test_etag_sent_on_second_poll() {
         secret_key: "test_personal_key".to_string(),
         project_api_key: "test_project_key".to_string(),
         api_host: server.base_url(),
-        poll_interval: Duration::from_millis(100),
+        poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
     };
 
@@ -1248,7 +1251,7 @@ async fn test_304_preserves_cache() {
         secret_key: "test_personal_key".to_string(),
         project_api_key: "test_project_key".to_string(),
         api_host: server.base_url(),
-        poll_interval: Duration::from_millis(100),
+        poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
     };
 
@@ -1316,7 +1319,7 @@ async fn test_no_etag_from_server() {
         secret_key: "test_personal_key".to_string(),
         project_api_key: "test_project_key".to_string(),
         api_host: server.base_url(),
-        poll_interval: Duration::from_millis(50),
+        poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
     };
 
@@ -1330,7 +1333,7 @@ async fn test_no_etag_from_server() {
 
     // Should have made multiple requests (initial + polls), all without If-None-Match
     assert!(
-        mock.calls() >= 2,
+        mock.calls() >= 3,
         "Should have made multiple requests without ETag"
     );
 
@@ -1390,7 +1393,7 @@ fn test_sync_etag_sent_on_second_poll() {
         secret_key: "test_personal_key".to_string(),
         project_api_key: "test_project_key".to_string(),
         api_host: server.base_url(),
-        poll_interval: Duration::from_millis(100),
+        poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
     };
 
@@ -1462,7 +1465,7 @@ fn test_sync_304_preserves_cache() {
         secret_key: "test_personal_key".to_string(),
         project_api_key: "test_project_key".to_string(),
         api_host: server.base_url(),
-        poll_interval: Duration::from_millis(100),
+        poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
     };
 
@@ -1529,7 +1532,7 @@ fn test_sync_no_etag_from_server() {
         secret_key: "test_personal_key".to_string(),
         project_api_key: "test_project_key".to_string(),
         api_host: server.base_url(),
-        poll_interval: Duration::from_millis(50),
+        poll_interval: Duration::from_secs(5),
         request_timeout: Duration::from_secs(5),
     };
 
@@ -1543,7 +1546,7 @@ fn test_sync_no_etag_from_server() {
 
     // Should have made multiple requests (initial + polls), all without If-None-Match
     assert!(
-        mock.calls() >= 2,
+        mock.calls() >= 3,
         "Should have made multiple requests without ETag"
     );
 
@@ -1976,7 +1979,7 @@ fn test_shutdown_stops_the_definitions_poller() {
         .host(server.base_url())
         .secret_key("phs_test")
         .enable_local_evaluation(true)
-        .poll_interval_seconds(1u64)
+        .poll_interval_seconds(5u64)
         .build()
         .unwrap();
     let client = posthog::client(options);
@@ -1985,7 +1988,7 @@ fn test_shutdown_stops_the_definitions_poller() {
     client.shutdown();
     let at_shutdown = definitions.calls();
     // Longer than the poll interval, so a running poller would have fetched again.
-    std::thread::sleep(Duration::from_millis(1600));
+    std::thread::sleep(Duration::from_millis(5600));
     assert_eq!(
         definitions.calls(),
         at_shutdown,

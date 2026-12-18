@@ -1296,6 +1296,9 @@ impl Client {
             ));
         }
 
+        if let Some(poller) = &self.flag_poller {
+            poller.retry_first_load_on_read();
+        }
         let mut state = EvaluationState::new(distinct_id, options, self.local_evaluator.as_ref());
         if state.should_fetch_remote(self.options.local_evaluation_only) {
             let response = self
@@ -1855,5 +1858,81 @@ mod local_payload_tests {
     async fn local_payload_is_absent_without_a_matching_payload() {
         let snapshot = snapshot().await;
         assert_payload_is_absent_without_match(&snapshot);
+    }
+}
+
+#[cfg(test)]
+mod first_load_retry_tests {
+    use super::*;
+
+    async fn disabled_polling_client(server: &httpmock::MockServer) -> Client {
+        client(
+            crate::ClientOptionsBuilder::default()
+                .api_key("phc_test".to_string())
+                .host(server.base_url())
+                .secret_key("phs_test")
+                .enable_local_evaluation(true)
+                .local_evaluation_only(true)
+                .poll_interval_seconds(0u64)
+                .build()
+                .unwrap(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn evaluate_flags_retries_a_failed_first_load_in_the_background_after_the_backoff() {
+        let server = httpmock::MockServer::start_async().await;
+        let mut failing = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(500);
+        });
+        let client = disabled_polling_client(&server).await;
+        failing.assert_calls_async(1).await;
+
+        let during_backoff = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(during_backoff.get_flag("retry-flag"), None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        failing.assert_calls_async(1).await;
+
+        failing.delete();
+        let definitions = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(200)
+                .json_body(crate::client::tests::definitions_with_flag("retry-flag"));
+        });
+        let poller = client.flag_poller.as_ref().unwrap();
+        poller.expire_first_load_retry_backoff();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let flags = client
+                .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+                .await
+                .unwrap();
+            if flags.get_flag("retry-flag") == Some(FlagValue::Boolean(true)) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "retry never loaded");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        definitions.assert_calls_async(1).await;
+
+        poller.expire_first_load_retry_backoff();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        definitions.assert_calls_async(1).await;
     }
 }

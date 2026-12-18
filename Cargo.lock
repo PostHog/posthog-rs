@@ -3295,6 +3295,7 @@ dependencies = [
  "posthog",
  "serde",
  "serde_json",
+ "tracing",
  "uuid",
 ]
 

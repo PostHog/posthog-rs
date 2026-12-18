@@ -251,7 +251,7 @@ unsafe fn opt_json_object_arg(
     Ok(map.into_iter().collect())
 }
 
-fn to_cstring_sanitized(value: &str) -> CString {
+pub(crate) fn to_cstring_sanitized(value: &str) -> CString {
     CString::new(value.replace('\0', " ")).expect("NUL bytes were replaced")
 }
 

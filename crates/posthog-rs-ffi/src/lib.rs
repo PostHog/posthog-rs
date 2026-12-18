@@ -7,7 +7,9 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod log;
 mod stateful;
+pub use log::*;
 pub use stateful::*;
 
 use std::cell::RefCell;
@@ -382,6 +384,8 @@ pub unsafe extern "C" fn posthog_options_set_max_queue_size(
 }
 
 /// Timeout for capture and flag definition requests in seconds. Defaults to 30.
+/// A flag read's retry of a failed startup definitions load uses
+/// `posthog_options_set_feature_flags_request_timeout_seconds` instead.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_options_set_request_timeout_seconds(
     options: *mut PostHogOptions,
@@ -393,6 +397,8 @@ pub unsafe extern "C" fn posthog_options_set_request_timeout_seconds(
 }
 
 /// Timeout for remote `/flags` requests in seconds. Defaults to 3.
+/// Also bounds a flag read's retry of a failed startup definitions load,
+/// which the read waits for.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_options_set_feature_flags_request_timeout_seconds(
     options: *mut PostHogOptions,
@@ -426,6 +432,9 @@ pub unsafe extern "C" fn posthog_options_set_max_capture_attempts(
 }
 
 /// Interval for polling local evaluation definitions in seconds. Defaults to 30.
+/// Values below 5 are raised to 5 with a warning. 0 disables automatic polling,
+/// with a warning; definitions still load when the client is created and on
+/// `posthog_reload_feature_flags`. `posthog_set_log_callback` shows the warnings.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_options_set_poll_interval_seconds(
     options: *mut PostHogOptions,

@@ -135,6 +135,20 @@ See [`examples/capture.c`](examples/capture.c) for a complete C program. [`examp
 
 Functions return a `PostHogStatus`, and constructors return `NULL` on error. `posthog_last_error()` describes the last error on the calling thread. The SDK never unwinds into your code. If it panics, the call returns `POSTHOG_STATUS_PANIC`, and it may have partly run.
 
+### Logs
+
+The SDK logs warnings, such as a flag poll interval raised to the 5-second minimum or automatic polling turned off with `0`. To see them, install a log callback once, before creating clients:
+
+```c
+static void on_posthog_log(PostHogLogLevel level, const char *message, void *user_data) {
+    fprintf(stderr, "posthog [%d]: %s\n", (int)level, message);
+}
+
+posthog_set_log_callback(on_posthog_log, NULL, POSTHOG_LOG_LEVEL_WARN);
+```
+
+The callback is process-wide and receives messages at `min_level` and above. Only the first call installs it; later calls return `POSTHOG_STATUS_INVALID_ARGUMENT`, as does a call after another Rust library in the process has installed a global `tracing` subscriber. It may run on any thread, including several at once. `message` is valid only during the call. Don't call PostHog functions from the callback.
+
 ### Memory and threads
 
 - **Handles:** free every handle from a `*_new` function with the matching `*_free` function.

@@ -216,7 +216,7 @@ mod asynchronous {
                 .http_client(http())
                 .enable_local_evaluation(true)
                 .secret_key("phx_test")
-                .poll_interval_seconds(1)
+                .poll_interval_seconds(5)
                 .on_error(move |failure| {
                     tx.send(is_transport_failure(failure, "polling")).unwrap();
                 })
@@ -225,7 +225,7 @@ mod asynchronous {
         )
         .await;
         assert!(rx.try_recv().expect("initial polling must time out"));
-        assert!(tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        assert!(tokio::time::timeout(Duration::from_secs(15), rx.recv())
             .await
             .unwrap()
             .unwrap());
@@ -559,7 +559,7 @@ mod blocking {
                 .blocking_http_client(http())
                 .enable_local_evaluation(true)
                 .secret_key("phx_test")
-                .poll_interval_seconds(1)
+                .poll_interval_seconds(5)
                 .on_error(move |failure| {
                     tx.send(is_transport_failure(failure, "polling")).unwrap();
                 })
@@ -567,7 +567,7 @@ mod blocking {
                 .unwrap(),
         );
         assert!(rx.try_recv().expect("initial polling must time out"));
-        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(rx.recv_timeout(Duration::from_secs(15)).unwrap());
         client.shutdown();
     }
 
