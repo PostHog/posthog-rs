@@ -108,6 +108,9 @@ pub fn client<C: Into<ClientOptions>>(options: C) -> Client {
                 );
                 poller.set_on_error(options.on_error.clone());
                 poller.set_user_agent(options.sdk_identity.user_agent());
+                poller.set_read_retry_timeout(Duration::from_secs(
+                    options.feature_flags_request_timeout_seconds,
+                ));
                 poller.start();
 
                 (Some(LocalEvaluator::new(cache)), Some(poller))
@@ -1073,6 +1076,9 @@ impl Client {
             return Ok((flags, None));
         }
 
+        if let Some(poller) = &self.flag_poller {
+            poller.retry_first_load_on_read();
+        }
         let mut state = EvaluationState::new(distinct_id, options, self.local_evaluator.as_ref());
         let mut request_error = None;
         if state.should_fetch_remote(self.options.local_evaluation_only) {
@@ -1533,5 +1539,111 @@ mod local_payload_tests {
     fn local_payload_is_absent_without_a_matching_payload() {
         let snapshot = snapshot();
         assert_payload_is_absent_without_match(&snapshot);
+    }
+}
+
+#[cfg(test)]
+mod first_load_retry_tests {
+    use super::*;
+
+    fn disabled_polling_client(server: &httpmock::MockServer) -> Client {
+        client(
+            crate::ClientOptionsBuilder::default()
+                .api_key("phc_test".to_string())
+                .host(server.base_url())
+                .secret_key("phs_test")
+                .enable_local_evaluation(true)
+                .local_evaluation_only(true)
+                .poll_interval_seconds(0u64)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn evaluate_flags_retries_a_failed_first_load_after_the_backoff() {
+        let server = httpmock::MockServer::start();
+        let mut failing = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(500);
+        });
+        let client = disabled_polling_client(&server);
+        failing.assert_calls(1);
+
+        let during_backoff = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .unwrap();
+        assert_eq!(during_backoff.get_flag("retry-flag"), None);
+        failing.assert_calls(1);
+
+        failing.delete();
+        let definitions = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(200)
+                .json_body(crate::client::tests::definitions_with_flag("retry-flag"));
+        });
+        let poller = client.flag_poller.as_ref().unwrap();
+        poller.expire_first_load_retry_backoff();
+        let after_backoff = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .unwrap();
+        assert_eq!(
+            after_backoff.get_flag("retry-flag"),
+            Some(FlagValue::Boolean(true))
+        );
+        definitions.assert_calls(1);
+
+        poller.expire_first_load_retry_backoff();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .unwrap();
+        definitions.assert_calls(1);
+    }
+
+    #[test]
+    fn a_read_retry_uses_the_feature_flags_request_timeout() {
+        let server = httpmock::MockServer::start();
+        let mut failing = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(500);
+        });
+        let client = client(
+            crate::ClientOptionsBuilder::default()
+                .api_key("phc_test".to_string())
+                .host(server.base_url())
+                .secret_key("phs_test")
+                .enable_local_evaluation(true)
+                .local_evaluation_only(true)
+                .poll_interval_seconds(0u64)
+                .feature_flags_request_timeout_seconds(1u64)
+                .build()
+                .unwrap(),
+        );
+        failing.assert_calls(1);
+        failing.delete();
+        let hanging = server.mock(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/flags/definitions/");
+            then.status(500).delay(Duration::from_secs(5));
+        });
+
+        client
+            .flag_poller
+            .as_ref()
+            .unwrap()
+            .expire_first_load_retry_backoff();
+        let started = std::time::Instant::now();
+        client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .unwrap();
+        hanging.assert_calls(1);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "read retry took {:?}",
+            started.elapsed()
+        );
     }
 }

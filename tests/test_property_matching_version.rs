@@ -192,7 +192,7 @@ fn poller_config(server: &httpmock::MockServer) -> posthog::LocalEvaluationConfi
         secret_key: "personal-key".into(),
         project_api_key: "project-key".into(),
         api_host: server.base_url(),
-        poll_interval: std::time::Duration::from_millis(20),
+        poll_interval: std::time::Duration::from_secs(5),
         request_timeout: std::time::Duration::from_secs(5),
     }
 }
@@ -248,7 +248,7 @@ fn property_matching_version_blocking_poller_reload_failure_and_304() {
     });
     let _response = mock_definitions(&server, Some(2));
     poller.start();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while unchanged.calls() == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -289,7 +289,7 @@ async fn property_matching_version_async_poller_reload_failure_and_304() {
     });
     let _response = mock_definitions(&server, Some(2));
     poller.start().await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
         while unchanged.calls_async().await == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

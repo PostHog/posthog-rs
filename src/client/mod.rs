@@ -248,7 +248,9 @@ pub struct ClientOptions {
     /// Per-request timeout in seconds for capture, batch, and local evaluation
     /// definition requests. Defaults to `30`.
     /// Also applies to custom HTTP clients, replacing their request timeout even
-    /// when that timeout is shorter. Remote flags use `feature_flags_request_timeout_seconds`.
+    /// when that timeout is shorter. Remote flags, and the blocking client's
+    /// retry of a failed startup definitions load from a flag read, use
+    /// `feature_flags_request_timeout_seconds`.
     #[builder(default = "30")]
     request_timeout_seconds: u64,
 
@@ -308,6 +310,9 @@ pub struct ClientOptions {
     enable_local_evaluation: bool,
 
     /// Interval for polling flag definitions, in seconds. Defaults to `30`.
+    /// Values below `5` are raised to `5` with a warning. `0` disables
+    /// automatic polling; definitions still load at startup and on
+    /// `reload_feature_flags`.
     #[builder(default = "30")]
     poll_interval_seconds: u64,
 
@@ -327,9 +332,11 @@ pub struct ClientOptions {
     is_server: bool,
 
     /// Per-request timeout in seconds for remote `/flags` requests. Defaults to `3`.
+    /// In the blocking client it also bounds the flag-read retry of a failed
+    /// startup definitions load, which the read waits for.
     /// Also applies to custom HTTP clients, replacing their request timeout even
-    /// when that timeout is shorter. Capture and local-evaluation polling use
-    /// `request_timeout_seconds`.
+    /// when that timeout is shorter. Capture, local-evaluation polling and other
+    /// definition loads use `request_timeout_seconds`.
     #[builder(default = "3")]
     feature_flags_request_timeout_seconds: u64,
 
@@ -649,6 +656,12 @@ pub(crate) mod tests {
     use crate::endpoints::{EU_INGESTION_ENDPOINT, US_INGESTION_ENDPOINT};
 
     #[test]
+    fn poll_interval_defaults_to_30_seconds() {
+        let options = ClientOptionsBuilder::default().build().unwrap();
+        assert_eq!(options.poll_interval_seconds, 30);
+    }
+
+    #[test]
     fn trims_whitespace_sensitive_options() {
         let options = ClientOptionsBuilder::default()
             .api_key(" \n test-api-key\t ".to_string())
@@ -681,6 +694,19 @@ pub(crate) mod tests {
 
         assert_eq!(options.api_key, "");
         assert!(options.is_disabled());
+    }
+
+    /// Flag definitions with one active flag, `key`, rolled out to everyone.
+    pub(crate) fn definitions_with_flag(key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "flags": [{
+                "key": key,
+                "active": true,
+                "filters": {"groups": [{"properties": [], "rollout_percentage": 100}]}
+            }],
+            "group_type_mapping": {},
+            "cohorts": {}
+        })
     }
 
     /// Run `f` and return its result with every log line it emitted on this thread.

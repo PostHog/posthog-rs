@@ -243,7 +243,7 @@ mod blocking {
     #[test]
     fn local_eval_poller_reports_recurring_loop_failures() {
         // The background poll loop (not just the synchronous initial load) must
-        // fire the hook on each failed poll. With a 1s interval, a second poll
+        // fire the hook on each failed poll. With a 5s interval, a second poll
         // fails after the initial load — assert the hook sees >= 2 failures.
         let server = MockServer::start();
         let _defs = server.mock(|when, then| {
@@ -257,7 +257,7 @@ mod blocking {
                 .host(server.base_url())
                 .secret_key("phx_test".to_string())
                 .enable_local_evaluation(true)
-                .poll_interval_seconds(1)
+                .poll_interval_seconds(5)
                 .on_error(hook)
                 .build()
                 .unwrap(),
@@ -266,7 +266,7 @@ mod blocking {
         // Initial load fails synchronously during construction (1 hit). Wait
         // for the background loop to fire at least one more poll — the hook
         // firing is proof the poll ran.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while recorded.lock().unwrap().len() < 2 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -395,7 +395,7 @@ mod async_tests {
     #[tokio::test]
     async fn local_eval_poller_reports_recurring_loop_failures() {
         // The async background poll task (not just the initial load awaited by
-        // start()) must fire the hook on each failed poll. With a 1s interval,
+        // start()) must fire the hook on each failed poll. With a 5s interval,
         // a second poll fails after start() returns — assert >= 2 failures.
         let server = MockServer::start();
         let _defs = server.mock(|when, then| {
@@ -409,7 +409,7 @@ mod async_tests {
                 .host(server.base_url())
                 .secret_key("phx_test".to_string())
                 .enable_local_evaluation(true)
-                .poll_interval_seconds(1)
+                .poll_interval_seconds(5)
                 .on_error(hook)
                 .build()
                 .unwrap(),
@@ -419,7 +419,7 @@ mod async_tests {
         // start() awaits the initial load (1 hit). Wait for the background
         // task's interval to fire at least one more poll — the hook firing is
         // proof the poll ran.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
             while recorded.lock().unwrap().len() < 2 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

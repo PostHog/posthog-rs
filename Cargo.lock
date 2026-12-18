@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "posthog"
-version = "1.21.3"
+version = "1.22.0"
 dependencies = [
  "axum",
  "backtrace",
@@ -3280,14 +3280,14 @@ dependencies = [
 
 [[package]]
 name = "posthog-rs"
-version = "1.21.3"
+version = "1.22.0"
 dependencies = [
  "posthog",
 ]
 
 [[package]]
 name = "posthog-rs-ffi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -3296,6 +3296,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tracing",
  "uuid",
 ]
 
