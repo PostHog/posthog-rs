@@ -3293,6 +3293,7 @@ dependencies = [
  "flate2",
  "httpmock",
  "posthog",
+ "rustls",
  "serde",
  "serde_json",
  "tracing",
