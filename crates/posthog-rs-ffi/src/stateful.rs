@@ -1174,15 +1174,21 @@ pub unsafe extern "C" fn posthog_stateful_shutdown(
     })
 }
 
-/// Detaches all host callbacks (`before_send`, `on_feature_flags`, and
-/// `on_error`), preventing new invocations and blocking until any callback
-/// already in flight on another thread has exited.
+/// Detaches this client's host callbacks (`before_send`, `on_feature_flags`,
+/// and `on_error`), preventing new invocations and blocking until any
+/// callback already in flight on another thread has exited.
 ///
 /// Intended for C/C++ hosts (such as plugin or DLL teardown) that must
-/// guarantee no host callback code is still executing before unloading,
-/// even if the client handle is freed later. Unlike
-/// `posthog_stateful_shutdown`, this call does not apply
-/// `shutdown_timeout_ms` and waits until in-flight callbacks return.
+/// guarantee none of this client's callback code is still executing before
+/// unloading, even if the client handle is freed later. The process-wide
+/// callback installed via `posthog_set_log_callback` is unaffected and must
+/// remain valid for the life of the process.
+///
+/// Unlike `posthog_stateful_shutdown`, this call does not apply
+/// `shutdown_timeout_ms` and waits indefinitely until in-flight callbacks
+/// return. Do not call this from a thread that an in-flight callback might
+/// block waiting on (for example, a game or UI thread that a callback
+/// marshals onto), or the call will deadlock.
 ///
 /// Safe to call multiple times or before/after `posthog_stateful_shutdown`
 /// (if `before_send` was registered, events captured after detaching are
