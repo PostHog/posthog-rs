@@ -25,3 +25,5 @@ uuid = { version = "1.13.2", features = ["serde"] }
 [dev-dependencies]
 flate2 = "1"
 httpmock = "0.9"
+# 0.23.48 is the first release that offers post-quantum key exchange (X25519MLKEM768) first.
+rustls = { version = "0.23.48", default-features = false, features = ["aws-lc-rs"] }
