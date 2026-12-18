@@ -154,7 +154,7 @@ jobs:
           fi
 
       - name: Install license notice generator
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-about@0.8.4
           fallback: none
@@ -386,7 +386,7 @@ jobs:
           smoke-static.exe
 
       - name: Install license notice generator
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-about@0.8.4
           fallback: none
