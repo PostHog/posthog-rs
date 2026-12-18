@@ -7,7 +7,9 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+mod log;
 mod stateful;
+pub use log::*;
 pub use stateful::*;
 
 use std::cell::RefCell;
@@ -430,9 +432,9 @@ pub unsafe extern "C" fn posthog_options_set_max_capture_attempts(
 }
 
 /// Interval for polling local evaluation definitions in seconds. Defaults to 30.
-/// Values below 5 are raised to 5 with a warning. 0 disables automatic polling;
-/// definitions still load when the client is created and on
-/// `posthog_reload_feature_flags`.
+/// Values below 5 are raised to 5 with a warning. 0 disables automatic polling,
+/// with a warning; definitions still load when the client is created and on
+/// `posthog_reload_feature_flags`. `posthog_set_log_callback` shows the warnings.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_options_set_poll_interval_seconds(
     options: *mut PostHogOptions,
