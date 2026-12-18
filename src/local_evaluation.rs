@@ -1182,6 +1182,9 @@ impl AsyncFlagPoller {
                                 report_local_eval_error(&on_error, None, &err);
                             }
                         }
+                        // Count the next interval from when this poll finished, so a slow
+                        // response is followed by a full interval rather than an immediate poll.
+                        interval.reset();
                     }
                 }
             }
@@ -2263,8 +2266,8 @@ mod tests {
     async fn the_async_poller_waits_a_full_interval_after_a_slow_poll() {
         let poll_interval = MIN_POLL_INTERVAL;
         // Request 0 is the initial load; make the first poll take over three intervals.
-        let (api_host, arrivals) =
-            slow_definitions_server(1, poll_interval * 3 + Duration::from_secs(2)).await;
+        let slow_delay = poll_interval * 3 + Duration::from_secs(2);
+        let (api_host, arrivals) = slow_definitions_server(1, slow_delay).await;
         let mut poller = AsyncFlagPoller::new(
             LocalEvaluationConfig {
                 api_host,
@@ -2307,6 +2310,16 @@ mod tests {
                 arrivals
             );
         }
+        // The slow poll (request 1) completes `slow_delay` after it arrives; the
+        // next poll must wait a full interval after that, not start right away.
+        let slow_done = arrivals[1] + slow_delay;
+        assert!(
+            arrivals[2] + tolerance >= slow_done + poll_interval,
+            "the poll after the slow one started {:?} after it completed, less than the {:?} interval: {:?}",
+            arrivals[2].saturating_duration_since(slow_done),
+            poll_interval,
+            arrivals
+        );
     }
 
     #[cfg(feature = "async-client")]
