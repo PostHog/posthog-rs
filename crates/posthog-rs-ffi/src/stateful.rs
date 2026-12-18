@@ -1151,8 +1151,8 @@ pub unsafe extern "C" fn posthog_stateful_flush(
 /// Closes admission, waits up to the configured shutdown timeout for state
 /// persistence and delivery, and prevents new host callback invocations
 /// without blocking on any callback already in flight (waiting for in-flight
-/// callbacks is deferred to `posthog_stateful_client_free`). `report_out`
-/// may be `NULL`.
+/// callbacks is deferred to `posthog_stateful_detach_callbacks` or
+/// `posthog_stateful_client_free`). `report_out` may be `NULL`.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_stateful_shutdown(
     client: *const PostHogStatefulClient,
@@ -1170,6 +1170,40 @@ pub unsafe extern "C" fn posthog_stateful_shutdown(
         let report = client.client.shutdown_blocking(None);
         detach_callbacks_nonblocking(client);
         write_out(report_out, report.into());
+        Ok(())
+    })
+}
+
+/// Detaches this client's host callbacks (`before_send`, `on_feature_flags`,
+/// and `on_error`), preventing new invocations and blocking until any
+/// callback already in flight on another thread has exited.
+///
+/// Intended for C/C++ hosts (such as plugin or DLL teardown) that must
+/// guarantee none of this client's callback code is still executing before
+/// unloading, even if the client handle is freed later. The process-wide
+/// callback installed via `posthog_set_log_callback` is unaffected and must
+/// remain valid for the life of the process.
+///
+/// Unlike `posthog_stateful_shutdown`, this call does not apply
+/// `shutdown_timeout_ms` and waits indefinitely until in-flight callbacks
+/// return. Do not call this from a thread that an in-flight callback might
+/// block waiting on (for example, a game or UI thread that a callback
+/// marshals onto), or the call will deadlock.
+///
+/// Safe to call multiple times or before/after `posthog_stateful_shutdown`
+/// (if `before_send` was registered, events captured after detaching are
+/// dropped rather than bypassing the hook). When called re-entrantly from
+/// inside one of this client's own callbacks, it suppresses future callbacks
+/// and returns immediately without waiting for in-flight callbacks to avoid
+/// deadlock; call from outside any callback to wait for all in-flight
+/// callbacks to exit.
+#[no_mangle]
+pub unsafe extern "C" fn posthog_stateful_detach_callbacks(
+    client: *const PostHogStatefulClient,
+) -> PostHogStatus {
+    ffi_call(|| {
+        let client = ref_arg(client, "client")?;
+        detach_callbacks_blocking(client);
         Ok(())
     })
 }
