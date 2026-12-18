@@ -86,10 +86,22 @@ thread_local! {
     static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether `target` is one of the SDK's crates or a module inside one, such as
+/// `posthog` or `posthog::local_evaluation`, and not another crate whose name
+/// merely starts with "posthog".
+fn is_sdk_target(target: &str) -> bool {
+    ["posthog", "posthog_ffi"].iter().any(|krate| {
+        target == *krate
+            || target
+                .strip_prefix(krate)
+                .is_some_and(|rest| rest.starts_with("::"))
+    })
+}
+
 impl CallbackSubscriber {
     fn forwards(&self, metadata: &Metadata<'_>) -> bool {
         // `Level` orders more verbose levels as greater.
-        *metadata.level() <= self.min_level && metadata.target().starts_with("posthog")
+        *metadata.level() <= self.min_level && is_sdk_target(metadata.target())
     }
 }
 
@@ -218,5 +230,26 @@ mod tests {
         }
         assert!(PostHogLogLevel::from_i32(5).is_none());
         assert!(PostHogLogLevel::from_i32(-1).is_none());
+    }
+
+    #[test]
+    fn forwards_only_sdk_crates_and_their_modules() {
+        for target in [
+            "posthog",
+            "posthog::local_evaluation",
+            "posthog_ffi",
+            "posthog_ffi::log",
+        ] {
+            assert!(is_sdk_target(target), "{target} should be forwarded");
+        }
+        for target in [
+            "posthog_proxy",
+            "posthog_proxy::auth",
+            "posthogx",
+            "my_app",
+            "posthog_ffi_extra::x",
+        ] {
+            assert!(!is_sdk_target(target), "{target} should not be forwarded");
+        }
     }
 }
