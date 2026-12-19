@@ -20,9 +20,9 @@ Both packages use crates.io Trusted Publishing for the `PostHog/posthog-rs` repo
 
 2. Create a PR with your changes and the changeset file
 3. Merge to `main` (no release label required)
-4. Approve the release in Slack when prompted — this triggers the version bump, publishes `posthog` followed by the `posthog-rs` compatibility crate, creates git tags, and creates the GitHub Release
+4. Approve the release in Slack when prompted. Before asking, the workflow prepares the version bump and builds the C bindings without any secrets. Approval commits the version bump, publishes `posthog` followed by the `posthog-rs` compatibility crate, creates git tags, and creates the GitHub Release
 
-You can also trigger a release manually via the workflow's `workflow_dispatch` trigger (still requires pending changesets).
+You can also trigger a release manually via the workflow's `workflow_dispatch` trigger (still requires pending changesets, or an unpublished C bindings release to finish).
 
 ## C bindings
 
@@ -48,18 +48,21 @@ Each `posthog-rs-ffi` release is tagged `posthog-rs-ffi-v<version>` and gets its
 
 Each archive contains the shared and static libraries, `posthog.h`, the C and C++ examples, the README, the license, `THIRD_PARTY_NOTICES.txt`, Rust standard-library notices in `rust-notices/`, `lib/native-static-libs.txt` (the system libraries to link with the static library), a CMake package in `lib/cmake/posthog-rs-ffi/`, and pkg-config files in `lib/pkgconfig/` on Linux and macOS. [`crates/posthog-rs-ffi/packaging/package.sh`](crates/posthog-rs-ffi/packaging/package.sh) builds it. Each archive has a `.sha256` file next to it.
 
-All of this runs in [`release.yml`](.github/workflows/release.yml), in the same approved release as `posthog`:
+All of this runs in [`release.yml`](.github/workflows/release.yml), in the same approved release as `posthog`. Everything that needs no secrets runs before approval, so the approved job only commits and publishes:
 
-- "Release and publish" bumps whichever packages have changesets and commits the release. It publishes `posthog` and `posthog-rs` only when their version changed, and pushes the `posthog-rs-ffi-v<version>` tag only when the bindings' version changed. Every tag points at the release commit itself, even if `main` has moved on.
-- "Build C bindings" builds that tag for each platform with [`ffi-build.yml`](.github/workflows/ffi-build.yml). It compiles both examples, runs the C++ smoke test against the shared and static libraries, packages the archive, then unpacks it elsewhere and builds the smoke test through CMake and pkg-config, as a customer would.
-- "Publish the C bindings GitHub Release" checks that all five archives and their checksums are present, then publishes the GitHub Release with them attached.
+- "Prepare release" runs `sampo release` without committing, regenerates the SDK reference, and saves the changes as a patch artifact. The run summary shows the version and changelog changes.
+- "Build C bindings" applies that patch to `main` and builds the result for each platform with [`ffi-build.yml`](.github/workflows/ffi-build.yml), only when the bindings' version changed. It compiles both examples, runs the C++ smoke test against the shared and static libraries, packages the archive, then unpacks it elsewhere and builds the smoke test through CMake and pkg-config, as a customer would. The archives are kept for 30 days.
+- Slack asks for approval only once every archive is built.
+- "Release and publish" is the only job in the `Release` environment, so a release needs one approval. It commits the approved patch, publishes `posthog` and `posthog-rs` only when their version changed, and creates their GitHub Release. When the bindings' version changed, it pushes the `posthog-rs-ffi-v<version>` tag, checks that all five archives and their checksums are present, and publishes the bindings' GitHub Release with them attached. Every tag points at the release commit itself, even if `main` has moved on.
 
-The two C bindings jobs run even if publishing `posthog` fails, as long as the `posthog-rs-ffi` tag exists. A failure in either sends the usual release failure alert to Slack. Pull requests run the same build without uploading, as the "C bindings release build" CI job.
+The archives must be built from exactly the released files. If `main` changes while the release waits for approval, "Release and publish" fails before committing anything. Run the **Release** workflow on `main` from the Actions tab to prepare a new release. The bindings steps run even if publishing `posthog` fails, as long as the release commit landed. A failure in any job sends the usual release failure alert to Slack. Pull requests run the same build without the patch, as the "C bindings release build" CI job.
 
-If anything fails after the release commit lands, use **Re-run failed jobs** on that Release run. Every Release run first checks whether the bindings' version on `main` has a published GitHub Release. If it doesn't, the run finishes that release and nothing else, even if new changesets have landed since:
+If anything fails after the release commit lands, use **Re-run failed jobs** on that Release run while its archives are still kept. "Release and publish" then finds this run's release commit on `main` and finishes the bindings release. Rerunning it needs approval again.
 
-- It finds the commit that set the version and tags it, or checks that an existing tag points to it. It fails if the tag points anywhere else.
-- It builds that tag. Each build, and the publish job, check that the tag still points to the release commit.
+Every Release run also first checks whether the bindings' version on `main` has a published GitHub Release. If it doesn't, the run finishes that release and nothing else, even if new changesets have landed since. Run the **Release** workflow on `main` from the Actions tab to start one, for example once a failed run's archives have expired:
+
+- Before approval, it finds the commit that set the version and builds it.
+- After approval, it checks that commit still has the files it built, then tags it, or checks that an existing tag points to it. It fails if the tag points anywhere else.
 - It publishes the GitHub Release with the archives, finishing a draft left by an interrupted run.
 
 Changesets that landed in the meantime stay on `main` and go out in the next Release run, once the unfinished bindings release is published. A new changeset push starts that run.
@@ -68,7 +71,7 @@ Once the GitHub Release is published, a rerun has nothing to do. Its downloads n
 
 ### When an unpublished bindings release can't build
 
-Until a bindings version is published, every Release run tries to finish it, and releases nothing else. If its tagged code can't build, give up on that version and release the fix as a new one:
+Until a bindings version is published, every Release run tries to finish it, and releases nothing else. If its code can't build, give up on that version and release the fix as a new one:
 
 1. Merge the fix with a `cargo/posthog-rs-ffi` changeset, usually a patch.
 2. In the Actions tab, run the **Release** workflow on `main` and set **abandon_ffi_version** to the stuck version, for example `0.1.0`.
