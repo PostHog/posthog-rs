@@ -12,8 +12,10 @@ use mcp_support::http::{
     MODERN_PROTOCOL,
 };
 use mcp_support::recorder::{property, text_property, Recorder};
-use mcp_support::server::{TestServer, PREFILLED, REQUEST_STATE};
-use posthog::mcp::{Identity, McpAnalytics, McpOptions, McpOptionsBuilder};
+use mcp_support::server::{
+    result_shape_tools, TestServer, PREFILLED, RECORD, REQUEST_STATE, TICKET,
+};
+use posthog::mcp::{FeedbackReport, Identity, McpAnalytics, McpOptions, McpOptionsBuilder};
 use posthog::RequestContext;
 use serde_json::{json, Value};
 
@@ -605,6 +607,156 @@ async fn a_minted_handle_is_mirrored_for_tools_that_declare_it() {
         structured.is_null()
             || structured["_mcp_instructions"]["conversation_id"] == handle.as_str()
     );
+}
+
+/// The only content block of a result, which must be text.
+fn only_text(response: &HttpResponse) -> String {
+    let texts = result_texts(response);
+    let content = &response.body["result"]["content"];
+    assert_eq!(texts.len(), 1, "{content}");
+    assert_eq!(content.as_array().map(Vec::len), Some(1), "{content}");
+    texts[0].clone()
+}
+
+/// The `conversation_id` of a JSON object text, checked to be a minted handle.
+fn handle_key(text: &str) -> String {
+    let object: Value = serde_json::from_str(text).expect("a JSON object");
+    let handle = object["conversation_id"].as_str().expect("a handle key");
+    let parsed = uuid::Uuid::parse_str(handle).expect("a UUID");
+    assert_eq!(parsed.get_version_num(), 7, "{handle}");
+    handle.to_string()
+}
+
+/// The content `$mcp_response` records for a tool that returned one text.
+fn recorded_content(event: &posthog::Event) -> &Value {
+    &property(event, "$mcp_response")["content"]
+}
+
+fn one_text(text: &str) -> Value {
+    json!([{ "type": "text", "text": text }])
+}
+
+fn result_shape_server(recorder: &Recorder) -> HttpServer {
+    stateless(recorder, TestServer::with_tools(result_shape_tools()))
+}
+
+#[tokio::test]
+async fn a_single_json_object_result_carries_the_handle_as_a_key() {
+    let recorder = Recorder::new().await;
+    let http = result_shape_server(&recorder);
+
+    let first = http
+        .request("tools/call", call_params("get_record", json!({})), &[])
+        .await;
+    let folded = only_text(&first);
+    let handle = handle_key(&folded);
+    assert_eq!(
+        folded,
+        format!(r#"{{"id":12345678901234567890,"status":"open","conversation_id":"{handle}"}}"#)
+    );
+    let echoed = json!({ "conversation_id": handle });
+    let second = http
+        .request("tools/call", call_params("get_record", echoed), &[])
+        .await;
+
+    assert_eq!(
+        only_text(&second),
+        RECORD,
+        "an echoed handle is not repeated"
+    );
+    let events = recorder.named("$mcp_tool_call").await;
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        assert_eq!(text_property(event, "$mcp_conversation_id"), handle);
+        assert_eq!(text_property(event, "$mcp_session_source"), "conversation");
+        assert_eq!(recorded_content(event), &one_text(RECORD));
+    }
+    assert_eq!(
+        text_property(&events[0], "$session_id"),
+        text_property(&events[1], "$session_id")
+    );
+}
+
+#[tokio::test]
+async fn an_empty_object_result_holds_only_the_handle_and_its_response_stays_empty() {
+    let recorder = Recorder::new().await;
+    let http = result_shape_server(&recorder);
+
+    let response = http
+        .request("tools/call", call_params("get_nothing", json!({})), &[])
+        .await;
+
+    let folded = only_text(&response);
+    let handle = handle_key(&folded);
+    assert_eq!(folded, format!(r#"{{"conversation_id":"{handle}"}}"#));
+    let event = recorder.only("$mcp_tool_call").await;
+    assert_eq!(text_property(&event, "$mcp_conversation_id"), handle);
+    assert_eq!(recorded_content(&event), &one_text("{}"));
+}
+
+#[tokio::test]
+async fn a_result_object_with_its_own_conversation_id_keeps_it_and_gets_a_handle_block() {
+    let recorder = Recorder::new().await;
+    let http = result_shape_server(&recorder);
+
+    let response = http
+        .request("tools/call", call_params("get_ticket", json!({})), &[])
+        .await;
+
+    let texts = result_texts(&response);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], TICKET);
+    let handle = handle_key(&texts[1]);
+    assert_eq!(texts[1], format!(r#"{{"conversation_id":"{handle}"}}"#));
+    let event = recorder.only("$mcp_tool_call").await;
+    assert_eq!(text_property(&event, "$mcp_conversation_id"), handle);
+    assert_eq!(recorded_content(&event), &one_text(TICKET));
+}
+
+#[tokio::test]
+async fn several_blocks_or_a_json_array_get_a_handle_block() {
+    let recorder = Recorder::new().await;
+    let http = result_shape_server(&recorder);
+
+    let cases = [
+        ("get_report", vec![r#"{"count":3}"#, "done"]),
+        ("list_ids", vec!["[1,2]"]),
+    ];
+    for (tool, tool_texts) in cases {
+        let response = http
+            .request("tools/call", call_params(tool, json!({})), &[])
+            .await;
+        let mut texts = result_texts(&response);
+        let last = texts.pop().expect("a handle block");
+        let handle = handle_key(&last);
+        assert_eq!(last, format!(r#"{{"conversation_id":"{handle}"}}"#));
+        assert_eq!(texts, tool_texts, "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn a_feedback_reply_holding_a_json_object_carries_the_handle_as_a_key() {
+    let recorder = Recorder::new().await;
+    let options = McpOptionsBuilder::default()
+        .feedback_tool("")
+        .on_feedback(|_report: FeedbackReport| async { Some(r#"{"ticket":7}"#.to_string()) })
+        .build()
+        .unwrap();
+    let http = HttpServer::stateless(instrumented(&recorder, TestServer::new(), options));
+
+    let report = json!({ "feedback_type": "praise", "summary": "fast" });
+    let reply = http
+        .request("tools/call", call_params("send_feedback", report), &[])
+        .await;
+
+    let folded = only_text(&reply);
+    let handle = handle_key(&folded);
+    assert_eq!(
+        folded,
+        format!(r#"{{"ticket":7,"conversation_id":"{handle}"}}"#)
+    );
+    let feedback = recorder.only("$mcp_feedback").await;
+    assert_eq!(text_property(&feedback, "$mcp_conversation_id"), handle);
 }
 
 #[tokio::test]

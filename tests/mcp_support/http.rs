@@ -8,14 +8,17 @@ use posthog::mcp::Instrumented;
 use posthog::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::ServerHandler;
 use serde_json::{json, Value};
 
 use super::server::TestServer;
 
 pub const MODERN_PROTOCOL: &str = "2026-07-28";
 
-pub struct HttpServer {
-    service: StreamableHttpService<Instrumented<TestServer>, LocalSessionManager>,
+/// Serves the instrumented test server, or any other handler, such as one
+/// that records its calls through the manual API.
+pub struct HttpServer<S: ServerHandler = Instrumented<TestServer>> {
+    service: StreamableHttpService<S, LocalSessionManager>,
     next_id: AtomicU64,
 }
 
@@ -24,9 +27,9 @@ pub struct HttpResponse {
     pub body: Value,
 }
 
-impl HttpServer {
+impl<S: ServerHandler + Clone> HttpServer<S> {
     /// Every request is served by a fresh clone, with no session.
-    pub fn stateless(server: Instrumented<TestServer>) -> Self {
+    pub fn stateless(server: S) -> Self {
         let config = StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
@@ -35,14 +38,14 @@ impl HttpServer {
     }
 
     /// Legacy sessions, each bound to its `Mcp-Session-Id`.
-    pub fn stateful(server: Instrumented<TestServer>) -> Self {
+    pub fn stateful(server: S) -> Self {
         let config = StreamableHttpServerConfig::default()
             .with_json_response(true)
             .with_sse_keep_alive(None);
         Self::new(server, config)
     }
 
-    fn new(server: Instrumented<TestServer>, config: StreamableHttpServerConfig) -> Self {
+    fn new(server: S, config: StreamableHttpServerConfig) -> Self {
         let service =
             StreamableHttpService::new(move || Ok(server.clone()), Default::default(), config);
         Self {

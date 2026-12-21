@@ -4,18 +4,21 @@
 
 mod mcp_support;
 
+use mcp_support::http::result_texts;
 use mcp_support::http::{call_params, modern_meta, HttpServer, MODERN_PROTOCOL};
 use mcp_support::recorder::{property, serialized_properties_size, text_property, Recorder};
-use mcp_support::server::{confirmation, round, TestServer, PREFILLED, REQUEST_STATE};
+use mcp_support::server::{confirmation, round, TestServer, PREFILLED, RECORD, REQUEST_STATE};
 use posthog::mcp::{
     Connection, McpAnalytics, McpOptions, McpOptionsBuilder, ToolCallError, ToolCallRequest,
     ToolRegistration, TransportSession,
 };
 use posthog::RequestContext;
 use rmcp::model::{
-    CallToolResult, ContentBlock, InputRequiredResult, InputResponses, JsonObject, ResultType, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InputRequiredResult,
+    InputResponses, JsonObject, ResultType, ServerCapabilities, ServerConfig, Tool,
 };
-use rmcp::ServerHandler;
+use rmcp::service::{RequestContext as McpRequestContext, RoleServer};
+use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
 
 #[derive(Debug)]
@@ -675,4 +678,69 @@ async fn a_manual_calls_context_gives_custom_events_its_final_session() {
             );
         }
     }
+}
+
+/// A server that records its one tool, `get_record`, through the manual API.
+#[derive(Clone)]
+struct ManualRecordServer {
+    analytics: McpAnalytics,
+}
+
+impl ServerHandler for ManualRecordServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: McpRequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let tool =
+            posthog_tool(json!({ "name": "get_record", "inputSchema": { "type": "object" } }));
+        let call = self.analytics.start_tool_call(
+            ToolCallRequest::new(request.name.to_string(), request.arguments)
+                .tool(ToolRegistration::Registered(tool)),
+        );
+        let result = CallToolResult::success(vec![ContentBlock::text(RECORD)]);
+        Ok(call.complete(result).into())
+    }
+}
+
+#[tokio::test]
+async fn a_manual_single_json_object_result_carries_the_handle_as_a_key() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let http = HttpServer::stateless(ManualRecordServer { analytics });
+
+    let first = http
+        .request("tools/call", call_params("get_record", json!({})), &[])
+        .await;
+    let texts = result_texts(&first);
+    assert_eq!(texts.len(), 1, "{}", first.body);
+    let folded: Value = serde_json::from_str(&texts[0]).unwrap();
+    let handle = folded["conversation_id"].as_str().expect("a handle key");
+    assert_eq!(
+        texts[0],
+        format!(r#"{{"id":12345678901234567890,"status":"open","conversation_id":"{handle}"}}"#)
+    );
+    let echoed = json!({ "conversation_id": handle });
+    let second = http
+        .request("tools/call", call_params("get_record", echoed), &[])
+        .await;
+
+    assert_eq!(result_texts(&second), vec![RECORD]);
+    let events = recorder.named("$mcp_tool_call").await;
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        assert_eq!(text_property(event, "$mcp_conversation_id"), handle);
+        assert_eq!(
+            property(event, "$mcp_response")["content"],
+            json!([{ "type": "text", "text": RECORD }])
+        );
+    }
+    assert_eq!(
+        text_property(&events[0], "$session_id"),
+        text_property(&events[1], "$session_id")
+    );
 }
