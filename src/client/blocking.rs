@@ -203,10 +203,13 @@ impl Client {
     /// endpoint, so a multi-MB AI event can never delay or displace analytics
     /// events. The lane batches by size (about 5 MiB per request), compresses
     /// bodies per `capture_ai_compression` (unset sends them raw; zstd is
-    /// recommended), and drops an event locally — with a warning naming only
-    /// the event and its byte size — when its serialized properties exceed
-    /// 8 MiB, the backend's per-event ceiling. The worker starts on the first
-    /// call.
+    /// recommended), and holds each event's serialized properties to the AI
+    /// event limit (`capture_ai_max_event_bytes`; 12,000,000 bytes until
+    /// PostHog reports the project's cap). An event over it is sent without its
+    /// content, with a warning naming only the event and its byte sizes. One
+    /// that PostHog refuses for its size is sent again once without its
+    /// content. An event still over the limit without content is dropped
+    /// locally. The worker starts on the first call.
     ///
     /// The SDK does not inspect the event name. The backend accepts only its
     /// AI event names on this endpoint and reports anything else as a per-event
@@ -676,10 +679,14 @@ impl Client {
     /// each, sent in order. Each request retries transient failures and
     /// per-event `retry` verdicts per the client's retry configuration; the
     /// summary merges every request's verdicts. An event whose serialized
-    /// `properties` are over 8 MiB is not sent, as the backend would refuse it.
-    /// It gets a local `drop` verdict with `details` `ai_event_too_big` in the
-    /// summary, and counts in [`CaptureSummary::submitted`] and
-    /// [`CaptureSummary::not_persisted`].
+    /// `properties` are over the AI event limit (`capture_ai_max_event_bytes`;
+    /// 12,000,000 bytes until PostHog reports the project's cap) is sent
+    /// without its content. One that PostHog refuses for its size is sent again
+    /// once without its content, and only the second verdict counts. An event
+    /// still over the limit without content is not sent, as the backend would
+    /// refuse it. It gets a local `drop` verdict with `details`
+    /// `ai_event_too_big` in the summary, and counts in
+    /// [`CaptureSummary::submitted`] and [`CaptureSummary::not_persisted`].
     ///
     /// # Errors
     ///
@@ -772,6 +779,8 @@ impl Client {
 
         for mut prep in plan.requests {
             let mut attempt: u32 = 1;
+            // A size resend is a new attempt that spends none of the retry budget.
+            let mut resends: u32 = 0;
             loop {
                 let (headers, body) = capture::build_attempt_parts(
                     &self.options,
@@ -790,20 +799,24 @@ impl Client {
                     .headers(headers)
                     .body(body);
                 let step = match http_gzip::send(request) {
-                    Err(e) => {
-                        capture::after_transport_error(&self.options, &prep.request_id, attempt, &e)
-                    }
+                    Err(e) => capture::after_transport_error(
+                        &self.options,
+                        &prep.request_id,
+                        attempt - resends,
+                        &e,
+                    ),
                     Ok(response) => {
                         let status = response.status().as_u16();
-                        let retry_after = capture::parse_retry_after(response.headers());
+                        let headers = response.headers().clone();
                         let text = http_gzip::text(response)
                             .unwrap_or_else(|_| "Unknown error".to_string());
                         capture::after_response(
                             &self.options,
+                            lane.endpoint,
                             &prep.request_id,
-                            attempt,
+                            attempt - resends,
                             status,
-                            retry_after,
+                            &headers,
                             &text,
                             &mut prep.pending,
                             &mut final_results,
@@ -817,6 +830,10 @@ impl Client {
                         break;
                     }
                     Step::Fail(e) => return Err(e),
+                    Step::Resend => {
+                        attempt += 1;
+                        resends += 1;
+                    }
                     Step::Backoff(delay) => {
                         attempt += 1;
                         std::thread::sleep(delay);

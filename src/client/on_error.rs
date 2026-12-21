@@ -490,6 +490,8 @@ pub(crate) fn verdicts(entries: &[(EventStatus, Option<&str>)]) -> HashMap<Uuid,
                     result: result.clone(),
                     details: details.map(str::to_string),
                     duplicates_dropped: None,
+                    limit: None,
+                    size: None,
                 },
             )
         })
@@ -505,6 +507,8 @@ pub(crate) fn duplicate_verdict(result: EventStatus, dropped: u32) -> (Uuid, Eve
             result,
             details: None,
             duplicates_dropped: Some(dropped),
+            limit: None,
+            size: None,
         },
     )
 }
