@@ -502,6 +502,98 @@ macro_rules! ai_cap_tests {
         }
 
         #[$test]
+        $($asyncness)? fn an_event_still_over_the_limit_without_content_is_dropped_with_its_size_and_no_removal_logged() {
+            logged_warnings();
+            let server = MockServer::start();
+            let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1_000u64);
+            let client = run!(client(&mut builder));
+            let (with_input, plain) = (Uuid::now_v7(), Uuid::now_v7());
+            let mut event = Event::new("$ai_generation_still_too_big", "user-1");
+            event.set_uuid(with_input);
+            event.insert_prop("$ai_input", "a").unwrap();
+            event.insert_prop("blob", "x".repeat(2_000)).unwrap();
+            let mut control = Event::new("$ai_generation_still_too_big", "user-1");
+            control.set_uuid(plain);
+            control.insert_prop("blob", "x".repeat(2_000)).unwrap();
+
+            let summary = run!(client.capture_ai_batch_immediate(vec![event, control])).unwrap();
+            let size = |uuid: Uuid| summary.event_results()[&uuid].size.unwrap();
+            assert_eq!(size(with_input), size(plain) + ",\"$ai_input\":\"a\"".len() as u64);
+            let warnings = logged_warnings();
+            assert!(
+                !warnings.lines().any(|line| line.contains("$ai_generation_still_too_big") && line.contains("removed the content")),
+                "{}",
+                warnings
+            );
+        }
+
+        #[$test]
+        $($asyncness)? fn the_removal_warning_names_the_event_and_its_sizes_before_and_after() {
+            logged_warnings();
+            let server = MockServer::start();
+            let stripped = sink_mock(&server, false);
+            let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1_000u64);
+            let client = run!(client(&mut builder));
+            let mut event = Event::new("$ai_generation_warn_sizes", "user-1");
+            event.insert_prop("$ai_input", "x".repeat(2_000)).unwrap();
+            run!(client.capture_ai_immediate(event)).unwrap();
+            stripped.assert_calls(1);
+
+            let warnings = logged_warnings();
+            let line = warnings
+                .lines()
+                .find(|line| line.contains("$ai_generation_warn_sizes") && line.contains("removed the content"))
+                .unwrap_or_else(|| panic!("{}", warnings));
+            let bytes = |after: &str| -> u64 {
+                let rest = &line[line.find(after).unwrap() + after.len()..];
+                rest[..rest.find(' ').unwrap()].parse().unwrap()
+            };
+            assert!(bytes("were ") > 2_000, "{}", line);
+            assert!(bytes("are ") < 1_000, "{}", line);
+        }
+
+        #[$test]
+        $($asyncness)? fn a_duplicate_copy_is_not_resent_for_a_first_copy_that_cannot_be() {
+            let still_over = {
+                let mut properties = json!({ "$ai_input": "a" });
+                properties["blob"] = json!("x".repeat(MB));
+                properties
+            };
+            for (case, first_copy) in [("no content", json!({ "blob": "x".repeat(1_000) })), ("still over", still_over)] {
+                let server = MockServer::start();
+                let uuid = Uuid::now_v7();
+                let first = server.mock(|when, then| {
+                    when.method(POST).path(AI_PATH).is_true(|req| body(req).contains("\"blob\""));
+                    then.status(200).json_body(json!({ "results": { uuid.to_string(): {
+                        "result": "drop", "details": "ai_event_too_big",
+                        "limit": 1_000_000, "size": 2_000_010, "duplicates_dropped": 1
+                    } } }));
+                });
+                let resent = server.mock(|when, then| {
+                    when.method(POST).path(AI_PATH).is_true(|req| !body(req).contains("\"blob\""));
+                    then.status(200).json_body(json!({ "results": { uuid.to_string(): { "result": "ok" } } }));
+                });
+                let client = run!(client(&mut options(server.base_url())));
+                let mut copy1 = Event::new("$ai_generation", "user-1");
+                copy1.set_uuid(uuid);
+                for (key, value) in first_copy.as_object().unwrap() {
+                    copy1.insert_prop(key, value.clone()).unwrap();
+                }
+                let mut copy2 = Event::new("$ai_generation", "user-1");
+                copy2.set_uuid(uuid);
+                copy2.insert_prop("$ai_input", "secret prompt").unwrap();
+
+                let summary = run!(client.capture_ai_batch_immediate(vec![copy1, copy2])).unwrap();
+                first.assert_calls(1);
+                resent.assert_calls(0);
+                assert_eq!(summary.not_persisted(), 2, "{case}");
+                assert_eq!(summary.event_results()[&uuid].result, EventStatus::Drop, "{case}");
+            }
+        }
+
+        #[$test]
         $($asyncness)? fn a_413_for_several_events_is_still_a_terminal_error() {
             let server = MockServer::start();
             let refused = server.mock(|when, then| {

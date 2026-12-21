@@ -1,17 +1,14 @@
 //! Shared, runtime-agnostic helpers for the capture pipeline.
 //! Each client keeps only the I/O; this module owns everything else.
 
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use tracing::debug;
 use uuid::Uuid;
 
-use super::ai_cap::{cap_from_headers, is_learnable, remove_content};
+use super::ai_cap::{cap_from_headers, is_learnable, remove_content, Removal};
 use super::retry::{capture_backoff_duration, is_retryable_status};
 // Re-exported so the capture loops in the client modules can reach them as
 // `capture::parse_retry_after` / `capture::Step`.
@@ -257,17 +254,17 @@ impl ImmediateLane {
 const AI_EVENT_TOO_BIG: &str = "ai_event_too_big";
 
 /// Measure `event` against `limit` on its serialized `properties`. An event
-/// over it loses its content first. `Err` holds the `properties` size of an
-/// event that is still over without it.
+/// over it loses its content when that brings it within `limit`. `Err` holds
+/// the `properties` size of an event that does not fit, left as it was.
 pub(crate) fn fit_to_limit(event: &mut CaptureEvent, limit: u64) -> Result<EventSize, usize> {
-    let mut size = measure_event(event);
-    if size.properties as u64 > limit && remove_content(event, Some(limit)) {
-        size = measure_event(event);
+    let size = measure_event(event);
+    if size.properties as u64 <= limit {
+        return Ok(size);
     }
-    if size.properties as u64 > limit {
-        return Err(size.properties);
+    if remove_content(event, size.properties, limit, Removal::OverLimit) {
+        return Ok(measure_event(event));
     }
-    Ok(size)
+    Err(size.properties)
 }
 
 /// Measure each event, and keep only those within `limit`. An event still over
@@ -408,20 +405,36 @@ pub(crate) fn count_results(resp: &CaptureResponse) -> HashMap<(String, Option<S
     counts
 }
 
-/// O(n) consuming pass: records terminal results, returns only retry events.
-/// Events absent from `results` count as delivered.
+/// The events of an answered batch that go out again.
+pub(crate) struct Unsettled<T> {
+    /// Events capture asked to retry.
+    pub(crate) retry: Vec<T>,
+    /// Events capture refused for their size, with their content removed. Each
+    /// is sent again once: without its content it has nothing left to remove,
+    /// so a second refusal is final.
+    pub(crate) resend: Vec<T>,
+}
+
+/// O(n) consuming pass: records terminal results, returns the events that go
+/// out again. Events absent from `results` count as delivered. With a
+/// `resend_limit`, an event refused for its size that fits it without its
+/// content is resent instead of recorded.
 ///
 /// When a result carries `duplicates_dropped: n`, the first event with that
 /// uuid takes the result and the next `n` copies are terminal drops: neither
 /// resent nor recorded, and counted through the first copy's entry. A kept copy
-/// that is retried carries the count to its final result.
+/// that is retried or resent carries the count to its final result.
 pub(crate) fn process_batch_response<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
     pending: Vec<T>,
     results: &HashMap<Uuid, EventResult>,
     final_results: &mut HashMap<Uuid, EventResult>,
     is_final_attempt: bool,
-) -> Vec<T> {
-    let mut next = Vec::new();
+    resend_limit: Option<u64>,
+) -> Unsettled<T> {
+    let mut unsettled = Unsettled {
+        retry: Vec::new(),
+        resend: Vec::new(),
+    };
     // `HashMap::new` does not allocate, so batches without duplicates pay nothing.
     let mut copies_seen: HashMap<Uuid, u32> = HashMap::new();
     for mut v1 in pending {
@@ -436,7 +449,16 @@ pub(crate) fn process_batch_response<T: AsRef<CaptureEvent> + AsMut<CaptureEvent
                 continue;
             }
         }
-        if r.result == EventStatus::Retry && !is_final_attempt {
+        let next = if r.result == EventStatus::Retry && !is_final_attempt {
+            Some(&mut unsettled.retry)
+        } else if resend_limit
+            .is_some_and(|limit| is_too_big(r) && strip_for_resend(v1.as_mut(), r.limit, limit))
+        {
+            Some(&mut unsettled.resend)
+        } else {
+            None
+        };
+        if let Some(next) = next {
             let wire = v1.as_mut();
             wire.dropped_copies = wire
                 .dropped_copies
@@ -454,7 +476,7 @@ pub(crate) fn process_batch_response<T: AsRef<CaptureEvent> + AsMut<CaptureEvent
             final_results.insert(uuid, result);
         }
     }
-    next
+    unsettled
 }
 
 // ---------------------------------------------------------------------------
@@ -562,25 +584,24 @@ pub(crate) fn response_step<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
             );
         }
 
-        let resend = if ai_lane {
+        let resend_limit = ai_lane.then(|| {
             batch_resp
                 .results
                 .values()
                 .filter(|result| is_too_big(result))
                 .filter_map(|result| result.limit)
                 .for_each(|cap| opts.learn_ai_cap(cap));
-            take_size_refused(pending, &batch_resp.results, opts.ai_event_limit())
-        } else {
-            Vec::new()
-        };
-        let next = process_batch_response(
+            opts.ai_event_limit()
+        });
+        let Unsettled { retry, resend } = process_batch_response(
             std::mem::take(pending),
             &batch_resp.results,
             final_results,
             is_final,
+            resend_limit,
         );
-        let retrying = !next.is_empty();
-        *pending = next;
+        let retrying = !retry.is_empty();
+        *pending = retry;
         pending.extend(resend);
 
         if pending.is_empty() {
@@ -632,51 +653,14 @@ pub(crate) fn learn_ai_cap(opts: &ClientOptions, endpoint: Endpoint, headers: &H
     }
 }
 
-/// Takes out of `pending` the events capture refused for their size that still
-/// have content, with the content removed. Each is sent again once: without its
-/// content it has nothing left to remove, so a second refusal is final. Only the
-/// first copy of a uuid is resent; the copies capture dropped as duplicates are
-/// carried in its `dropped_copies`, as a retried event carries them.
-fn take_size_refused<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
-    pending: &mut Vec<T>,
-    results: &HashMap<Uuid, EventResult>,
-    limit: u64,
-) -> Vec<T> {
-    let mut resend = Vec::new();
-    let mut resent = HashSet::new();
-    let mut kept = Vec::with_capacity(pending.len());
-    for mut event in pending.drain(..) {
-        let uuid = event.as_ref().uuid;
-        if resent.contains(&uuid) {
-            continue;
-        }
-        if let Some(result) = results.get(&uuid).filter(|result| is_too_big(result)) {
-            if strip_for_resend(event.as_mut(), result.limit, limit) {
-                let wire = event.as_mut();
-                wire.dropped_copies = wire
-                    .dropped_copies
-                    .saturating_add(result.duplicates_dropped.unwrap_or(0));
-                resent.insert(uuid);
-                resend.push(event);
-                continue;
-            }
-        }
-        kept.push(event);
-    }
-    *pending = kept;
-    resend
-}
-
 /// Removes the content of an event capture refused for its size, and marks it
 /// as owed one resend. False when there is no content to remove, or the event
 /// is still over the effective `limit` without it: a second upload would be
 /// refused too.
 fn strip_for_resend(event: &mut CaptureEvent, verdict_limit: Option<u64>, limit: u64) -> bool {
     let verdict_limit = verdict_limit.filter(|cap| is_learnable(*cap));
-    if !remove_content(event, verdict_limit) {
-        return false;
-    }
-    if json_len(&event.properties) as u64 > limit {
+    let bytes_before = json_len(&event.properties);
+    if !remove_content(event, bytes_before, limit, Removal::Refused(verdict_limit)) {
         return false;
     }
     event.content_removed = true;
@@ -1166,7 +1150,9 @@ mod tests {
             &results,
             &mut final_results,
             false,
-        );
+            None,
+        )
+        .retry;
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].uuid, e2.uuid);
         assert!(final_results.contains_key(&e1.uuid));
@@ -1181,7 +1167,9 @@ mod tests {
             event_result(EventStatus::Retry, Some("not_persisted")),
         )]);
         let mut final_results = HashMap::new();
-        let next = process_batch_response(vec![e1.clone()], &results, &mut final_results, true);
+        let next =
+            process_batch_response(vec![e1.clone()], &results, &mut final_results, true, None)
+                .retry;
         assert!(next.is_empty());
         assert!(final_results.contains_key(&e1.uuid));
     }
@@ -1208,7 +1196,9 @@ mod tests {
             &results,
             &mut final_results,
             false,
-        );
+            None,
+        )
+        .retry;
         assert!(next.is_empty());
         assert_eq!(final_results.len(), 3);
     }
@@ -1218,7 +1208,9 @@ mod tests {
         let e = dummy_event();
         let results = HashMap::new();
         let mut final_results = HashMap::new();
-        let next = process_batch_response(vec![e.clone()], &results, &mut final_results, false);
+        let next =
+            process_batch_response(vec![e.clone()], &results, &mut final_results, false, None)
+                .retry;
         assert!(next.is_empty());
         assert!(final_results.is_empty());
     }
@@ -1264,7 +1256,8 @@ mod tests {
             let results =
                 HashMap::from([(first.uuid, result), (other.uuid, event_result(Ok, None))]);
             let mut final_results = HashMap::new();
-            let next = process_batch_response(pending, &results, &mut final_results, is_final);
+            let next =
+                process_batch_response(pending, &results, &mut final_results, is_final, None).retry;
 
             let case = format!("{status:?} copies={copies} dropped={dropped} final={is_final}");
             let next_names: Vec<&str> = next.iter().map(|e| e.event.as_str()).collect();
@@ -1293,7 +1286,9 @@ mod tests {
             &HashMap::from([(first.uuid, retry)]),
             &mut final_results,
             false,
-        );
+            None,
+        )
+        .retry;
         assert_eq!(next.len(), 1);
         assert!(final_results.is_empty());
 
@@ -1302,7 +1297,9 @@ mod tests {
             &HashMap::from([(first.uuid, event_result(EventStatus::Ok, None))]),
             &mut final_results,
             false,
-        );
+            None,
+        )
+        .retry;
         assert!(next.is_empty());
         assert_eq!(final_results[&first.uuid].result, EventStatus::Ok);
         assert_eq!(final_results[&first.uuid].duplicates_dropped, Some(1));

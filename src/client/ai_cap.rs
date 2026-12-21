@@ -2,6 +2,7 @@
 //! caller's `capture_ai_max_event_bytes`, and the removal of an AI event's
 //! content so that the event fits.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use reqwest::header::HeaderMap;
@@ -31,6 +32,9 @@ const CONTENT_PROPERTIES: [&str; 6] = [
     "$ai_output_state",
     "$ai_tools",
 ];
+
+const REMOVAL_REASON: &str = "$ai_content_removal_reason";
+const BYTES_BEFORE_REMOVAL: &str = "$ai_event_bytes_before_removal";
 
 /// The cap capture last reported for this client's project, shared by the
 /// inline calls and the AI worker.
@@ -83,39 +87,65 @@ pub(crate) fn cap_from_headers(headers: &HeaderMap) -> Option<u64> {
     value.parse().ok()
 }
 
-/// Removes the content properties from an AI event and records why. Returns
-/// false, leaving the event as it is, when it has none.
-pub(crate) fn remove_content(event: &mut CaptureEvent, limit: Option<u64>) -> bool {
-    let has_content = event.properties.as_object().is_some_and(|properties| {
-        CONTENT_PROPERTIES
-            .iter()
-            .any(|key| properties.contains_key(*key))
-    });
-    if !has_content {
+/// Why an AI event loses its content, for the warning that names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Removal {
+    /// Its `properties` are over the limit before it is sent.
+    OverLimit,
+    /// Capture refused it for its size, with the limit it reported, if any.
+    Refused(Option<u64>),
+}
+
+/// Removes the content properties from an AI event whose `properties` are
+/// `bytes_before` bytes, and records why, when that brings them within
+/// `limit`. Returns false, leaving the event as it is, when it has no content
+/// or is still over `limit` without it.
+pub(crate) fn remove_content(
+    event: &mut CaptureEvent,
+    bytes_before: usize,
+    limit: u64,
+    removal: Removal,
+) -> bool {
+    let reason = Value::from("event_too_large");
+    let before = Value::from(bytes_before);
+    let Some(properties) = event.properties.as_object() else {
+        return false;
+    };
+    if !CONTENT_PROPERTIES
+        .iter()
+        .any(|key| properties.contains_key(*key))
+    {
         return false;
     }
-    let bytes_before = json_len(&event.properties);
+    let stripped: HashMap<&str, &Value> = properties
+        .iter()
+        .filter(|(key, _)| !CONTENT_PROPERTIES.contains(&key.as_str()))
+        .map(|(key, value)| (key.as_str(), value))
+        .chain([(REMOVAL_REASON, &reason), (BYTES_BEFORE_REMOVAL, &before)])
+        .collect();
+    let bytes_after = json_len(&stripped);
+    if bytes_after as u64 > limit {
+        return false;
+    }
     let Some(properties) = event.properties.as_object_mut() else {
         return false;
     };
     for key in CONTENT_PROPERTIES {
         properties.remove(key);
     }
-    properties.insert(
-        "$ai_content_removal_reason".to_string(),
-        Value::from("event_too_large"),
-    );
-    properties.insert(
-        "$ai_event_bytes_before_removal".to_string(),
-        Value::from(bytes_before),
-    );
-    match limit {
-        Some(limit) => warn!(
-            "posthog-rs: removed the content of event {:?}: its properties were {bytes_before} bytes, over the {limit} byte limit",
+    properties.insert(REMOVAL_REASON.to_string(), reason);
+    properties.insert(BYTES_BEFORE_REMOVAL.to_string(), before);
+    match removal {
+        Removal::OverLimit => warn!(
+            "posthog-rs: removed the content of event {:?}: its properties were {bytes_before} bytes, over the {limit} byte limit, and are {bytes_after} bytes without it",
             event.event
         ),
-        None => warn!(
-            "posthog-rs: removed the content of event {:?} after it was refused for its size: its properties were {bytes_before} bytes",
+        Removal::Refused(Some(reported)) => warn!(
+            "posthog-rs: removed the content of event {:?} after capture refused it for its size (limit {reported} bytes): its properties were {bytes_before} bytes and are {bytes_after} bytes without it",
+            event.event
+        ),
+        Removal::Refused(None) => warn!(
+            "posthog-rs: removed the content of event {:?} after capture refused it for its size: its properties were {bytes_before} bytes and are {bytes_after} bytes without it",
             event.event
         ),
     }
@@ -176,7 +206,12 @@ mod tests {
         event.properties = Value::Object(properties);
         let before = json_len(&event.properties);
 
-        assert!(remove_content(&mut event, Some(10)));
+        assert!(remove_content(
+            &mut event,
+            before,
+            u64::MAX,
+            Removal::OverLimit
+        ));
         let mut expected = kept.as_object().unwrap().clone();
         expected.insert(
             "$ai_content_removal_reason".into(),
@@ -186,8 +221,44 @@ mod tests {
         assert_eq!(event.properties, Value::Object(expected));
 
         assert!(
-            !remove_content(&mut event, Some(10)),
+            !remove_content(&mut event, before, u64::MAX, Removal::OverLimit),
             "nothing left to remove"
         );
+    }
+
+    #[test]
+    fn removal_leaves_an_event_still_over_the_limit_without_content_as_it_is() {
+        let mut event = CaptureEvent::from_event(&crate::Event::new("$ai_generation", "user-1"));
+        event.properties = json!({
+            "$ai_input": "secret",
+            "$ai_content_removal_reason": "caller",
+            "blob": "x".repeat(100),
+        });
+        let original = event.properties.clone();
+        let before = json_len(&event.properties);
+        let mut stripped = original.as_object().unwrap().clone();
+        stripped.remove("$ai_input");
+        stripped.insert(
+            "$ai_content_removal_reason".into(),
+            json!("event_too_large"),
+        );
+        stripped.insert("$ai_event_bytes_before_removal".into(), json!(before));
+        let after = json_len(&stripped) as u64;
+
+        assert!(!remove_content(
+            &mut event,
+            before,
+            after - 1,
+            Removal::OverLimit
+        ));
+        assert_eq!(event.properties, original);
+
+        assert!(remove_content(
+            &mut event,
+            before,
+            after,
+            Removal::OverLimit
+        ));
+        assert_eq!(event.properties, Value::Object(stripped));
     }
 }

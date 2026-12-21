@@ -1554,11 +1554,7 @@ impl Pipeline {
                 }
                 dec_len(&self.len, batch.pending.len());
             }
-            Step::Resend => {
-                batch.attempt += 1;
-                batch.resends += 1;
-                self.attempt(batch, deadline);
-            }
+            Step::Resend => self.resend(batch, deadline),
             Step::Backoff(delay) => {
                 if deadline.is_some() {
                     // A stripped resend is owed one more attempt, whatever else
@@ -1577,9 +1573,7 @@ impl Pipeline {
                     }
                     if !resend.is_empty() {
                         batch.pending = resend;
-                        batch.attempt += 1;
-                        batch.resends += 1;
-                        self.attempt(batch, deadline);
+                        self.resend(batch, deadline);
                     }
                 } else {
                     batch.attempt += 1;
@@ -1588,6 +1582,31 @@ impl Pipeline {
                 }
             }
         }
+    }
+
+    /// Sends the stripped events of `batch` again, on the attempt after the
+    /// one that was answered, unless the shutdown `deadline` has passed.
+    fn resend(&mut self, mut batch: RetryBatch, deadline: Option<Instant>) {
+        if self.past(deadline) {
+            self.drop_at_deadline(&batch);
+            return;
+        }
+        batch.attempt += 1;
+        batch.resends += 1;
+        self.attempt(batch, deadline);
+    }
+
+    fn past(&self, deadline: Option<Instant>) -> bool {
+        deadline.is_some_and(|d| self.clock.now() >= d)
+    }
+
+    fn drop_at_deadline(&self, batch: &RetryBatch) {
+        warn!(
+            "posthog-rs: shutdown timeout reached; dropping {} undelivered event(s) for {}",
+            batch.pending.len(),
+            self.lane.endpoint
+        );
+        dec_len(&self.len, batch.pending.len());
     }
 
     fn earliest_retry(&self) -> Option<Instant> {
@@ -1610,13 +1629,8 @@ impl Pipeline {
         // failure), and any batch still pending once the deadline passes is
         // dropped rather than attempted.
         for batch in std::mem::take(&mut self.retries) {
-            if deadline.is_some_and(|d| self.clock.now() >= d) {
-                warn!(
-                    "posthog-rs: shutdown timeout reached; dropping {} undelivered event(s) for {}",
-                    batch.pending.len(),
-                    self.lane.endpoint
-                );
-                dec_len(&self.len, batch.pending.len());
+            if self.past(deadline) {
+                self.drop_at_deadline(&batch);
             } else {
                 self.attempt(batch, deadline);
             }
@@ -3470,6 +3484,173 @@ mod tests {
             analytics.enqueue(Event::new("late", "user-1"));
             ai.enqueue(Event::new("late", "user-1"));
             assert_eq!(analytics.pending() + ai.pending(), 0);
+        }
+
+        #[test]
+        fn a_buffered_event_is_held_to_a_cap_learned_after_it_was_built() {
+            let server = MockServer::start();
+            let whole = body_mock(&server, CAPTURE_AI_PATH, &["\"$ai_input\""], &[]);
+            let stripped = body_mock(
+                &server,
+                CAPTURE_AI_PATH,
+                &["\"$ai_content_removal_reason\":\"event_too_large\""],
+                &["\"$ai_input\""],
+            );
+            let opts = options(server.base_url()).build().unwrap();
+            let handle = TransportHandle::spawn_lane_with_clock(
+                opts.clone(),
+                plain_ai(),
+                Arc::new(ManualClock::new()),
+            );
+            let mut event = Event::new("$ai_generation", "user-1");
+            event
+                .insert_prop("$ai_input", "x".repeat(3_000_000))
+                .unwrap();
+            handle.enqueue(event);
+            handle.tick();
+            opts.learn_ai_cap(2_000_000);
+            handle.flush_blocking();
+            whole.assert_calls(0);
+            stripped.assert_calls(1);
+            handle.shutdown_blocking();
+        }
+
+        /// Mocks the AI path for bodies that do (`with_input`) or do not carry
+        /// `$ai_input`, calling `on_match` for each request it matches.
+        fn input_mock<'a>(
+            server: &'a MockServer,
+            with_input: bool,
+            on_match: impl Fn() + Send + Sync + 'static,
+            delay: Duration,
+            response: serde_json::Value,
+        ) -> httpmock::Mock<'a> {
+            server.mock(move |when, then| {
+                when.method(POST).path(CAPTURE_AI_PATH).is_true(move |req| {
+                    let body = String::from_utf8_lossy(req.body_ref());
+                    let matched = body.contains("\"$ai_input\"") == with_input;
+                    if matched {
+                        on_match();
+                    }
+                    matched
+                });
+                then.status(200).delay(delay).json_body(response);
+            })
+        }
+
+        /// Spawns the AI lane on `clock` with a 100ms shutdown timeout, queues
+        /// `events` and shuts the lane down. Returns the lane and the count of
+        /// `on_error` calls.
+        fn shut_down_with(
+            builder: &mut ClientOptionsBuilder,
+            clock: ManualClock,
+            events: Vec<Event>,
+        ) -> (TransportHandle, Arc<AtomicUsize>) {
+            let failures = Arc::new(AtomicUsize::new(0));
+            let counter = failures.clone();
+            builder.shutdown_timeout_ms(100u64).on_error(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+            let handle = TransportHandle::spawn_lane_with_clock(
+                builder.build().unwrap(),
+                plain_ai(),
+                Arc::new(clock),
+            );
+            for event in events {
+                handle.enqueue(event);
+            }
+            handle.shutdown_blocking();
+            (handle, failures)
+        }
+
+        fn empty_results() -> serde_json::Value {
+            serde_json::json!({ "results": {} })
+        }
+
+        fn prompt_event(uuid: Uuid) -> Event {
+            let mut event = Event::new("$ai_generation", "user-1");
+            event.set_uuid(uuid);
+            event.insert_prop("$ai_input", "prompt").unwrap();
+            event
+        }
+
+        #[test]
+        fn a_size_resend_is_not_sent_once_the_shutdown_deadline_has_passed() {
+            let (refused, retried) = (Uuid::now_v7(), Uuid::now_v7());
+            let too_big = serde_json::json!({
+                "result": "drop", "details": "ai_event_too_big", "limit": 5_000_000, "size": 6_000_000
+            });
+            // (case, max attempts, verdicts, events): a lone refusal is resent at
+            // once; one next to a retry verdict is resent in place of the backoff.
+            for (case, attempts, verdicts, events) in [
+                (
+                    "resend",
+                    1u32,
+                    serde_json::json!({ refused.to_string(): too_big.clone() }),
+                    vec![prompt_event(refused)],
+                ),
+                (
+                    "backoff",
+                    2,
+                    serde_json::json!({
+                        refused.to_string(): too_big.clone(),
+                        retried.to_string(): { "result": "retry" }
+                    }),
+                    vec![prompt_event(refused), prompt_event(retried)],
+                ),
+            ] {
+                let server = MockServer::start();
+                let clock = ManualClock::new();
+                let advance = clock.clone();
+                let mut builder = options(server.base_url());
+                builder.max_capture_attempts(attempts);
+                let first = input_mock(
+                    &server,
+                    true,
+                    move || advance.advance(Duration::from_millis(200)),
+                    Duration::ZERO,
+                    serde_json::json!({ "results": verdicts }),
+                );
+                let resent = input_mock(&server, false, || {}, Duration::ZERO, empty_results());
+                let (handle, failures) = shut_down_with(&mut builder, clock, events);
+                first.assert_calls(1);
+                resent.assert_calls(0);
+                assert_eq!(failures.load(Ordering::SeqCst), 0, "{case}");
+                assert_eq!(handle.pending(), 0, "{case}");
+            }
+        }
+
+        #[test]
+        fn a_size_resend_that_fails_in_transport_on_shutdown_is_not_sent_again() {
+            let uuid = Uuid::now_v7();
+            let server = MockServer::start();
+            let clock = ManualClock::new();
+            let advance = clock.clone();
+            let mut builder = options(server.base_url());
+            builder.max_capture_attempts(3u32);
+            let first = input_mock(
+                &server,
+                true,
+                || {},
+                Duration::ZERO,
+                serde_json::json!({ "results": { uuid.to_string(): {
+                    "result": "drop", "details": "ai_event_too_big", "limit": 5_000_000
+                } } }),
+            );
+            // Past the 100ms request bound, so the resend fails in transport.
+            // The clock bounds the loop a resend owed again after that failure
+            // would run, so the test fails instead of hanging.
+            let resent = input_mock(
+                &server,
+                false,
+                move || advance.advance(Duration::from_millis(40)),
+                Duration::from_secs(1),
+                empty_results(),
+            );
+            let (handle, failures) = shut_down_with(&mut builder, clock, vec![prompt_event(uuid)]);
+            first.assert_calls(1);
+            resent.assert_calls(1);
+            assert_eq!(failures.load(Ordering::SeqCst), 0);
+            assert_eq!(handle.pending(), 0);
         }
     }
 }
