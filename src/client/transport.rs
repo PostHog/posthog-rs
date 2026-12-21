@@ -1463,12 +1463,18 @@ impl Pipeline {
         let mut http_status: Option<u16> = None;
         let mut response_body: Option<String> = None;
         let step = match http_gzip::send(request) {
-            Err(e) => capture::after_transport_error(
-                &self.options,
-                &batch.request_id,
-                batch.attempt - batch.resends,
-                &e,
-            ),
+            Err(e) => {
+                // The stripped events went out; a transport error spends their resend like any attempt.
+                for event in &mut batch.pending {
+                    event.content_removed = false;
+                }
+                capture::after_transport_error(
+                    &self.options,
+                    &batch.request_id,
+                    batch.attempt - batch.resends,
+                    &e,
+                )
+            }
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 http_status = Some(status);

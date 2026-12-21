@@ -1,7 +1,10 @@
 //! Shared, runtime-agnostic helpers for the capture pipeline.
 //! Each client keeps only the I/O; this module owns everything else.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
@@ -631,23 +634,34 @@ pub(crate) fn learn_ai_cap(opts: &ClientOptions, endpoint: Endpoint, headers: &H
 
 /// Takes out of `pending` the events capture refused for their size that still
 /// have content, with the content removed. Each is sent again once: without its
-/// content it has nothing left to remove, so a second refusal is final.
+/// content it has nothing left to remove, so a second refusal is final. Only the
+/// first copy of a uuid is resent; the copies capture dropped as duplicates are
+/// carried in its `dropped_copies`, as a retried event carries them.
 fn take_size_refused<T: AsRef<CaptureEvent> + AsMut<CaptureEvent>>(
     pending: &mut Vec<T>,
     results: &HashMap<Uuid, EventResult>,
     limit: u64,
 ) -> Vec<T> {
     let mut resend = Vec::new();
+    let mut resent = HashSet::new();
     let mut kept = Vec::with_capacity(pending.len());
     for mut event in pending.drain(..) {
-        let refusal = results
-            .get(&event.as_ref().uuid)
-            .filter(|result| is_too_big(result));
-        if refusal.is_some_and(|result| strip_for_resend(event.as_mut(), result.limit, limit)) {
-            resend.push(event);
-        } else {
-            kept.push(event);
+        let uuid = event.as_ref().uuid;
+        if resent.contains(&uuid) {
+            continue;
         }
+        if let Some(result) = results.get(&uuid).filter(|result| is_too_big(result)) {
+            if strip_for_resend(event.as_mut(), result.limit, limit) {
+                let wire = event.as_mut();
+                wire.dropped_copies = wire
+                    .dropped_copies
+                    .saturating_add(result.duplicates_dropped.unwrap_or(0));
+                resent.insert(uuid);
+                resend.push(event);
+                continue;
+            }
+        }
+        kept.push(event);
     }
     *pending = kept;
     resend
@@ -1078,6 +1092,37 @@ mod tests {
             limit: None,
             size: None,
         }
+    }
+
+    #[test]
+    fn a_size_resend_sends_one_copy_and_carries_the_dropped_duplicates() {
+        let opts = test_opts();
+        let mut event = dummy_event();
+        event.properties = serde_json::json!({ "$ai_input": "prompt" });
+        let uuid = event.uuid;
+        let body = serde_json::json!({ "results": { uuid.to_string(): {
+            "result": "drop", "details": "ai_event_too_big", "limit": 5_000_000, "duplicates_dropped": 1
+        } } })
+        .to_string();
+        let mut pending = vec![event.clone(), event];
+        let mut final_results = HashMap::new();
+        let step = response_step(
+            &opts,
+            Endpoint::CaptureAi,
+            &Uuid::now_v7(),
+            1,
+            200,
+            None,
+            &body,
+            &mut pending,
+            &mut final_results,
+            false,
+        );
+        assert!(matches!(step, Step::Resend));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].dropped_copies, 1);
+        assert!(pending[0].properties.get("$ai_input").is_none());
+        assert!(final_results.is_empty());
     }
 
     // -- count_results -------------------------------------------------------

@@ -300,11 +300,12 @@ macro_rules! ai_cap_tests {
         #[$test]
         $($asyncness)? fn a_queued_event_is_sized_against_a_cap_learned_after_it_was_queued() {
             let server = MockServer::start();
-            let _learn = probe_mock(&server, "learn", 200, Some("5000000"));
+            let _learn = probe_mock(&server, "learn", 200, Some("2000000"));
             let whole = sink_mock(&server, true);
             let stripped = sink_mock(&server, false);
             let client = run!(client(&mut options(server.base_url())));
-            client.capture_ai(content_event(Uuid::now_v7(), 6 * MB));
+            // Below the 5 MiB batch target, so only the flush sends it.
+            client.capture_ai(content_event(Uuid::now_v7(), 3 * MB));
             run!(client.capture_ai_immediate(probe("learn"))).unwrap();
             run!(client.flush());
             whole.assert_calls(0);
