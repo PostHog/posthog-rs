@@ -90,9 +90,14 @@ fn complete_call_with_task_flag(
     call.tool_scope.settle(&call.context.session);
     if names_a_tool(&call) {
         core.emit(|| match &failure {
-            Some(failure) => {
-                failure_events(core, &call, duration_ms, failure, response.as_ref(), is_task)
-            }
+            Some(failure) => failure_events(
+                core,
+                &call,
+                duration_ms,
+                failure,
+                response.as_ref(),
+                is_task,
+            ),
             None => vec![tool_call_event(
                 &call,
                 duration_ms,
@@ -135,9 +140,7 @@ pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd<'_>) {
         }
         CallEnd::TaskCreated => vec![task_created_event(&call, duration_ms)],
         CallEnd::Unrecorded => Vec::new(),
-        CallEnd::Failed(failure) => {
-            failure_events(core, &call, duration_ms, &failure, None, false)
-        }
+        CallEnd::Failed(failure) => failure_events(core, &call, duration_ms, &failure, None, false),
         CallEnd::UnknownTool => vec![unknown_tool_event(&call)],
     });
 }
