@@ -237,10 +237,7 @@ impl Producer {
             event.apply_minimal_flag_called_allowlist();
         }
         let mut wire = CaptureEvent::from_event_at(&event, now);
-        normalize_custom_properties(
-            &mut wire.properties,
-            matches!(policy, CapturePolicy::FlagCalled { .. }),
-        );
+        normalize_custom_properties(&mut wire.properties);
         Ok(wire)
     }
 
@@ -329,20 +326,12 @@ impl Producer {
             );
         }
         if let Some(cache) = &snapshot.flags.cache {
-            let mut active_flags = Vec::new();
             for (key, flag) in &cache.flags {
                 let value = match crate::feature_flag_evaluations::flag_value_for(&flag.record) {
                     crate::FlagValue::Boolean(value) => Value::Bool(value),
                     crate::FlagValue::String(value) => Value::String(value),
                 };
                 event.insert_prop_default(format!("$feature/{key}"), value);
-                if flag.served() {
-                    active_flags.push(Value::String(key.clone()));
-                }
-            }
-            if !active_flags.is_empty() {
-                active_flags.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-                event.insert_prop_default("$active_feature_flags", Value::Array(active_flags));
             }
         }
         for (key, value) in &self.context {
@@ -377,18 +366,11 @@ impl Producer {
 
 // Person/group payloads have their own mutation/type semantics. Wire options and
 // session/window fields have already been lifted out of properties by conversion.
-fn normalize_custom_properties(properties: &mut Value, flag_called: bool) {
+fn normalize_custom_properties(properties: &mut Value) {
     let Some(properties) = properties.as_object_mut() else {
         return;
     };
-    let reserved = |key: &str| {
-        matches!(key, "$set" | "$set_once" | "$group_set" | "$groups")
-            || (flag_called
-                && matches!(
-                    key,
-                    "$feature_flag_payload" | "$feature_flag_bootstrapped_payload"
-                ))
-    };
+    let reserved = |key: &str| matches!(key, "$set" | "$set_once" | "$group_set" | "$groups");
     properties.retain(|key, value| reserved(key) || !value.is_null());
     let mut pending: Vec<_> = properties
         .iter_mut()

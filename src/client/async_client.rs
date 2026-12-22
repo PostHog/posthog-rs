@@ -1243,8 +1243,8 @@ impl Client {
     /// Each `is_enabled` / `get_flag` call on the returned snapshot fires a
     /// dedup-aware `$feature_flag_called` event with full metadata, and the
     /// snapshot can be passed to [`Event::with_flags`] so a downstream
-    /// [`Client::capture`] inherits `$feature/<key>` and `$active_feature_flags`
-    /// without an extra `/flags` request.
+    /// [`Client::capture`] inherits `$feature/<key>` without an extra `/flags`
+    /// request.
     ///
     /// # Parameters
     ///

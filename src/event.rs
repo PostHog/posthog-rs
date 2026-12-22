@@ -572,14 +572,13 @@ impl Event {
     /// Attach the flag state captured by a [`FeatureFlagEvaluations`] snapshot
     /// to this event.
     ///
-    /// Adds `$feature/<key>` for every evaluated flag plus a sorted
-    /// `$active_feature_flags` list of enabled keys, mirroring what
+    /// Adds `$feature/<key>` for every evaluated flag, mirroring what
     /// `send_feature_flags` would otherwise fetch — but without making an
     /// extra `/flags` request.
     ///
     /// A property already on the event keeps its value, so the caller can
-    /// override a `$feature/<key>` or `$active_feature_flags` value whether it
-    /// is set before or after this call.
+    /// override a `$feature/<key>` value whether it is set before or after
+    /// this call.
     ///
     /// # Returns
     ///

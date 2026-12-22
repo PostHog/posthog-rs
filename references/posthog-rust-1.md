@@ -1797,8 +1797,8 @@ Evaluate feature flags for `distinct_id`, returning a
 Each `is_enabled` / `get_flag` call on the returned snapshot fires a
 dedup-aware `$feature_flag_called` event with full metadata, and the
 snapshot can be passed to [`Event::with_flags`] so a downstream
-[`Client::capture`](#clientcapture) inherits `$feature/<key>` and `$active_feature_flags`
-without an extra `/flags` request.
+[`Client::capture`](#clientcapture) inherits `$feature/<key>` without an extra `/flags`
+request.
 
 #### Parameters
 
@@ -4326,14 +4326,13 @@ pub fn with_flags(&mut self, flags: &FeatureFlagEvaluations) -> &mut Self
 Attach the flag state captured by a [`FeatureFlagEvaluations`](#featureflagevaluations) snapshot
 to this event.
 
-Adds `$feature/<key>` for every evaluated flag plus a sorted
-`$active_feature_flags` list of enabled keys, mirroring what
+Adds `$feature/<key>` for every evaluated flag, mirroring what
 `send_feature_flags` would otherwise fetch — but without making an
 extra `/flags` request.
 
 A property already on the event keeps its value, so the caller can
-override a `$feature/<key>` or `$active_feature_flags` value whether it
-is set before or after this call.
+override a `$feature/<key>` value whether it is set before or after
+this call.
 
 ##### Returns
 

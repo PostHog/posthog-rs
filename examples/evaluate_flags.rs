@@ -5,7 +5,7 @@
 /// network traffic. Reads through `is_enabled` / `get_flag` fire a deduplicated
 /// `$feature_flag_called` event with full metadata. Pass the snapshot to
 /// `Event::with_flags(&snapshot)` so a captured event inherits `$feature/<key>`
-/// and `$active_feature_flags` without a second `/flags` round-trip.
+/// without a second `/flags` round-trip.
 ///
 /// Run:
 ///   export POSTHOG_API_TOKEN=phc_your_key

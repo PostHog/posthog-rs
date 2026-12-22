@@ -216,14 +216,13 @@ fn minimization_is_pinned_and_final_after_hooks_with_wire_options_preserved() {
                     .body_includes("\"$feature_flag_id\":12")
                     .body_includes("\"process_person_profile\":false")
                     .body_includes("\"session_id\":");
+                let when = when.body_excludes("$feature_flag_payload");
                 if minimal {
                     when.body_excludes("private-super")
-                        .body_excludes("hook-private")
-                        .body_excludes("$feature_flag_payload");
+                        .body_excludes("hook-private");
                 } else {
                     when.body_includes("private-super")
-                        .body_includes("hook-private")
-                        .body_includes("\"$feature_flag_payload\":{\"nested\":null}");
+                        .body_includes("hook-private");
                 }
                 then.status(200)
                     .json_body(json!({"results":{(id.to_string()):{"result":"ok"}}}));
@@ -421,8 +420,9 @@ fn reentrant_reads_and_opt_out_keep_return_and_outer_capture_coherent() {
     let wire = server.mock(|when, then| {
         when.path("/i/v1/analytics/events")
             .body_includes("\"distinct_id\":\"device\"")
-            .body_includes("\"$feature_flag_payload\":null")
-            .body_includes("\"$feature_flag_bootstrapped_payload\":null");
+            .body_includes("\"$feature_flag\":\"a\"")
+            .body_excludes("$feature_flag_payload")
+            .body_excludes("$feature_flag_bootstrapped_payload");
         then.status(200).json_body(json!({"results":{}}));
     });
     let mut c = config(&server);

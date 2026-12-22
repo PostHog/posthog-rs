@@ -186,11 +186,13 @@ fn evaluates_flags_and_records_flag_called_events() {
                 .collect();
             let purchase = batch.iter().find(|event| event["event"] == "purchase");
             called == [json!("beta"), json!("checkout"), json!("missing")]
+                && batch
+                    .iter()
+                    .all(|event| event["properties"].get("$feature_flag_payload").is_none())
                 && purchase.is_some_and(|event| {
                     event["properties"]["$feature/beta"] == true
                         && event["properties"]["$feature/checkout"] == "test"
-                        && event["properties"]["$active_feature_flags"]
-                            == json!(["beta", "checkout"])
+                        && event["properties"].get("$active_feature_flags").is_none()
                 })
         });
         then.status(200).json_body(json!({"results": {}}));
