@@ -391,10 +391,13 @@ background worker, queue (`capture_ai_max_queue_size`), retry state, and
 endpoint, so a multi-MB AI event can never delay or displace analytics
 events. The lane batches by size (about 5 MiB per request), compresses
 bodies per `capture_ai_compression` (unset sends them raw; zstd is
-recommended), and drops an event locally — with a warning naming only
-the event and its byte size — when its serialized properties exceed
-8 MiB, the backend's per-event ceiling. The worker starts on the first
-call.
+recommended), and holds each event's serialized properties to the AI
+event limit (`capture_ai_max_event_bytes`; 12,000,000 bytes until
+PostHog reports the project's cap). An event over it is sent without its
+content, with a warning naming only the event and its byte sizes. One
+that PostHog refuses for its size is sent again once without its
+content. An event still over the limit without content is dropped
+locally. The worker starts on the first call.
 
 The SDK does not inspect the event name. The backend accepts only its
 AI event names on this endpoint and reports anything else as a per-event
@@ -456,10 +459,14 @@ Like [`Client::capture_batch_immediate`](#clientcapture_batch_immediate), but on
 each, sent in order. Each request retries transient failures and
 per-event `retry` verdicts per the client's retry configuration; the
 summary merges every request's verdicts. An event whose serialized
-`properties` are over 8 MiB is not sent, as the backend would refuse it.
-It gets a local `drop` verdict with `details` `ai_event_too_big` in the
-summary, and counts in [`CaptureSummary::submitted`](#capturesummarysubmitted) and
-[`CaptureSummary::not_persisted`](#capturesummarynot_persisted).
+`properties` are over the AI event limit (`capture_ai_max_event_bytes`;
+12,000,000 bytes until PostHog reports the project's cap) is sent
+without its content. One that PostHog refuses for its size is sent again
+once without its content, and only the second verdict counts. An event
+still over the limit without content is not sent, as the backend would
+refuse it. It gets a local `drop` verdict with `details`
+`ai_event_too_big` in the summary, and counts in
+[`CaptureSummary::submitted`](#capturesummarysubmitted) and [`CaptureSummary::not_persisted`](#capturesummarynot_persisted).
 
 #### Errors
 
@@ -3091,6 +3098,21 @@ Maximum `capture_ai*` events buffered before new ones are dropped
 (default: 1000). Lower than `max_queue_size` because AI events can be
 multi-MB; a single warning is logged while the queue is full.
 
+#### `ClientOptionsBuilder::capture_ai_max_event_bytes`
+
+```rust
+pub fn capture_ai_max_event_bytes(&mut self, value: u64) -> &mut Self
+```
+
+The largest `capture_ai*` event, as its serialized `properties` in
+bytes, that you want to send with its content; 1 to 48,000,000. Larger
+events are sent without their content. PostHog reports each project's
+cap, and the SDK never goes above it: a value below the cap lowers the
+limit, and a value above it is used only until PostHog reports the cap.
+Unset (default) sends up to 12,000,000 bytes until PostHog reports a
+cap. Serverless apps that start fresh on each invocation never hear the
+cap, so set this to the cap PostHog granted the project.
+
 #### `ClientOptionsBuilder::before_send`
 
 ```rust
@@ -4404,6 +4426,8 @@ pub struct EventResult
 - `result: EventStatus`
 - `details: Option<String>`
 - `duplicates_dropped: Option<u32>` - Number of later copies of this uuid in the same request that capture dropped. `result` and `details` describe the first copy, which capture kept; each dropped copy is lost with the reason `duplicate_event_uuid`.
+- `limit: Option<u64>` - On a `drop` for `ai_event_too_big`: the cap, in bytes, capture applied to the event's serialized `properties`.
+- `size: Option<u64>` - On a `drop` for `ai_event_too_big`: the size, in bytes, of the event's serialized `properties`.
 
 ### `EventStatus`
 

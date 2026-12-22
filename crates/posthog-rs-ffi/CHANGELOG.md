@@ -1,5 +1,15 @@
 # posthog-rs-ffi
 
+## 0.5.0 — 2026-12-22
+
+### Minor changes
+
+- [94bedce](https://github.com/posthog/posthog-rs/commit/94bedceecf757db346c28a78dfe58842a28fd77a) Add `posthog_stateful_detach_callbacks` to `posthog-rs-ffi` and `include/posthog.h` to detach stateful client callbacks and wait for any in-flight callbacks to finish. — Thanks @dustinbyrne!
+
+### Patch changes
+
+- Updated dependencies: posthog@1.23.0
+
 ## 0.4.0 — 2026-12-18
 
 ### Minor changes
