@@ -42,6 +42,10 @@ pub struct CaptureEvent {
     /// its final result's `duplicates_dropped`. Never sent.
     #[serde(skip)]
     pub(crate) dropped_copies: u32,
+    /// Set when capture refused an AI event for its size and the SDK removed its
+    /// content: the event is owed one resend. Never sent.
+    #[serde(skip)]
+    pub(crate) content_removed: bool,
 }
 
 impl AsRef<CaptureEvent> for CaptureEvent {
@@ -93,6 +97,7 @@ impl CaptureEvent {
             properties: serde_json::to_value(properties)
                 .unwrap_or(serde_json::Value::Object(Default::default())),
             dropped_copies: 0,
+            content_removed: false,
         }
     }
 }
@@ -182,6 +187,14 @@ pub struct EventResult {
     /// kept; each dropped copy is lost with the reason `duplicate_event_uuid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicates_dropped: Option<u32>,
+    /// On a `drop` for `ai_event_too_big`: the cap, in bytes, capture applied to
+    /// the event's serialized `properties`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    /// On a `drop` for `ai_event_too_big`: the size, in bytes, of the event's
+    /// serialized `properties`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// The reason reported for a copy capture dropped because an earlier event in

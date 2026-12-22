@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use tracing::warn;
 
-use super::capture::{build_event_at, chunk_by_bytes, measure_event, measure_total};
+use super::capture::{build_event_at, chunk_by_bytes, fit_to_limit, measure_total};
 use super::common::{apply_on_error_hooks, preprocess_capture_event};
 use super::{CaptureCompression, CaptureFailure, ClientOptions, PostHogError};
 use crate::capture_event::{duplicates_dropped, wire_timestamp, CaptureEvent};
@@ -262,15 +262,10 @@ pub(crate) const ANALYTICS_BATCH_BYTES_TARGET: usize = 5 * 1024 * 1024;
 
 /// Soft byte target for one AI batch body. The capture-ai deployment caps a
 /// compressed request body at 20 MiB; with the guarded check-before-append rule
-/// the worst-case body is `max(target, largest event)` = 8 MiB, a 2.5x margin.
-/// Same value posthog-python and posthog-node use.
+/// the worst-case body is `max(target, largest event)`, which the AI event
+/// limit keeps near 12 MB unless the project's cap is higher. Same value posthog-python and
+/// posthog-node use.
 pub(crate) const AI_BATCH_BYTES_TARGET: usize = 5 * 1024 * 1024;
-
-/// Per-event ceiling on the serialized `properties` object of an AI event,
-/// mirroring the backend's `AI_MAX_EVENT_BYTES` (strictly greater is refused
-/// with `ai_event_too_big`). Events over it are dropped locally so a doomed
-/// multi-MB upload is never attempted.
-pub(crate) const AI_MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Everything that differs between the analytics and AI transport lanes. One
 /// worker/pipeline implementation serves both; a lane is chosen by the public
@@ -287,9 +282,6 @@ pub(crate) struct LaneConfig {
     /// `false`: buffer the caller's events, then build, measure and split them
     /// when the batch is sent (`before_send` runs at send time).
     pub(crate) build_on_admit: bool,
-    /// `Some`: drop an event locally when its serialized `properties` exceed
-    /// this many bytes. `None`: no local ceiling.
-    pub(crate) max_event_bytes: Option<usize>,
 }
 
 impl LaneConfig {
@@ -302,7 +294,6 @@ impl LaneConfig {
             thread_name: WORKER_THREAD_NAME,
             batch_bytes_target: Some(ANALYTICS_BATCH_BYTES_TARGET),
             build_on_admit: false,
-            max_event_bytes: None,
         }
     }
 
@@ -312,7 +303,6 @@ impl LaneConfig {
             thread_name: AI_WORKER_THREAD_NAME,
             batch_bytes_target: Some(AI_BATCH_BYTES_TARGET),
             build_on_admit: true,
-            max_event_bytes: Some(AI_MAX_EVENT_BYTES),
         }
     }
 
@@ -1175,6 +1165,7 @@ fn send_buffer(
                 if events.is_empty() {
                     *bytes = 0;
                 }
+                let chunk = pipeline.refit(chunk);
                 pipeline.send_prepared(chunk, false, deadline);
             }
         }
@@ -1242,7 +1233,10 @@ struct RetryBatch {
     created_at: String,
     final_results: HashMap<Uuid, crate::capture_event::EventResult>,
     historical_migration: bool,
+    /// The `PostHog-Attempt` of the next request.
     attempt: u32,
+    /// Size resends so far: attempts that spend none of the retry budget.
+    resends: u32,
     next_at: Instant,
 }
 
@@ -1348,6 +1342,7 @@ impl Pipeline {
             final_results: HashMap::new(),
             historical_migration,
             attempt: 1,
+            resends: 0,
             next_at: self.clock.now(),
         };
         self.attempt(batch, deadline);
@@ -1367,28 +1362,57 @@ impl Pipeline {
         self.build_measured(&event)
     }
 
-    /// Build the wire event and measure it, enforcing the lane's per-event
-    /// `properties` ceiling. The event is already preprocessed. An oversize
-    /// event is dropped here with one log line naming only the event and its
-    /// size: AI payloads may hold unredacted prompts or media that must never
-    /// reach the logs. This is a local drop, so `on_error` does not fire (the
-    /// backend would have refused it with `ai_event_too_big` anyway).
+    /// Build the wire event and measure it, holding it to the lane's limit on
+    /// `properties`. The event is already preprocessed. One over the limit
+    /// loses its content; one still over is dropped here with one log line
+    /// naming only the event and its size: AI payloads may hold unredacted
+    /// prompts or media that must never reach the logs. This is a local drop,
+    /// so `on_error` does not fire (the backend would have refused it with
+    /// `ai_event_too_big` anyway).
     fn build_measured(&self, event: &Event) -> Option<(CaptureEvent, usize)> {
-        let wire = build_event_at(event, self.clock.now_utc());
-        let Some(max) = self.lane.max_event_bytes else {
+        let mut wire = build_event_at(event, self.clock.now_utc());
+        if self.lane.endpoint != Endpoint::CaptureAi {
             let total = measure_total(&wire);
             return Some((wire, total));
-        };
-        let size = measure_event(&wire);
-        if size.properties > max {
-            warn!(
-                "posthog-rs: dropping event {:?} for {}: properties are {} bytes, over the {} byte limit",
-                wire.event, self.lane.endpoint, size.properties, max
-            );
-            dec_len(&self.len, 1);
-            return None;
         }
-        Some((wire, size.total))
+        let limit = self.options.ai_event_limit();
+        match fit_to_limit(&mut wire, limit) {
+            Ok(size) => Some((wire, size.total)),
+            Err(properties) => {
+                self.warn_dropped_for_size(&wire, properties, limit);
+                dec_len(&self.len, 1);
+                None
+            }
+        }
+    }
+
+    fn warn_dropped_for_size(&self, wire: &CaptureEvent, properties: usize, limit: u64) {
+        warn!(
+            "posthog-rs: dropping event {:?} for {}: properties are {properties} bytes, over the {limit} byte limit",
+            wire.event, self.lane.endpoint
+        );
+    }
+
+    /// Holds already-built events to the lane's limit again, for a cap capture
+    /// reported after they were buffered.
+    fn refit(&self, events: Vec<CaptureEvent>) -> Vec<CaptureEvent> {
+        if self.lane.endpoint != Endpoint::CaptureAi {
+            return events;
+        }
+        let limit = self.options.ai_event_limit();
+        let count = events.len();
+        let fitted: Vec<CaptureEvent> = events
+            .into_iter()
+            .filter_map(|mut event| match fit_to_limit(&mut event, limit) {
+                Ok(_) => Some(event),
+                Err(properties) => {
+                    self.warn_dropped_for_size(&event, properties, limit);
+                    None
+                }
+            })
+            .collect();
+        dec_len(&self.len, count - fitted.len());
+        fitted
     }
 
     fn attempt(&mut self, mut batch: RetryBatch, deadline: Option<Instant>) {
@@ -1440,19 +1464,29 @@ impl Pipeline {
         let mut response_body: Option<String> = None;
         let step = match http_gzip::send(request) {
             Err(e) => {
-                capture::after_transport_error(&self.options, &batch.request_id, batch.attempt, &e)
+                // The stripped events went out; a transport error spends their resend like any attempt.
+                for event in &mut batch.pending {
+                    event.content_removed = false;
+                }
+                capture::after_transport_error(
+                    &self.options,
+                    &batch.request_id,
+                    batch.attempt - batch.resends,
+                    &e,
+                )
             }
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 http_status = Some(status);
-                let retry_after = capture::parse_retry_after(resp.headers());
+                let headers = resp.headers().clone();
                 let text = http_gzip::text(resp).unwrap_or_else(|_| "Unknown error".to_string());
                 let step = capture::after_response(
                     &self.options,
+                    self.lane.endpoint,
                     &batch.request_id,
-                    batch.attempt,
+                    batch.attempt - batch.resends,
                     status,
-                    retry_after,
+                    &headers,
                     &text,
                     &mut batch.pending,
                     &mut batch.final_results,
@@ -1520,14 +1554,27 @@ impl Pipeline {
                 }
                 dec_len(&self.len, batch.pending.len());
             }
+            Step::Resend => self.resend(batch, deadline),
             Step::Backoff(delay) => {
                 if deadline.is_some() {
-                    warn!(
-                        "posthog-rs: dropping {} undelivered event(s) for {} on shutdown",
-                        batch.pending.len(),
-                        self.lane.endpoint
-                    );
-                    dec_len(&self.len, batch.pending.len());
+                    // A stripped resend is owed one more attempt, whatever else
+                    // the batch holds.
+                    let (resend, undelivered): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut batch.pending)
+                            .into_iter()
+                            .partition(|event| event.content_removed);
+                    if !undelivered.is_empty() {
+                        warn!(
+                            "posthog-rs: dropping {} undelivered event(s) for {} on shutdown",
+                            undelivered.len(),
+                            self.lane.endpoint
+                        );
+                        dec_len(&self.len, undelivered.len());
+                    }
+                    if !resend.is_empty() {
+                        batch.pending = resend;
+                        self.resend(batch, deadline);
+                    }
                 } else {
                     batch.attempt += 1;
                     batch.next_at = self.clock.now() + delay;
@@ -1535,6 +1582,31 @@ impl Pipeline {
                 }
             }
         }
+    }
+
+    /// Sends the stripped events of `batch` again, on the attempt after the
+    /// one that was answered, unless the shutdown `deadline` has passed.
+    fn resend(&mut self, mut batch: RetryBatch, deadline: Option<Instant>) {
+        if self.past(deadline) {
+            self.drop_at_deadline(&batch);
+            return;
+        }
+        batch.attempt += 1;
+        batch.resends += 1;
+        self.attempt(batch, deadline);
+    }
+
+    fn past(&self, deadline: Option<Instant>) -> bool {
+        deadline.is_some_and(|d| self.clock.now() >= d)
+    }
+
+    fn drop_at_deadline(&self, batch: &RetryBatch) {
+        warn!(
+            "posthog-rs: shutdown timeout reached; dropping {} undelivered event(s) for {}",
+            batch.pending.len(),
+            self.lane.endpoint
+        );
+        dec_len(&self.len, batch.pending.len());
     }
 
     fn earliest_retry(&self) -> Option<Instant> {
@@ -1557,13 +1629,8 @@ impl Pipeline {
         // failure), and any batch still pending once the deadline passes is
         // dropped rather than attempted.
         for batch in std::mem::take(&mut self.retries) {
-            if deadline.is_some_and(|d| self.clock.now() >= d) {
-                warn!(
-                    "posthog-rs: shutdown timeout reached; dropping {} undelivered event(s) for {}",
-                    batch.pending.len(),
-                    self.lane.endpoint
-                );
-                dec_len(&self.len, batch.pending.len());
+            if self.past(deadline) {
+                self.drop_at_deadline(&batch);
             } else {
                 self.attempt(batch, deadline);
             }
@@ -2498,6 +2565,8 @@ mod tests {
             result,
             details: None,
             duplicates_dropped: None,
+            limit: None,
+            size: None,
         };
         let results = HashMap::from([
             (Uuid::now_v7(), mk(EventStatus::Ok)),
@@ -2782,7 +2851,7 @@ mod tests {
             let opts = builder.build().unwrap();
             let event =
                 preprocess_capture_event(event.clone(), &opts.capture_defaults(), &[]).unwrap();
-            measure_event(&build_event_at(&event, Utc::now())).total
+            crate::client::capture::measure_event(&build_event_at(&event, Utc::now())).total
         }
 
         fn worker_thread_name(handle: &TransportHandle) -> Option<String> {
@@ -2799,13 +2868,11 @@ mod tests {
             let ai = LaneConfig::ai();
             assert_eq!(ai.endpoint, Endpoint::CaptureAi);
             assert_eq!(ai.batch_bytes_target, Some(5 * 1024 * 1024));
-            assert_eq!(ai.max_event_bytes, Some(8 * 1024 * 1024));
             assert!(ai.build_on_admit);
             let analytics = LaneConfig::analytics();
             assert_eq!(analytics.endpoint, Endpoint::Capture);
             assert_eq!(analytics.batch_bytes_target, Some(5 * 1024 * 1024));
             assert!(!analytics.build_on_admit);
-            assert_eq!(analytics.max_event_bytes, None);
 
             // Each lane reads its own option; defaults are raw bodies, 10000 and
             // 1000 queue slots.
@@ -3015,7 +3082,6 @@ mod tests {
             let small_size = wire_total(&sized_event("small", 100), &mut builder);
             let lane = LaneConfig {
                 batch_bytes_target: Some(2 * small_size + small_size / 2),
-                max_event_bytes: None,
                 ..plain_ai()
             };
             let handle = spawn(&mut builder, lane);
@@ -3063,14 +3129,11 @@ mod tests {
             let hook_calls = Arc::new(AtomicUsize::new(0));
             let counter = hook_calls.clone();
             let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1024u64);
             builder.on_error(move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
             });
-            let lane = LaneConfig {
-                max_event_bytes: Some(1024),
-                ..plain_ai()
-            };
-            let handle = spawn(&mut builder, lane);
+            let handle = spawn(&mut builder, plain_ai());
             handle.enqueue(sized_event("$ai_generation", 2048));
             handle.flush_blocking();
             mock.assert_calls(0);
@@ -3089,15 +3152,12 @@ mod tests {
             let server = MockServer::start();
             let mock = path_mock(&server, CAPTURE_AI_PATH);
             let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1024u64);
             builder.before_send(|mut event| {
                 event.remove_prop("blob");
                 Some(event)
             });
-            let lane = LaneConfig {
-                max_event_bytes: Some(1024),
-                ..plain_ai()
-            };
-            let handle = spawn(&mut builder, lane);
+            let handle = spawn(&mut builder, plain_ai());
             handle.enqueue(sized_event("$ai_generation", 4096));
             handle.flush_blocking();
             mock.assert_calls(1);
@@ -3105,17 +3165,12 @@ mod tests {
 
             // The hook grows an event past the ceiling: it is dropped.
             let mut builder = options(server.base_url());
+            builder.capture_ai_max_event_bytes(1024u64);
             builder.before_send(|mut event| {
                 event.insert_prop("padding", "y".repeat(4096)).unwrap();
                 Some(event)
             });
-            let handle = spawn(
-                &mut builder,
-                LaneConfig {
-                    max_event_bytes: Some(1024),
-                    ..plain_ai()
-                },
-            );
+            let handle = spawn(&mut builder, plain_ai());
             handle.enqueue(Event::new("$ai_generation", "user-1"));
             handle.flush_blocking();
             mock.assert_calls(1);
@@ -3429,6 +3484,173 @@ mod tests {
             analytics.enqueue(Event::new("late", "user-1"));
             ai.enqueue(Event::new("late", "user-1"));
             assert_eq!(analytics.pending() + ai.pending(), 0);
+        }
+
+        #[test]
+        fn a_buffered_event_is_held_to_a_cap_learned_after_it_was_built() {
+            let server = MockServer::start();
+            let whole = body_mock(&server, CAPTURE_AI_PATH, &["\"$ai_input\""], &[]);
+            let stripped = body_mock(
+                &server,
+                CAPTURE_AI_PATH,
+                &["\"$ai_content_removal_reason\":\"event_too_large\""],
+                &["\"$ai_input\""],
+            );
+            let opts = options(server.base_url()).build().unwrap();
+            let handle = TransportHandle::spawn_lane_with_clock(
+                opts.clone(),
+                plain_ai(),
+                Arc::new(ManualClock::new()),
+            );
+            let mut event = Event::new("$ai_generation", "user-1");
+            event
+                .insert_prop("$ai_input", "x".repeat(3_000_000))
+                .unwrap();
+            handle.enqueue(event);
+            handle.tick();
+            opts.learn_ai_cap(2_000_000);
+            handle.flush_blocking();
+            whole.assert_calls(0);
+            stripped.assert_calls(1);
+            handle.shutdown_blocking();
+        }
+
+        /// Mocks the AI path for bodies that do (`with_input`) or do not carry
+        /// `$ai_input`, calling `on_match` for each request it matches.
+        fn input_mock<'a>(
+            server: &'a MockServer,
+            with_input: bool,
+            on_match: impl Fn() + Send + Sync + 'static,
+            delay: Duration,
+            response: serde_json::Value,
+        ) -> httpmock::Mock<'a> {
+            server.mock(move |when, then| {
+                when.method(POST).path(CAPTURE_AI_PATH).is_true(move |req| {
+                    let body = String::from_utf8_lossy(req.body_ref());
+                    let matched = body.contains("\"$ai_input\"") == with_input;
+                    if matched {
+                        on_match();
+                    }
+                    matched
+                });
+                then.status(200).delay(delay).json_body(response);
+            })
+        }
+
+        /// Spawns the AI lane on `clock` with a 100ms shutdown timeout, queues
+        /// `events` and shuts the lane down. Returns the lane and the count of
+        /// `on_error` calls.
+        fn shut_down_with(
+            builder: &mut ClientOptionsBuilder,
+            clock: ManualClock,
+            events: Vec<Event>,
+        ) -> (TransportHandle, Arc<AtomicUsize>) {
+            let failures = Arc::new(AtomicUsize::new(0));
+            let counter = failures.clone();
+            builder.shutdown_timeout_ms(100u64).on_error(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+            let handle = TransportHandle::spawn_lane_with_clock(
+                builder.build().unwrap(),
+                plain_ai(),
+                Arc::new(clock),
+            );
+            for event in events {
+                handle.enqueue(event);
+            }
+            handle.shutdown_blocking();
+            (handle, failures)
+        }
+
+        fn empty_results() -> serde_json::Value {
+            serde_json::json!({ "results": {} })
+        }
+
+        fn prompt_event(uuid: Uuid) -> Event {
+            let mut event = Event::new("$ai_generation", "user-1");
+            event.set_uuid(uuid);
+            event.insert_prop("$ai_input", "prompt").unwrap();
+            event
+        }
+
+        #[test]
+        fn a_size_resend_is_not_sent_once_the_shutdown_deadline_has_passed() {
+            let (refused, retried) = (Uuid::now_v7(), Uuid::now_v7());
+            let too_big = serde_json::json!({
+                "result": "drop", "details": "ai_event_too_big", "limit": 5_000_000, "size": 6_000_000
+            });
+            // (case, max attempts, verdicts, events): a lone refusal is resent at
+            // once; one next to a retry verdict is resent in place of the backoff.
+            for (case, attempts, verdicts, events) in [
+                (
+                    "resend",
+                    1u32,
+                    serde_json::json!({ refused.to_string(): too_big.clone() }),
+                    vec![prompt_event(refused)],
+                ),
+                (
+                    "backoff",
+                    2,
+                    serde_json::json!({
+                        refused.to_string(): too_big.clone(),
+                        retried.to_string(): { "result": "retry" }
+                    }),
+                    vec![prompt_event(refused), prompt_event(retried)],
+                ),
+            ] {
+                let server = MockServer::start();
+                let clock = ManualClock::new();
+                let advance = clock.clone();
+                let mut builder = options(server.base_url());
+                builder.max_capture_attempts(attempts);
+                let first = input_mock(
+                    &server,
+                    true,
+                    move || advance.advance(Duration::from_millis(200)),
+                    Duration::ZERO,
+                    serde_json::json!({ "results": verdicts }),
+                );
+                let resent = input_mock(&server, false, || {}, Duration::ZERO, empty_results());
+                let (handle, failures) = shut_down_with(&mut builder, clock, events);
+                first.assert_calls(1);
+                resent.assert_calls(0);
+                assert_eq!(failures.load(Ordering::SeqCst), 0, "{case}");
+                assert_eq!(handle.pending(), 0, "{case}");
+            }
+        }
+
+        #[test]
+        fn a_size_resend_that_fails_in_transport_on_shutdown_is_not_sent_again() {
+            let uuid = Uuid::now_v7();
+            let server = MockServer::start();
+            let clock = ManualClock::new();
+            let advance = clock.clone();
+            let mut builder = options(server.base_url());
+            builder.max_capture_attempts(3u32);
+            let first = input_mock(
+                &server,
+                true,
+                || {},
+                Duration::ZERO,
+                serde_json::json!({ "results": { uuid.to_string(): {
+                    "result": "drop", "details": "ai_event_too_big", "limit": 5_000_000
+                } } }),
+            );
+            // Past the 100ms request bound, so the resend fails in transport.
+            // The clock bounds the loop a resend owed again after that failure
+            // would run, so the test fails instead of hanging.
+            let resent = input_mock(
+                &server,
+                false,
+                move || advance.advance(Duration::from_millis(40)),
+                Duration::from_secs(1),
+                empty_results(),
+            );
+            let (handle, failures) = shut_down_with(&mut builder, clock, vec![prompt_event(uuid)]);
+            first.assert_calls(1);
+            resent.assert_calls(1);
+            assert_eq!(failures.load(Ordering::SeqCst), 0);
+            assert_eq!(handle.pending(), 0);
         }
     }
 }
