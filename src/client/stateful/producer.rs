@@ -237,7 +237,10 @@ impl Producer {
             event.apply_minimal_flag_called_allowlist();
         }
         let mut wire = CaptureEvent::from_event_at(&event, now);
-        normalize_custom_properties(&mut wire.properties);
+        normalize_custom_properties(
+            &mut wire.properties,
+            matches!(policy, CapturePolicy::FlagCalled { .. }),
+        );
         Ok(wire)
     }
 
@@ -366,11 +369,20 @@ impl Producer {
 
 // Person/group payloads have their own mutation/type semantics. Wire options and
 // session/window fields have already been lifted out of properties by conversion.
-fn normalize_custom_properties(properties: &mut Value) {
+// The SDK does not add the flag-called payload keys, so any value under those
+// names came from the caller and is sent unchanged, including null.
+fn normalize_custom_properties(properties: &mut Value, flag_called: bool) {
     let Some(properties) = properties.as_object_mut() else {
         return;
     };
-    let reserved = |key: &str| matches!(key, "$set" | "$set_once" | "$group_set" | "$groups");
+    let reserved = |key: &str| {
+        matches!(key, "$set" | "$set_once" | "$group_set" | "$groups")
+            || (flag_called
+                && matches!(
+                    key,
+                    "$feature_flag_payload" | "$feature_flag_bootstrapped_payload"
+                ))
+    };
     properties.retain(|key, value| reserved(key) || !value.is_null());
     let mut pending: Vec<_> = properties
         .iter_mut()

@@ -458,6 +458,36 @@ fn reentrant_reads_and_opt_out_keep_return_and_outer_capture_coherent() {
 }
 
 #[test]
+fn flag_called_event_sends_caller_supplied_payload_properties_unchanged() {
+    let server = MockServer::start();
+    let wire = server.mock(|when, then| {
+        when.path("/i/v1/analytics/events")
+            .body_includes("\"$feature_flag\":\"b\"")
+            .body_includes("\"$feature_flag_payload\":null")
+            .body_includes("\"$feature_flag_bootstrapped_payload\":{\"nested\":null}");
+        then.status(200).json_body(json!({"results":{}}));
+    });
+    let mut c = config(&server);
+    c.before_send(|mut event| {
+        event
+            .insert_prop("$feature_flag_payload", Value::Null)
+            .unwrap();
+        event
+            .insert_prop("$feature_flag_bootstrapped_payload", json!({"nested":null}))
+            .unwrap();
+        Some(event)
+    });
+    let client = Client::init_blocking(c);
+    assert_eq!(
+        client.feature_flag("b").get().and_then(|flag| flag.payload),
+        Some(json!({"nested":null}))
+    );
+    client.flush_blocking();
+    wire.assert_calls(1);
+    client.shutdown_blocking(None);
+}
+
+#[test]
 fn partial_reload_preserves_per_record_metadata_and_ends_bootstrap_globally() {
     let server = MockServer::start();
     accept(&server);
