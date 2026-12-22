@@ -27,14 +27,16 @@ const INPUT_REQUIRED_REQUIRED: [&str; 4] = [
     key::INPUT_REQUESTS,
     key::INPUT_REQUEST_METHODS,
 ];
+const TASK_CREATED_REQUIRED: [&str; 2] = [key::TOOL_NAME, key::DURATION_MS];
 
 /// How a call ended, when it ended without a result to deliver.
 pub(crate) enum CallEnd<'a> {
     /// A round asking the client for more input; the retry completes the call.
     /// It asks for none when it only carries the server's state.
     InputRequired(Option<&'a InputRequests>),
-    /// Nothing to send: a task handle, which is never a successful call, or a
-    /// round passed off as a result.
+    /// A task handle was returned; the task's terminal outcome completes the call.
+    TaskCreated,
+    /// Nothing to send: a round or task passed off as a result.
     Unrecorded,
     /// An error the handler raised.
     Failed(Failure),
@@ -46,8 +48,27 @@ pub(crate) enum CallEnd<'a> {
 /// conversation handle when it is new.
 pub(crate) fn complete_call(
     core: &Core,
+    call: PreparedCall,
+    result: CallToolResult,
+) -> CallToolResult {
+    complete_call_with_task_flag(core, call, result, false)
+}
+
+/// Same as [`complete_call`], marking the emitted `$mcp_tool_call` with
+/// `$mcp_is_task: true` for a task-backed tool call.
+pub(crate) fn complete_task_call(
+    core: &Core,
+    call: PreparedCall,
+    result: CallToolResult,
+) -> CallToolResult {
+    complete_call_with_task_flag(core, call, result, true)
+}
+
+fn complete_call_with_task_flag(
+    core: &Core,
     mut call: PreparedCall,
     result: CallToolResult,
+    is_task: bool,
 ) -> CallToolResult {
     let duration_ms = elapsed_ms(&call);
     call.on_connection.take();
@@ -69,8 +90,21 @@ pub(crate) fn complete_call(
     call.tool_scope.settle(&call.context.session);
     if names_a_tool(&call) {
         core.emit(|| match &failure {
-            Some(failure) => failure_events(core, &call, duration_ms, failure, response.as_ref()),
-            None => vec![tool_call_event(&call, duration_ms, None, response.as_ref())],
+            Some(failure) => failure_events(
+                core,
+                &call,
+                duration_ms,
+                failure,
+                response.as_ref(),
+                is_task,
+            ),
+            None => vec![tool_call_event(
+                &call,
+                duration_ms,
+                None,
+                response.as_ref(),
+                is_task,
+            )],
         });
     }
     delivered
@@ -81,6 +115,14 @@ pub(crate) fn complete_call(
 pub(crate) fn is_round(result: &CallToolResult) -> bool {
     let result_type = result.result_type.as_ref();
     result_type.is_some_and(ResultType::is_input_required)
+}
+
+/// Whether a result is labeled as a task handle (`resultType: "task"`).
+pub(crate) fn is_task_result(result: &CallToolResult) -> bool {
+    result
+        .result_type
+        .as_ref()
+        .is_some_and(|rt| rt.as_str() == ResultType::TASK.as_str())
 }
 
 /// Sends the events of a call that ended without a result.
@@ -96,8 +138,9 @@ pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd<'_>) {
         CallEnd::InputRequired(requests) => {
             vec![input_required_event(core, &call, duration_ms, requests)]
         }
+        CallEnd::TaskCreated => vec![task_created_event(&call, duration_ms)],
         CallEnd::Unrecorded => Vec::new(),
-        CallEnd::Failed(failure) => failure_events(core, &call, duration_ms, &failure, None),
+        CallEnd::Failed(failure) => failure_events(core, &call, duration_ms, &failure, None, false),
         CallEnd::UnknownTool => vec![unknown_tool_event(&call)],
     });
 }
@@ -125,6 +168,7 @@ fn failure_events(
     duration_ms: u64,
     failure: &Failure,
     response: Option<&Value>,
+    is_task: bool,
 ) -> Vec<OutgoingEvent> {
     let withheld;
     let failure = if core.options.capture_error_messages {
@@ -133,7 +177,13 @@ fn failure_events(
         withheld = failure.withhold_message(withheld_message(call));
         &withheld
     };
-    let mut events = vec![tool_call_event(call, duration_ms, Some(failure), response)];
+    let mut events = vec![tool_call_event(
+        call,
+        duration_ms,
+        Some(failure),
+        response,
+        is_task,
+    )];
     if core.options.exception_autocapture && failure.needs_exception() {
         events.push(exception_event(call, failure));
     }
@@ -150,6 +200,7 @@ fn tool_call_event(
     duration_ms: u64,
     failure: Option<&Failure>,
     response: Option<&Value>,
+    is_task: bool,
 ) -> OutgoingEvent {
     let mut event = OutgoingEvent::new(events::TOOL_CALL, &call.context);
     let tool_name = tool_name(call);
@@ -157,6 +208,9 @@ fn tool_call_event(
     event.set(key::TOOL_NAME, tool_name.as_str());
     event.set(key::RESOURCE_NAME, tool_name);
     event.set(key::IS_ERROR, failure.is_some());
+    if is_task {
+        event.set(key::IS_TASK, true);
+    }
     event.set(key::DURATION_MS, duration_ms);
     if let Some(facts) = &call.facts {
         let limited =
@@ -199,6 +253,18 @@ fn input_required_event(
     );
     set_parameters_and_choices(&mut event, call);
     event.bounded(&INPUT_REQUIRED_REQUIRED)
+}
+
+fn task_created_event(call: &PreparedCall, duration_ms: u64) -> OutgoingEvent {
+    let mut event = OutgoingEvent::new(events::TASK_CREATED, &call.context);
+    event.set(key::TOOL_NAME, tool_name(call));
+    event.set(key::DURATION_MS, duration_ms);
+    set_intent_and_model(&mut event, call);
+    event.set_optional(
+        key::PARAMETERS,
+        call.parameters.as_ref().map(captured_parameters),
+    );
+    event.bounded(&TASK_CREATED_REQUIRED)
 }
 
 /// Its name is whatever the agent sent, so it is redacted as free text.

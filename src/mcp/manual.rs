@@ -32,8 +32,8 @@ use serde::Serialize;
 
 use super::analytics::{Core, McpAnalytics};
 use super::call::{
-    complete_call, end_call, is_round, prepare_call, CallEnd, CallRequest, PreparedCall,
-    RequestScope, ToolExistence,
+    complete_call, complete_task_call, end_call, is_round, is_task_result, prepare_call, CallEnd,
+    CallRequest, PreparedCall, RequestScope, ToolExistence,
 };
 use super::capture::{ClientIdentity, Failure, InputChoices, ServerIdentity};
 use super::session::TransportSession;
@@ -308,6 +308,14 @@ impl StartedToolCall {
         let Some(call) = self.call else {
             return result;
         };
+        if is_task_result(&result) {
+            let end = match result.is_error {
+                Some(true) => CallEnd::Failed(Failure::reported(String::new())),
+                _ => CallEnd::Unrecorded,
+            };
+            end_call(&self.core, call, end);
+            return result;
+        }
         if !is_round(&result) {
             return complete_call(&self.core, call, result);
         }
@@ -318,6 +326,23 @@ impl StartedToolCall {
         };
         end_call(&self.core, call, end);
         result
+    }
+
+    /// Sends `$mcp_tool_call` with `$mcp_is_task: true` for a task-backed tool
+    /// call that reached a terminal result.
+    pub fn complete_task(self, result: CallToolResult) -> CallToolResult {
+        let Some(call) = self.call else {
+            return result;
+        };
+        complete_task_call(&self.core, call, result)
+    }
+
+    /// The client received a task handle (`resultType: "task"`). Sends
+    /// `$mcp_task_created` without `taskId`.
+    pub fn task_created(self) {
+        if let Some(call) = self.call {
+            end_call(&self.core, call, CallEnd::TaskCreated);
+        }
     }
 
     pub fn fail(self, error: ToolCallError) {

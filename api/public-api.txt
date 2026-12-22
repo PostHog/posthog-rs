@@ -195,9 +195,11 @@ pub struct posthog::mcp::StartedToolCall
 impl posthog::mcp::StartedToolCall
 pub fn posthog::mcp::StartedToolCall::arguments(&self) -> core::option::Option<&rmcp::model::JsonObject>
 pub fn posthog::mcp::StartedToolCall::complete(self, rmcp::model::CallToolResult) -> rmcp::model::CallToolResult
+pub fn posthog::mcp::StartedToolCall::complete_task(self, rmcp::model::CallToolResult) -> rmcp::model::CallToolResult
 pub fn posthog::mcp::StartedToolCall::fail(self, posthog::mcp::ToolCallError)
 pub fn posthog::mcp::StartedToolCall::input_required(self, &rmcp::model::mrtr::InputRequiredResult)
 pub fn posthog::mcp::StartedToolCall::request_context(&self) -> core::option::Option<posthog::RequestContext>
+pub fn posthog::mcp::StartedToolCall::task_created(self)
 pub struct posthog::mcp::ToolCallError
 impl posthog::mcp::ToolCallError
 pub fn posthog::mcp::ToolCallError::error_type(self, impl core::convert::Into<alloc::string::String>) -> Self

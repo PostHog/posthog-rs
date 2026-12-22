@@ -676,3 +676,46 @@ async fn a_manual_calls_context_gives_custom_events_its_final_session() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_task_handle_emits_task_created_and_complete_task_sets_is_task() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+
+    let created_call = analytics.start_tool_call(
+        ToolCallRequest::new("export_report", arguments(json!({ "format": "csv" })))
+            .tool(ToolRegistration::Registered(search_docs())),
+    );
+    created_call.task_created();
+
+    let created = recorder.only("$mcp_task_created").await;
+    assert_eq!(text_property(&created, "$mcp_tool_name"), "export_report");
+    assert!(created.properties().get("$mcp_resource_name").is_none());
+    assert!(created.properties().get("$mcp_conversation_id").is_none());
+
+    let finished_call = analytics.start_tool_call(
+        ToolCallRequest::new("export_report", arguments(json!({ "format": "csv" })))
+            .tool(ToolRegistration::Registered(search_docs())),
+    );
+    finished_call.complete_task(CallToolResult::success(vec![ContentBlock::text("done")]));
+
+    let tool_call = recorder.only("$mcp_tool_call").await;
+    assert_eq!(
+        tool_call.properties().get("$mcp_is_task"),
+        Some(&json!(true))
+    );
+}
+
+#[tokio::test]
+async fn a_task_result_passed_to_complete_sends_no_tool_call() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+
+    let mut task_result = CallToolResult::default();
+    task_result.result_type = Some(rmcp::model::ResultType::TASK);
+    analytics
+        .start_tool_call(ToolCallRequest::new("export_report", None))
+        .complete(task_result);
+
+    assert!(recorder.events().await.is_empty());
+}

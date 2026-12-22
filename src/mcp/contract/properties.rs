@@ -25,6 +25,7 @@ pub(crate) const INTENT: &str = "$mcp_intent";
 pub(crate) const INTENT_SOURCE: &str = "$mcp_intent_source";
 pub(crate) const INTERFACE: &str = "$mcp_interface";
 pub(crate) const IS_ERROR: &str = "$mcp_is_error";
+pub(crate) const IS_TASK: &str = "$mcp_is_task";
 pub(crate) const LIB: &str = "$lib";
 pub(crate) const LIB_VERSION: &str = "$lib_version";
 pub(crate) const LISTED_TOOL_NAMES: &str = "$mcp_listed_tool_names";

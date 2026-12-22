@@ -14,8 +14,8 @@ use rmcp::{ErrorData as McpError, ServerHandler};
 use super::request::RequestFacts;
 use super::Instrumented;
 use crate::mcp::call::{
-    answer_virtual_call, complete_call, end_call, is_round, prepare_call, CallEnd, CallRequest,
-    PreparedCall, ToolExistence,
+    answer_virtual_call, complete_call, end_call, is_round, is_task_result, prepare_call, CallEnd,
+    CallRequest, PreparedCall, ToolExistence,
 };
 use crate::mcp::capture::{Failure, InputChoices};
 use crate::mcp::tools::catalog::ToolFacts;
@@ -106,12 +106,20 @@ impl<H: ServerHandler> Instrumented<H> {
                 end_call(core, call, end);
                 Ok(CallToolResponse::Complete(result))
             }
+            Ok(CallToolResponse::Complete(result)) if is_task_result(&result) => {
+                end_call(core, call, CallEnd::TaskCreated);
+                Ok(CallToolResponse::Complete(result))
+            }
             Ok(CallToolResponse::Complete(result)) => Ok(CallToolResponse::Complete(
                 complete_call(core, call, result),
             )),
             Ok(CallToolResponse::InputRequired(round)) => {
                 end_call(core, call, input_required_end(&round, modern_protocol));
                 Ok(CallToolResponse::InputRequired(round))
+            }
+            Ok(CallToolResponse::Task(task)) => {
+                end_call(core, call, CallEnd::TaskCreated);
+                Ok(CallToolResponse::Task(task))
             }
             Ok(other) => {
                 end_call(core, call, CallEnd::Unrecorded);
