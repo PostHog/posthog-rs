@@ -2775,7 +2775,14 @@ mod async_tests {
                 .body_includes("\"$feature/alpha\":true")
                 .body_includes("\"$feature/beta\":false")
                 .body_includes("\"$feature/variant-flag\":\"test\"")
-                .body_excludes("$active_feature_flags");
+                .body_excludes("$active_feature_flags")
+                .is_true(|request| {
+                    let Ok(body) = serde_json::from_slice::<Value>(request.body_ref()) else {
+                        return false;
+                    };
+                    matches!(body["batch"].as_array(), Some(batch)
+                        if batch.len() == 1 && batch[0]["event"] == "checkout-started")
+                });
             then.status(200).json_body(json!({"results": {}}));
         });
         let unexpected_capture = capture_path_mock(&server);
