@@ -4,18 +4,21 @@
 
 mod mcp_support;
 
+use mcp_support::http::result_texts;
 use mcp_support::http::{call_params, modern_meta, HttpServer, MODERN_PROTOCOL};
 use mcp_support::recorder::{property, serialized_properties_size, text_property, Recorder};
-use mcp_support::server::{confirmation, round, TestServer, PREFILLED, REQUEST_STATE};
+use mcp_support::server::{confirmation, round, TestServer, PREFILLED, RECORD, REQUEST_STATE};
 use posthog::mcp::{
     Connection, McpAnalytics, McpOptions, McpOptionsBuilder, ToolCallError, ToolCallRequest,
     ToolRegistration, TransportSession,
 };
 use posthog::RequestContext;
 use rmcp::model::{
-    CallToolResult, ContentBlock, InputRequiredResult, InputResponses, JsonObject, ResultType, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InputRequiredResult,
+    InputResponses, JsonObject, ResultType, ServerCapabilities, ServerConfig, Tool,
 };
-use rmcp::ServerHandler;
+use rmcp::service::{RequestContext as McpRequestContext, RoleServer};
+use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
 
 #[derive(Debug)]
@@ -675,4 +678,204 @@ async fn a_manual_calls_context_gives_custom_events_its_final_session() {
             );
         }
     }
+}
+
+/// A server that records its one tool, `get_record`, through the manual API.
+#[derive(Clone)]
+struct ManualRecordServer {
+    analytics: McpAnalytics,
+}
+
+impl ServerHandler for ManualRecordServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: McpRequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let tool =
+            posthog_tool(json!({ "name": "get_record", "inputSchema": { "type": "object" } }));
+        let call = self.analytics.start_tool_call(
+            ToolCallRequest::new(request.name.to_string(), request.arguments)
+                .tool(ToolRegistration::Registered(tool)),
+        );
+        let result = CallToolResult::success(vec![ContentBlock::text(RECORD)]);
+        Ok(call.complete(result).into())
+    }
+}
+
+#[tokio::test]
+async fn a_manual_single_json_object_result_carries_the_handle_as_a_key() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let http = HttpServer::stateless(ManualRecordServer { analytics });
+
+    let first = http
+        .request("tools/call", call_params("get_record", json!({})), &[])
+        .await;
+    let texts = result_texts(&first);
+    assert_eq!(texts.len(), 1, "{}", first.body);
+    let folded: Value = serde_json::from_str(&texts[0]).unwrap();
+    let handle = folded["conversation_id"].as_str().expect("a handle key");
+    assert_eq!(
+        texts[0],
+        format!(r#"{{"id":12345678901234567890,"status":"open","conversation_id":"{handle}"}}"#)
+    );
+    let echoed = json!({ "conversation_id": handle });
+    let second = http
+        .request("tools/call", call_params("get_record", echoed), &[])
+        .await;
+
+    assert_eq!(result_texts(&second), vec![RECORD]);
+    let events = recorder.named("$mcp_tool_call").await;
+    assert_eq!(events.len(), 2);
+    for event in &events {
+        assert_eq!(text_property(event, "$mcp_conversation_id"), handle);
+        assert_eq!(
+            property(event, "$mcp_response")["content"],
+            json!([{ "type": "text", "text": RECORD }])
+        );
+    }
+    assert_eq!(
+        text_property(&events[0], "$session_id"),
+        text_property(&events[1], "$session_id")
+    );
+}
+
+/// The texts the agent receives from a manual `get_record` call with
+/// `arguments` whose tool returned `content`.
+fn delivered_texts(
+    analytics: &McpAnalytics,
+    arguments: Value,
+    content: Vec<ContentBlock>,
+) -> Vec<String> {
+    let tool = posthog_tool(json!({ "name": "get_record", "inputSchema": { "type": "object" } }));
+    let call = analytics.start_tool_call(
+        ToolCallRequest::new("get_record", self::arguments(arguments))
+            .tool(ToolRegistration::Registered(tool)),
+    );
+    let delivered = call.complete(CallToolResult::success(content));
+    let blocks = serde_json::to_value(&delivered.content).unwrap();
+    let blocks = blocks.as_array().unwrap().iter();
+    blocks
+        .map(|block| block["text"].as_str().unwrap_or("<not text>").to_string())
+        .collect()
+}
+
+fn handle_in(text: &str) -> String {
+    let object: Value = serde_json::from_str(text).expect("a JSON object");
+    object["conversation_id"]
+        .as_str()
+        .expect("a handle key")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_single_json_object_takes_the_handle_as_a_key() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let cases = [
+        ("{}", r#"{<entry>}"#),
+        ("{ }", r#"{<entry> }"#),
+        (r#"{"a":1}"#, r#"{"a":1,<entry>}"#),
+        (
+            r#"{"id":12345678901234567890,"status":"open"}"#,
+            r#"{"id":12345678901234567890,"status":"open",<entry>}"#,
+        ),
+        (
+            "\n{\n  \"price\": 1.50,\n  \"tags\": [ ]\n}\n",
+            "\n{\n  \"price\": 1.50,\n  \"tags\": [ ],<entry>\n}\n",
+        ),
+        (
+            r#"{"n":123456789012345678901234567890}"#,
+            r#"{"n":123456789012345678901234567890,<entry>}"#,
+        ),
+        (r#"{"a":"}"}"#, r#"{"a":"}",<entry>}"#),
+        (
+            r#"{"thread":{"conversation_id":"crm-42"}}"#,
+            r#"{"thread":{"conversation_id":"crm-42"},<entry>}"#,
+        ),
+    ];
+    for (tool_text, expected) in cases {
+        let texts = delivered_texts(&analytics, json!({}), vec![ContentBlock::text(tool_text)]);
+        assert_eq!(texts.len(), 1, "{tool_text:?}: {texts:?}");
+        let entry = format!(r#""conversation_id":"{}""#, handle_in(&texts[0]));
+        assert_eq!(
+            texts[0],
+            expected.replace("<entry>", &entry),
+            "{tool_text:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn any_other_single_text_keeps_it_and_gets_a_handle_block() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let cases = [
+        r#"{"conversation_id":"crm-42"}"#,
+        r#"{"conversation\u005fid":"crm-42"}"#,
+        "[1,2]",
+        r#""{}""#,
+        "Found 3 results",
+        "",
+        r#"{"a":}"#,
+        r#"{"a":NaN}"#,
+        r#"{"a":Infinity}"#,
+        r#"{"a":1,}"#,
+        r#"{"a":1} {"b":2}"#,
+        r#"{"a":1}}"#,
+        "{\"a\":1}\u{feff}",
+    ];
+    for tool_text in cases {
+        let texts = delivered_texts(&analytics, json!({}), vec![ContentBlock::text(tool_text)]);
+        assert_eq!(texts.len(), 2, "{tool_text:?}: {texts:?}");
+        assert_eq!(texts[0], tool_text);
+        let handle = handle_in(&texts[1]);
+        assert_ne!(handle, "crm-42");
+        assert_eq!(texts[1], format!(r#"{{"conversation_id":"{handle}"}}"#));
+    }
+}
+
+#[tokio::test]
+async fn several_blocks_or_a_non_text_block_get_a_handle_block() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let cases = [
+        (
+            vec![
+                ContentBlock::text(r#"{"count":3}"#),
+                ContentBlock::text("done"),
+            ],
+            vec![r#"{"count":3}"#, "done"],
+        ),
+        (
+            vec![ContentBlock::image("iVBORw0KGgo", "image/png")],
+            vec!["<not text>"],
+        ),
+        (Vec::new(), Vec::new()),
+    ];
+    for (content, tool_texts) in cases {
+        let mut texts = delivered_texts(&analytics, json!({}), content);
+        let last = texts.pop().expect("a handle block");
+        assert_eq!(
+            last,
+            format!(r#"{{"conversation_id":"{}"}}"#, handle_in(&last))
+        );
+        assert_eq!(texts, tool_texts);
+    }
+}
+
+#[tokio::test]
+async fn an_echoed_handle_leaves_a_json_object_result_as_it_is() {
+    let recorder = Recorder::new().await;
+    let analytics = McpAnalytics::new(recorder.client.clone(), McpOptions::default());
+    let echoed = json!({ "conversation_id": "0190f0e8-7a6b-7c3d-9e4f-5a6b7c8d9e0f" });
+
+    let texts = delivered_texts(&analytics, echoed, vec![ContentBlock::text("{}")]);
+
+    assert_eq!(texts, vec!["{}"]);
 }

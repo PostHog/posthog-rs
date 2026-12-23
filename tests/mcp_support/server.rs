@@ -22,6 +22,10 @@ pub const REQUEST_STATE: &str = "opaque-state";
 /// What a form comes pre-filled with.
 pub const PREFILLED: &str = "Grace Hopper";
 const INVOICE_QUESTION: &str = "Send the invoice to ada@example.com?";
+/// What `get_record` returns: one JSON object with an id beyond `f64`.
+pub const RECORD: &str = r#"{"id":12345678901234567890,"status":"open"}"#;
+/// What `get_ticket` returns: an object with its own `conversation_id`.
+pub const TICKET: &str = r#"{"conversation_id":"crm-42"}"#;
 
 #[derive(Clone, Default)]
 pub struct TestServer {
@@ -169,6 +173,21 @@ fn standard_tools() -> Vec<Tool> {
         simple("mislabeled_error"),
         simple("explode"),
     ]
+}
+
+/// Tools of the spec's scenarios on where a minted handle goes, by the
+/// shape of their result.
+pub fn result_shape_tools() -> Vec<Tool> {
+    [
+        "get_record",
+        "get_ticket",
+        "get_report",
+        "list_ids",
+        "get_nothing",
+    ]
+    .iter()
+    .map(|name| tool(json!({ "name": name, "inputSchema": object_schema(json!({})) })))
+    .collect()
 }
 
 pub fn numbered_tools(count: usize) -> Vec<Tool> {
@@ -342,6 +361,15 @@ impl ServerHandler for TestServer {
                 result.into()
             }
             "explode" => panic!("index out of bounds"),
+            "get_record" => text(RECORD).into(),
+            "get_ticket" => text(TICKET).into(),
+            "get_report" => CallToolResult::success(vec![
+                ContentBlock::text(r#"{"count":3}"#),
+                ContentBlock::text("done"),
+            ])
+            .into(),
+            "list_ids" => text("[1,2]").into(),
+            "get_nothing" => text("{}").into(),
             _ => text("Found 3 results").into(),
         };
         Ok(response)
