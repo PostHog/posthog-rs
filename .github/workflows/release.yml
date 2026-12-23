@@ -39,20 +39,276 @@ jobs:
 
       - name: Check for changesets
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           changeset_count=$(find .sampo/changesets -name '*.md' 2>/dev/null | wc -l)
+          ffi_version=$(grep -m1 '^version = ' crates/posthog-rs-ffi/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          published=$(scripts/ffi-release-published.sh "$ffi_version")
           if [ "$changeset_count" -gt 0 ]; then
             echo "has-changesets=true" >> "$GITHUB_OUTPUT"
             echo "Found $changeset_count changeset(s), ready to release"
+          elif [ "$ffi_version" != "0.0.0" ] && [ "$published" != true ]; then
+            # Lets a manual run finish a bindings release, for example once a
+            # failed run's archives have expired.
+            echo "has-changesets=true" >> "$GITHUB_OUTPUT"
+            echo "posthog-rs-ffi $ffi_version is unpublished, ready to finish it"
           else
             echo "has-changesets=false" >> "$GITHUB_OUTPUT"
             echo "No changesets to release"
           fi
 
-  notify-approval-needed:
-    name: Notify Slack - Approval Needed
+  # Runs every step that needs no secrets before approval: the version bump, the
+  # SDK reference, and the C bindings build. The approved release job then commits
+  # exactly this bump and publishes the archives built here.
+  prepare-release:
+    name: Prepare release
     needs: check-changesets
     if: needs.check-changesets.outputs.has-changesets == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      # `release` bumps versions from changesets. `finish` publishes the
+      # posthog-rs-ffi release already on main.
+      mode: ${{ steps.plan.outputs.mode }}
+      changed: ${{ steps.patch.outputs.changed }}
+      source: ${{ steps.patch.outputs.source }}
+      patch-sha256: ${{ steps.patch.outputs.patch_sha256 }}
+      patch-artifact: release-patch-${{ github.run_attempt }}
+      new_version: ${{ steps.plan.outputs.new_version }}
+      posthog_released: ${{ steps.plan.outputs.posthog_released }}
+      title: ${{ steps.plan.outputs.title }}
+      ffi_version: ${{ steps.ffi.outputs.version }}
+      ffi_ref: ${{ steps.ffi.outputs.ref }}
+      ffi_tree: ${{ steps.ffi.outputs.tree }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          components: cargo
+          toolchain: stable
+
+      - name: Cache Sampo CLI
+        id: cache-sampo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/sampo
+          key: sampo-0.17.4-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Sampo CLI
+        if: steps.cache-sampo.outputs.cache-hit != 'true'
+        run: cargo install sampo --version 0.17.4 --locked
+
+      - name: Plan the release
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ABANDON_FFI_VERSION: ${{ inputs.abandon_ffi_version }}
+        run: |
+          version_of() { grep -m1 '^version = ' "$1" | sed 's/version = "\(.*\)"/\1/'; }
+          # Finish an earlier run's posthog-rs-ffi release first. Its release commit
+          # is on main, but its GitHub Release isn't published, so a step failed after
+          # the commit landed. Recover that version, and leave any changesets that
+          # landed since for the next release. `github.token` can't see draft
+          # releases, which counts them as unpublished, as it should.
+          ffi_version=$(version_of crates/posthog-rs-ffi/Cargo.toml)
+          published=$(scripts/ffi-release-published.sh "$ffi_version")
+          if [ -n "$ABANDON_FFI_VERSION" ] && [ "$ABANDON_FFI_VERSION" != "$ffi_version" ] \
+            && [ "$ffi_version" != "0.0.0" ] && [ "$published" != true ]; then
+            # main already has another unpublished version, so the abandonment was
+            # applied: a rerun of an abandon run whose release commit landed but
+            # whose release didn't finish. Finish that version instead. A typo in
+            # the input lands here too, which is safe: finishing never skips a release.
+            echo "::notice::posthog-rs-ffi $ABANDON_FFI_VERSION is no longer the version on main. Finishing the posthog-rs-ffi $ffi_version release instead."
+            ABANDON_FFI_VERSION=""
+          fi
+          if [ -n "$ABANDON_FFI_VERSION" ]; then
+            # Only the exact unfinished version can be abandoned, so a typo can't
+            # skip recovery of the wrong one.
+            if [ "$ABANDON_FFI_VERSION" != "$ffi_version" ] || [ "$published" = true ] || [ "$ffi_version" = "0.0.0" ]; then
+              echo "::error::posthog-rs-ffi $ABANDON_FFI_VERSION isn't the unpublished version on main ($ffi_version, published: $published)"
+              exit 1
+            fi
+            echo "::warning::Abandoning posthog-rs-ffi $ffi_version. It stays unpublished, and this run releases a new version."
+          elif [ "$ffi_version" != "0.0.0" ] && [ "$published" != true ]; then
+            echo "::notice::Finishing the posthog-rs-ffi $ffi_version release. Changesets on main wait for the next release."
+            echo "mode=finish" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "mode=release" >> "$GITHUB_OUTPUT"
+          if ! find .sampo/changesets -name '*.md' | grep -q .; then
+            echo "::error::No changesets to release"
+            exit 1
+          fi
+          old_version=$(version_of Cargo.toml)
+          old_ffi_version=$ffi_version
+          sampo release
+          # Sampo regenerates Cargo.lock, resolving every dependency to its
+          # latest version, which can need a newer Rust than the MSRV. Keep the
+          # released lock and move only the workspace crates to their new versions.
+          git checkout HEAD -- Cargo.lock
+          cargo update --workspace
+          new_version=$(version_of Cargo.toml)
+          ffi_version=$(version_of crates/posthog-rs-ffi/Cargo.toml)
+          echo "new_version=$new_version" >> "$GITHUB_OUTPUT"
+          # posthog-rs-ffi has its own version and changesets, so a release can
+          # bump either package or both.
+          released=()
+          if [ "$new_version" != "$old_version" ]; then
+            echo "posthog_released=true" >> "$GITHUB_OUTPUT"
+            released+=("posthog-v$new_version")
+          fi
+          if [ -n "$ABANDON_FFI_VERSION" ] && [ "$ffi_version" = "$old_ffi_version" ]; then
+            echo "::error::Abandoning posthog-rs-ffi $ABANDON_FFI_VERSION needs a changeset that releases a new posthog-rs-ffi version"
+            exit 1
+          fi
+          if [ "$ffi_version" != "$old_ffi_version" ]; then
+            echo "ffi_released=true" >> "$GITHUB_OUTPUT"
+            released+=("posthog-rs-ffi-v$ffi_version")
+          fi
+          title=$(printf '%s, ' "${released[@]}")
+          title=${title%, }
+          echo "title=${title:-posthog-v$new_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SDK reference
+        id: reference
+        if: steps.plan.outputs.mode == 'release'
+        # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
+        continue-on-error: true
+        env:
+          # The release patch stages every untracked file, so keep __pycache__ out.
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          rustup toolchain install nightly-2026-11-30 --profile minimal
+          git clone --depth 1 https://github.com/PostHog/sdk-specs "$RUNNER_TEMP/sdk-specs"
+          python3 scripts/generate_markdown.py --sdk-specs "$RUNNER_TEMP/sdk-specs"
+
+      - name: Warn if the SDK reference didn't regenerate
+        if: steps.reference.outcome == 'failure'
+        run: echo "::warning::The SDK reference didn't regenerate. Run generate-references.yml to retry."
+
+      - name: Create release patch
+        id: patch
+        if: steps.plan.outputs.mode == 'release'
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          git add -A
+          git diff --cached --binary > "$RUNNER_TEMP/release/release.patch"
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ ! -s "$RUNNER_TEMP/release/release.patch" ]; then
+            echo "No changes to release"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "patch_sha256=$(sha256sum "$RUNNER_TEMP/release/release.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          {
+            echo '## Release patch'
+            echo
+            echo '```'
+            git diff --cached --stat
+            echo '```'
+            echo
+            echo '```diff'
+            git diff --cached -- '*Cargo.toml' '*CHANGELOG.md'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release patch
+        if: steps.patch.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-patch-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/release.patch
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Pick the posthog-rs-ffi source to build
+        id: ffi
+        if: steps.plan.outputs.mode == 'finish' || steps.patch.outputs.changed == 'true'
+        env:
+          MODE: ${{ steps.plan.outputs.mode }}
+          FFI_RELEASED: ${{ steps.plan.outputs.ffi_released }}
+        run: |
+          version=$(grep -m1 '^version = ' crates/posthog-rs-ffi/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          if [ "$MODE" = finish ]; then
+            # The commit that set this version is the release commit.
+            ref=$(git log -1 --format=%H -G"^version = \"$version\"\$" -- crates/posthog-rs-ffi/Cargo.toml)
+            if [ -z "$ref" ]; then
+              echo "::error::No commit set posthog-rs-ffi to $version"
+              exit 1
+            fi
+            tree=$(git rev-parse "$ref^{tree}")
+          elif [ "$FFI_RELEASED" != true ]; then
+            echo "This release doesn't bump posthog-rs-ffi."
+            exit 0
+          else
+            # Build main with the release patch. The release job checks that the
+            # release commit has this exact tree.
+            ref=$(git rev-parse HEAD)
+            tree=$(git write-tree)
+          fi
+          {
+            echo "version=$version"
+            echo "ref=$ref"
+            echo "tree=$tree"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Send failure event to PostHog
+        if: ${{ failure() }}
+        continue-on-error: true
+        uses: PostHog/posthog-github-action@e2b4660315e1cdf938f7917358f25e47f566535e # v2.0.0
+        with:
+          posthog-token: "${{ secrets.POSTHOG_PROJECT_API_KEY }}"
+          event: "posthog-sdk-github-release-workflow-failure"
+          properties: >-
+            {
+              "commitSha": "${{ github.sha }}",
+              "jobStatus": "${{ job.status }}",
+              "ref": "${{ github.ref }}",
+              "repository": "${{ github.repository }}",
+              "sdk": "posthog-rs",
+              "jobName": "prepare-release",
+              "packageName": "posthog-rs",
+              "packageVersion": "${{ steps.plan.outputs.new_version || 'unknown' }}",
+              "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+              "alertText": ":rotating_light: Failed to prepare the posthog-rs release :rotating_light:",
+              "alertContext": "The version bump step failed before approval."
+            }
+
+  ffi-build:
+    name: Build C bindings
+    needs: prepare-release
+    if: needs.prepare-release.outputs.ffi_version != ''
+    uses: ./.github/workflows/ffi-build.yml
+    with:
+      version: ${{ needs.prepare-release.outputs.ffi_version }}
+      ref: ${{ needs.prepare-release.outputs.ffi_ref }}
+      patch-artifact: ${{ needs.prepare-release.outputs.mode == 'release' && needs.prepare-release.outputs.patch-artifact || '' }}
+      patch-sha256: ${{ needs.prepare-release.outputs.mode == 'release' && needs.prepare-release.outputs.patch-sha256 || '' }}
+      tree: ${{ needs.prepare-release.outputs.ffi_tree }}
+      # The archives must outlast the wait for approval.
+      retention-days: 30
+
+  notify-approval-needed:
+    name: Notify Slack - Approval Needed
+    needs: [prepare-release, ffi-build]
+    # Ask for approval only once there's something to release and every archive is built.
+    if: >-
+      always() && !cancelled() && needs.prepare-release.result == 'success' &&
+      (needs.prepare-release.outputs.changed == 'true' || needs.prepare-release.outputs.mode == 'finish') &&
+      (needs.ffi-build.result == 'success' || needs.ffi-build.result == 'skipped')
     uses: posthog/.github/.github/workflows/notify-approval-needed.yml@5fc4680761e8ac29a61b212756230eba0e276d8c
     with:
       slack_channel_id: ${{ vars.SLACK_APPROVALS_CLIENT_LIBRARIES_CHANNEL_ID }}
@@ -81,20 +337,20 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  # The only job that uses the Release environment, so a release needs one approval.
   release:
     name: Release and publish
-    needs: [check-changesets, notify-approval-needed]
+    needs: [prepare-release, ffi-build, notify-approval-needed]
     runs-on: ubuntu-latest
-    if: always() && needs.check-changesets.outputs.has-changesets == 'true'
+    if: >-
+      always() && !cancelled() && needs.prepare-release.result == 'success' &&
+      (needs.prepare-release.outputs.changed == 'true' || needs.prepare-release.outputs.mode == 'finish') &&
+      (needs.ffi-build.result == 'success' || needs.ffi-build.result == 'skipped')
     environment: "Release"
     permissions:
       contents: read
       actions: write
       id-token: write
-    outputs:
-      ffi_version: ${{ steps.ffi-pending.outputs.version }}
-      ffi_tag: ${{ steps.ffi-release.outputs.tag }}
-      ffi_sha: ${{ steps.ffi-pending.outputs.sha }}
     steps:
       - name: Notify Slack - Approved
         if: needs.notify-approval-needed.outputs.slack_ts != ''
@@ -121,237 +377,173 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - name: Download release patch
+        if: needs.prepare-release.outputs.mode == 'release'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          components: cargo
-          toolchain: stable
+          name: ${{ needs.prepare-release.outputs.patch-artifact }}
+          path: ${{ runner.temp }}/release
 
-      - name: Cache Sampo CLI
-        id: cache-sampo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/sampo
-          key: sampo-0.17.4-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install Sampo CLI
-        if: steps.cache-sampo.outputs.cache-hit != 'true'
-        run: cargo install sampo --version 0.17.4 --locked
-
-      - name: Prepare release with Sampo
-        id: sampo-release
+      - name: Apply the approved release patch
+        id: apply
         env:
-          GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
           GH_TOKEN: ${{ steps.releaser.outputs.token }}
           GH_REPO: ${{ github.repository }}
+          MODE: ${{ needs.prepare-release.outputs.mode }}
+          PATCH_FILE: ${{ runner.temp }}/release/release.patch
+          PATCH_SHA256: ${{ needs.prepare-release.outputs.patch-sha256 }}
+          FFI_VERSION: ${{ needs.prepare-release.outputs.ffi_version }}
+          SOURCE: ${{ needs.prepare-release.outputs.source }}
           ABANDON_FFI_VERSION: ${{ inputs.abandon_ffi_version }}
         run: |
+          # This job holds the release credentials and has the latest main checked
+          # out, which nobody approved, so it runs no scripts from the checkout.
           version_of() { grep -m1 '^version = ' "$1" | sed 's/version = "\(.*\)"/\1/'; }
-          # Finish an earlier run's posthog-rs-ffi release first. Its release commit
-          # is on main, but its GitHub Release isn't published, so a step failed after
-          # the commit landed. Recover that version, and leave any changesets that
-          # landed since for the next release.
-          # Prints true or false. Fails on any lookup error other than "release not
-          # found", so an outage isn't mistaken for an unpublished release.
-          ffi_release_published() {
-            local out
-            if out=$(gh release view "posthog-rs-ffi-v$1" --json isDraft --jq '.isDraft == false' 2>&1); then
-              echo "$out"
-            elif [ "$out" = "release not found" ]; then
-              echo false
-            else
-              echo "::error::Couldn't look up the posthog-rs-ffi-v$1 release: $out" >&2
-              return 1
-            fi
-          }
-          # Checks the committed posthog version is fully released: both crates on
-          # crates.io and a published GitHub Release. Runs that finish or abandon a
-          # bindings release skip the posthog publish steps, so they must not report
-          # success over an unfinished posthog release. Records it for a later step,
-          # which fails the run once the bindings work is done.
-          check_posthog_release() {
-            local rust_version crate status out
-            rust_version=$(version_of Cargo.toml)
-            # The two crates publish one after the other, so check both.
+          posthog_release_published() {
+            local crate status tag out
             for crate in posthog posthog-rs; do
               status=$(curl -s -o /dev/null -w '%{http_code}' -A "posthog-rs-release (github.com/PostHog/posthog-rs)" \
-                "https://crates.io/api/v1/crates/$crate/$rust_version")
+                "https://crates.io/api/v1/crates/$crate/$1")
               if [ "$status" = 404 ]; then
-                echo "rust_unpublished=$rust_version" >> "$GITHUB_OUTPUT"
+                echo false
                 return 0
               elif [ "$status" != 200 ]; then
-                echo "::error::Couldn't check whether $crate $rust_version is on crates.io (HTTP $status)"
+                echo "::error::Couldn't check whether $crate $1 is on crates.io (HTTP $status)" >&2
                 return 1
               fi
             done
-            # The crates can be published while their GitHub Release failed or is a draft.
-            # Releases up to 1.3.0 used the bare version as their tag.
-            for tag in "posthog-v$rust_version" "$rust_version"; do
-              if out=$(gh release view "$tag" --json isDraft --jq .isDraft 2>&1); then
-                if [ "$out" = true ]; then
-                  echo "rust_unpublished=$rust_version" >> "$GITHUB_OUTPUT"
-                fi
+            for tag in "posthog-v$1" "$1"; do
+              if out=$(gh release view "$tag" --json isDraft --jq '.isDraft == false' 2>&1); then
+                echo "$out"
                 return 0
               elif [ "$out" != "release not found" ]; then
-                echo "::error::Couldn't look up the $tag release: $out"
+                echo "::error::Couldn't look up the $tag release: $out" >&2
                 return 1
               fi
             done
-            echo "rust_unpublished=$rust_version" >> "$GITHUB_OUTPUT"
+            echo false
           }
-          ffi_version=$(version_of crates/posthog-rs-ffi/Cargo.toml)
-          published=$(ffi_release_published "$ffi_version")
-          if [ -n "$ABANDON_FFI_VERSION" ] && [ "$ABANDON_FFI_VERSION" != "$ffi_version" ] \
-            && [ "$ffi_version" != "0.0.0" ] && [ "$published" != true ]; then
-            # main already has another unpublished version, so the abandonment was
-            # applied: a rerun of an abandon run whose release commit landed but
-            # whose release didn't finish. Finish that version instead. A typo in
-            # the input lands here too, which is safe: finishing never skips a release.
-            echo "::notice::posthog-rs-ffi $ABANDON_FFI_VERSION is no longer the version on main. Finishing the posthog-rs-ffi $ffi_version release instead."
-            ABANDON_FFI_VERSION=""
-          fi
-          if [ -n "$ABANDON_FFI_VERSION" ]; then
-            # Only the exact unfinished version can be abandoned, so a typo can't
-            # skip recovery of the wrong one.
-            if [ "$ABANDON_FFI_VERSION" != "$ffi_version" ] || [ "$published" = true ] || [ "$ffi_version" = "0.0.0" ]; then
-              echo "::error::posthog-rs-ffi $ABANDON_FFI_VERSION isn't the unpublished version on main ($ffi_version, published: $published)"
-              exit 1
+          # Runs that finish or abandon a bindings release skip the posthog publish
+          # steps, so they must not report success over an unfinished posthog
+          # release. A later step fails the run once the bindings work is done.
+          check_posthog_release() {
+            local version published
+            version=$(version_of Cargo.toml)
+            # Called from `||`, where bash ignores `set -e`, so fail explicitly.
+            published=$(posthog_release_published "$version") || exit 1
+            if [ "$published" != true ]; then
+              echo "rust_unpublished=$version" >> "$GITHUB_OUTPUT"
             fi
-            echo "::warning::Abandoning posthog-rs-ffi $ffi_version. It stays unpublished, and this run releases a new version."
-            # Abandoning the bindings must not hide an unfinished posthog release
-            # from the same failed run.
+          }
+          if [ "$MODE" = finish ]; then
             check_posthog_release
-          elif [ "$ffi_version" != "0.0.0" ] && [ "$published" != true ]; then
-            echo "::notice::Finishing the posthog-rs-ffi $ffi_version release. Changesets on main wait for the next release."
-            echo "rerun=true" >> "$GITHUB_OUTPUT"
-            check_posthog_release
+            echo "commit=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! find .sampo/changesets -name '*.md' | grep -q .; then
-            echo "::error::No changesets to release"
-            exit 1
+          echo "$PATCH_SHA256  $PATCH_FILE" | sha256sum --check --strict
+          [ -z "$ABANDON_FFI_VERSION" ] || check_posthog_release
+          if git apply --index --check "$PATCH_FILE"; then
+            # The patch, its changelog and the C bindings archives were all made
+            # from SOURCE. Committing on top of a newer main would release code
+            # nobody prepared.
+            if [ "$(git rev-parse HEAD)" != "$SOURCE" ]; then
+              echo "::error::main moved from $SOURCE to $(git rev-parse HEAD) while this release waited for approval. Nothing was released. Run the Release workflow on main from the Actions tab to prepare a new release."
+              exit 1
+            fi
+            git apply --index "$PATCH_FILE"
+            echo "commit=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          old_version=$(version_of Cargo.toml)
-          old_ffi_version=$(version_of crates/posthog-rs-ffi/Cargo.toml)
-          sampo release
-          # Sampo regenerates Cargo.lock, resolving every dependency to its
-          # latest version, which can need a newer Rust than the MSRV. Keep the
-          # released lock and move only the workspace crates to their new versions.
-          git checkout HEAD -- Cargo.lock
-          cargo update --workspace
-          new_version=$(version_of Cargo.toml)
-          ffi_version=$(version_of crates/posthog-rs-ffi/Cargo.toml)
-          echo "new_version=$new_version" >> "$GITHUB_OUTPUT"
-          echo "ffi_version=$ffi_version" >> "$GITHUB_OUTPUT"
-          # posthog-rs-ffi has its own version and changesets, so a release can
-          # bump either package or both.
-          released=()
-          if [ "$new_version" != "$old_version" ]; then
-            echo "posthog_released=true" >> "$GITHUB_OUTPUT"
-            released+=("posthog-v$new_version")
+          # A rerun of this job after its release commit landed finds this run's
+          # bindings version on main. Finish it. If it's already published, the
+          # later steps only check its downloads.
+          main_ffi=$(version_of crates/posthog-rs-ffi/Cargo.toml)
+          if [ -n "$FFI_VERSION" ] && [ "$main_ffi" = "$FFI_VERSION" ]; then
+            echo "::notice::main already has this release's commit. Finishing the posthog-rs-ffi $main_ffi release."
+            check_posthog_release
+            echo "commit=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          if [ -n "$ABANDON_FFI_VERSION" ] && [ "$ffi_version" = "$old_ffi_version" ]; then
-            echo "::error::Abandoning posthog-rs-ffi $ABANDON_FFI_VERSION needs a changeset that releases a new posthog-rs-ffi version"
-            exit 1
-          fi
-          if [ "$ffi_version" != "$old_ffi_version" ]; then
-            echo "ffi_released=true" >> "$GITHUB_OUTPUT"
-            released+=("posthog-rs-ffi-v$ffi_version")
-          fi
-          title=$(printf '%s, ' "${released[@]}")
-          title=${title%, }
-          echo "title=${title:-posthog-v$new_version}" >> "$GITHUB_OUTPUT"
-
-      - name: Generate SDK reference
-        id: reference
-        if: steps.sampo-release.outputs.rerun != 'true'
-        # Best-effort: a failure never blocks the release. Run generate-references.yml to retry.
-        continue-on-error: true
-        run: |
-          rustup toolchain install nightly-2026-11-30 --profile minimal
-          git clone --depth 1 https://github.com/PostHog/sdk-specs "$RUNNER_TEMP/sdk-specs"
-          python3 scripts/generate_markdown.py --sdk-specs "$RUNNER_TEMP/sdk-specs"
-          # Stage the pages, so a new page shows in git status as a file, not as an untracked folder.
-          git add references
-
-      - name: Warn if the SDK reference didn't regenerate
-        if: steps.reference.outcome == 'failure'
-        run: echo "::warning::The SDK reference didn't regenerate. Run generate-references.yml to retry."
-
-      - name: Check for changes
-        id: check-changes
-        run: |
-          if git diff --quiet HEAD; then
-            echo "No changes to commit"
-            echo "committed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Changes detected"
-            echo "committed=true" >> "$GITHUB_OUTPUT"
-          fi
+          echo "::error::The release patch no longer applies to main, and main doesn't have this run's posthog-rs-ffi release. If this run's release commit landed but posthog wasn't published, see RELEASING.md under \"a failed crates.io publish isn't retried\". Otherwise use the latest Release run for main."
+          exit 1
 
       - name: Commit release changes
         id: release-commit
-        if: steps.check-changes.outputs.committed == 'true'
+        if: steps.apply.outputs.commit == 'true'
         uses: planetscale/ghcommit-action@a6b150b81dca5dd027baa898604418eec9e11465
         with:
-          commit_message: "chore: Release ${{ steps.sampo-release.outputs.title }} [skip ci]"
+          commit_message: "chore: Release ${{ needs.prepare-release.outputs.title }} [skip ci]"
           repo: ${{ github.repository }}
           branch: main
         env:
           GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
 
-      # ghcommit-action commits via the GitHub API, so the local working
-      # tree still has dirty, staged, and untracked files. Discard them (already committed remotely)
-      # and check out the release commit itself, otherwise cargo publish fails with
-      # "files contain changes not yet committed". Checking out the exact commit,
-      # rather than pulling main, keeps a later push to main out of the release.
+      # ghcommit-action commits via the GitHub API, so the local working tree
+      # still has the staged patch. Check out the release commit itself, after
+      # checking it holds exactly the approved changes. Checking out the exact
+      # commit, rather than pulling main, keeps a later push to main out of the release.
       - name: Sync local repository
         id: sync
-        if: steps.check-changes.outputs.committed == 'true'
+        if: steps.apply.outputs.commit == 'true'
         env:
           RELEASE_SHA: ${{ steps.release-commit.outputs.commit-hash }}
         run: |
+          test -n "$RELEASE_SHA"
+          git fetch --no-tags origin "$RELEASE_SHA"
+          git diff --cached --exit-code "$RELEASE_SHA"
           git reset --hard
           # Untracked files the release commit adds, such as a new CHANGELOG.md, block the checkout.
           git clean -fd
-          git fetch origin "$RELEASE_SHA"
           git checkout --detach "$RELEASE_SHA"
 
+      - name: Install Rust
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          components: cargo
+          toolchain: stable
+
+      # Not restored from the Actions cache: jobs before approval can write it, and
+      # this binary runs with the crates.io token.
+      - name: Install Sampo CLI
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
+        run: cargo install sampo --version 0.17.4 --locked
+
       - name: Publish dry-run
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
         run: scripts/check-compatibility-crate.sh && cargo publish --workspace --dry-run --locked --package posthog --package posthog-rs
 
       - name: Authenticate with crates.io
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates-auth
 
       - name: Configure git identity
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
         run: |
           git config user.name "posthog-rs-releaser[bot]"
           git config user.email "posthog-rs-releaser[bot]@users.noreply.github.com"
 
       - name: Publish with Sampo
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: sampo publish
 
       - name: Create GitHub Release
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
         env:
           GITHUB_TOKEN: ${{ steps.releaser.outputs.token }}
-          NEW_VERSION: ${{ steps.sampo-release.outputs.new_version }}
+          NEW_VERSION: ${{ needs.prepare-release.outputs.new_version }}
         run: |
           CHANGELOG_ENTRY=$(awk -v defText="see CHANGELOG.md" '/^## /{if (flag) exit; flag=1; next} flag; END{if (!flag) print defText}' CHANGELOG.md | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
           # Tag the commit that was just published, not whatever main points to now.
           gh release create "posthog-v$NEW_VERSION" --target "$(git rev-parse HEAD)" --title "posthog-v$NEW_VERSION" --notes "$CHANGELOG_ENTRY"
 
       - name: Dispatch posthog upgrade for posthog
-        if: steps.check-changes.outputs.committed == 'true' && steps.sampo-release.outputs.posthog_released == 'true'
+        if: steps.sync.outcome == 'success' && needs.prepare-release.outputs.posthog_released == 'true'
         env:
-          PACKAGE_VERSION: ${{ steps.sampo-release.outputs.new_version }}
+          PACKAGE_VERSION: ${{ needs.prepare-release.outputs.new_version }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           curl -f -sS -X POST \
@@ -365,33 +557,18 @@ jobs:
                  '{ref: $ref, inputs: {package_name: $package_name, package_version: $package_version}}' \
                )"
 
-      - name: Find an unpublished posthog-rs-ffi release
+      - name: Find the posthog-rs-ffi release commit
         id: ffi-pending
         # Runs even if publishing posthog failed: the release commit is already on main.
-        if: ${{ !cancelled() && (steps.sync.outcome == 'success' || steps.sampo-release.outputs.rerun == 'true') }}
+        if: ${{ !cancelled() && needs.prepare-release.outputs.ffi_version != '' && (steps.sync.outcome == 'success' || steps.apply.outputs.commit == 'false') }}
         env:
-          # The releaser token can see draft releases, which `github.token` can't.
-          GH_TOKEN: ${{ steps.releaser.outputs.token }}
-          GH_REPO: ${{ github.repository }}
+          FFI_VERSION: ${{ needs.prepare-release.outputs.ffi_version }}
+          FFI_TREE: ${{ needs.prepare-release.outputs.ffi_tree }}
         run: |
-          # Prints true or false. Fails on any lookup error other than "release not
-          # found", so an outage isn't mistaken for an unpublished release.
-          ffi_release_published() {
-            local out
-            if out=$(gh release view "posthog-rs-ffi-v$1" --json isDraft --jq '.isDraft == false' 2>&1); then
-              echo "$out"
-            elif [ "$out" = "release not found" ]; then
-              echo false
-            else
-              echo "::error::Couldn't look up the posthog-rs-ffi-v$1 release: $out" >&2
-              return 1
-            fi
-          }
           version=$(grep -m1 '^version = ' crates/posthog-rs-ffi/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-          published=$(ffi_release_published "$version")
-          if [ "$version" = "0.0.0" ] || [ "$published" = true ]; then
-            echo "No posthog-rs-ffi release waiting to be published."
-            exit 0
+          if [ "$version" != "$FFI_VERSION" ]; then
+            echo "::error::main has posthog-rs-ffi $version, but the archives are for $FFI_VERSION"
+            exit 1
           fi
           # The commit that set this version is the release commit, on a normal run
           # (HEAD) and on a rerun after it landed.
@@ -400,22 +577,27 @@ jobs:
             echo "::error::No commit set posthog-rs-ffi to $version"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # The archives were built before approval. Publish them only if they were
+          # built from exactly this commit's files.
+          tree=$(git rev-parse "$sha^{tree}")
+          if [ "$tree" != "$FFI_TREE" ]; then
+            echo "::error::The release commit $sha has tree $tree, but the archives were built from tree $FFI_TREE. posthog-rs-ffi $version stays unpublished. Run the Release workflow on main from the Actions tab to build and publish it."
+            exit 1
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Tag the posthog-rs-ffi release
         id: ffi-release
-        # The GitHub Release is published later, once every platform archive is built.
-        if: ${{ !cancelled() && steps.ffi-pending.outputs.version != '' }}
+        if: ${{ !cancelled() && steps.ffi-pending.outputs.sha != '' }}
         env:
           GH_TOKEN: ${{ steps.releaser.outputs.token }}
           GH_REPO: ${{ github.repository }}
-          FFI_VERSION: ${{ steps.ffi-pending.outputs.version }}
+          FFI_VERSION: ${{ needs.prepare-release.outputs.ffi_version }}
           RELEASE_SHA: ${{ steps.ffi-pending.outputs.sha }}
         run: |
           tag="posthog-rs-ffi-v$FFI_VERSION"
           # `sampo` tags locally only, so create the remote tag here. A rerun that
-          # finds it already there must not build a tag that points anywhere else.
+          # finds it already there must not publish a tag that points anywhere else.
           existing=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '{print $1}' | tail -1)
           if [ -z "$existing" ]; then
             gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$RELEASE_SHA" >/dev/null
@@ -425,10 +607,94 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Fail if the posthog release is unfinished
-        if: ${{ !cancelled() && steps.sampo-release.outputs.rust_unpublished != '' }}
+      - name: Download the C bindings archives
+        if: ${{ !cancelled() && steps.ffi-release.outputs.tag != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: posthog-rs-ffi-*
+          path: ${{ runner.temp }}/ffi-dist
+          merge-multiple: true
+
+      - name: Check every platform is present
+        id: ffi-archives
+        if: ${{ !cancelled() && steps.ffi-release.outputs.tag != '' }}
         env:
-          RUST_VERSION: ${{ steps.sampo-release.outputs.rust_unpublished }}
+          VERSION: ${{ needs.prepare-release.outputs.ffi_version }}
+        working-directory: ${{ runner.temp }}/ffi-dist
+        run: |
+          ls -l
+          missing=0
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            archive="posthog-rs-ffi-$VERSION-$target.tar.gz"
+            [[ "$target" == *windows* ]] && archive="posthog-rs-ffi-$VERSION-$target.zip"
+            if [ ! -f "$archive" ] || [ ! -f "$archive.sha256" ]; then
+              echo "::error::Missing $archive or its checksum"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          sha256sum -c ./*.sha256
+
+      - name: Check this version is still the one to publish
+        id: ffi-current
+        # An old run's "Re-run failed jobs" reuses that run's outputs. After a
+        # later run abandons the version and releases a new one, it must not
+        # publish the abandoned version.
+        if: ${{ !cancelled() && steps.ffi-archives.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare-release.outputs.ffi_version }}
+        run: |
+          current=$(gh api "repos/$GH_REPO/contents/crates/posthog-rs-ffi/Cargo.toml?ref=main" --jq .content \
+            | base64 -d | grep -m1 '^version = ' | sed 's/version = "\(.*\)"/\1/')
+          if [ "$current" != "$VERSION" ]; then
+            echo "::error::main has posthog-rs-ffi $current now, so $VERSION was abandoned or superseded. Not publishing it."
+            exit 1
+          fi
+
+      - name: Publish the C bindings GitHub Release
+        if: ${{ !cancelled() && steps.ffi-current.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.releaser.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.ffi-release.outputs.tag }}
+          RELEASE_SHA: ${{ steps.ffi-pending.outputs.sha }}
+          DIST: ${{ runner.temp }}/ffi-dist
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+              # `gh release create` uploads to a draft first, so an interrupted
+              # run can leave one behind. Finish it.
+              gh release upload "$TAG" "$DIST"/* --clobber
+              gh release edit "$TAG" --draft=false --latest=false
+            else
+              # Never change a published release's downloads. Only check they're
+              # complete and intact. Rebuilt archives aren't byte-for-byte identical
+              # (tar records timestamps), so check the published archives against
+              # their own published checksums, not against this build.
+              published="$RUNNER_TEMP/ffi-published"
+              mkdir -p "$published"
+              gh release download "$TAG" --pattern 'posthog-rs-ffi-*' --dir "$published"
+              for sum in "$DIST"/*.sha256; do
+                name=$(basename "$sum")
+                archive=${name%.sha256}
+                if [ ! -f "$published/$archive" ] || [ ! -f "$published/$name" ]; then
+                  echo "::error::The published release is missing $archive or its checksum"
+                  exit 1
+                fi
+              done
+              (cd "$published" && sha256sum -c ./*.sha256)
+            fi
+            exit 0
+          fi
+          notes=$(git show "$RELEASE_SHA:crates/posthog-rs-ffi/CHANGELOG.md" | awk -v defText="see crates/posthog-rs-ffi/CHANGELOG.md" '/^## /{if (flag) exit; flag=1; next} flag; END{if (!flag) print defText}' | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
+          gh release create "$TAG" "$DIST"/* --verify-tag --title "$TAG" --notes "$notes" --latest=false
+
+      - name: Fail if the posthog release is unfinished
+        if: ${{ !cancelled() && steps.apply.outputs.rust_unpublished != '' }}
+        env:
+          RUST_VERSION: ${{ steps.apply.outputs.rust_unpublished }}
         run: |
           echo "::error::The posthog $RUST_VERSION release is unfinished: posthog or posthog-rs isn't on crates.io, or its GitHub Release is missing, and a rerun doesn't finish it. Publish posthog and posthog-rs by hand from the release commit, as RELEASING.md describes under \"a failed crates.io publish isn't retried\"."
           exit 1
@@ -449,133 +715,17 @@ jobs:
               "sdk": "posthog-rs",
               "jobName": "release",
               "packageName": "posthog-rs",
-              "packageVersion": "${{ steps.sampo-release.outputs.new_version || 'unknown' }}",
+              "packageVersion": "${{ needs.prepare-release.outputs.new_version || 'unknown' }}",
               "actionUrl": "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-              "alertText": ":rotating_light: Failed to release posthog-rs@${{ steps.sampo-release.outputs.new_version }} :rotating_light:",
+              "alertText": ":rotating_light: Failed to release posthog-rs@${{ needs.prepare-release.outputs.new_version }} :rotating_light:",
               "alertContext": "The release workflow failed before completion."
             }
 
-  ffi-build:
-    name: Build C bindings
-    needs: release
-    # The posthog-rs-ffi tag exists once this output is set, even if a later step failed.
-    if: ${{ !cancelled() && needs.release.outputs.ffi_tag != '' }}
-    uses: ./.github/workflows/ffi-build.yml
-    with:
-      version: ${{ needs.release.outputs.ffi_version }}
-      release: true
-      release-commit: ${{ needs.release.outputs.ffi_sha }}
-
-  ffi-publish:
-    name: Publish the C bindings GitHub Release
-    needs: [release, ffi-build]
-    if: ${{ !cancelled() && needs.ffi-build.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download archives
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: posthog-rs-ffi-*
-          path: dist
-          merge-multiple: true
-
-      - name: Check every platform is present
-        env:
-          VERSION: ${{ needs.release.outputs.ffi_version }}
-        working-directory: dist
-        run: |
-          ls -l
-          missing=0
-          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
-            archive="posthog-rs-ffi-$VERSION-$target.tar.gz"
-            [[ "$target" == *windows* ]] && archive="posthog-rs-ffi-$VERSION-$target.zip"
-            if [ ! -f "$archive" ] || [ ! -f "$archive.sha256" ]; then
-              echo "::error::Missing $archive or its checksum"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
-          sha256sum -c ./*.sha256
-
-      - name: Checkout the release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: refs/tags/${{ needs.release.outputs.ffi_tag }}
-          path: source
-          persist-credentials: false
-
-      - name: Check the tag still points to the release commit
-        env:
-          RELEASE_COMMIT: ${{ needs.release.outputs.ffi_sha }}
-          TAG: ${{ needs.release.outputs.ffi_tag }}
-        run: |
-          actual=$(git -C source rev-parse HEAD)
-          if [ -z "$RELEASE_COMMIT" ] || [ "$actual" != "$RELEASE_COMMIT" ]; then
-            echo "::error::Tag $TAG points to $actual, not the release commit $RELEASE_COMMIT"
-            exit 1
-          fi
-
-      - name: Check this version is still the one to publish
-        # An old run's "Re-run failed jobs" reuses that run's outputs. After a
-        # later run abandons the version and releases a new one, it must not
-        # publish the abandoned version.
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.release.outputs.ffi_version }}
-        run: |
-          current=$(gh api "repos/$GH_REPO/contents/crates/posthog-rs-ffi/Cargo.toml?ref=main" --jq .content \
-            | base64 -d | grep -m1 '^version = ' | sed 's/version = "\(.*\)"/\1/')
-          if [ "$current" != "$VERSION" ]; then
-            echo "::error::main has posthog-rs-ffi $current now, so $VERSION was abandoned or superseded. Not publishing it."
-            exit 1
-          fi
-
-      - name: Publish the GitHub Release with its archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.release.outputs.ffi_tag }}
-          VERSION: ${{ needs.release.outputs.ffi_version }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
-              # `gh release create` uploads to a draft first, so an interrupted
-              # run can leave one behind. Finish it.
-              gh release upload "$TAG" dist/* --clobber
-              gh release edit "$TAG" --draft=false --latest=false
-            else
-              # Never change a published release's downloads. Only check they're
-              # complete and intact. Rebuilt archives aren't byte-for-byte identical
-              # (tar records timestamps), so check the published archives against
-              # their own published checksums, not against this build.
-              mkdir published
-              gh release download "$TAG" --pattern 'posthog-rs-ffi-*' --dir published
-              for sum in dist/*.sha256; do
-                name=$(basename "$sum")
-                archive=${name%.sha256}
-                if [ ! -f "published/$archive" ] || [ ! -f "published/$name" ]; then
-                  echo "::error::The published release is missing $archive or its checksum"
-                  exit 1
-                fi
-              done
-              (cd published && sha256sum -c ./*.sha256)
-            fi
-            exit 0
-          fi
-          notes=$(awk -v defText="see crates/posthog-rs-ffi/CHANGELOG.md" '/^## /{if (flag) exit; flag=1; next} flag; END{if (!flag) print defText}' source/crates/posthog-rs-ffi/CHANGELOG.md | sed '/[^[:space:]]/,$!d' | tac | sed '/[^[:space:]]/,$!d' | tac)
-          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes "$notes" --latest=false
-
   notify-released:
     name: Notify Slack - Released
-    needs: [check-changesets, notify-approval-needed, release, ffi-publish]
+    needs: [notify-approval-needed, release]
     runs-on: ubuntu-latest
-    if: >-
-      always() && needs.release.result == 'success' &&
-      (needs.release.outputs.ffi_tag == '' || needs.ffi-publish.result == 'success') &&
-      needs.notify-approval-needed.outputs.slack_ts != ''
+    if: always() && needs.release.result == 'success' && needs.notify-approval-needed.outputs.slack_ts != ''
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
