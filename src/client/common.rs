@@ -23,7 +23,7 @@ use tracing::{debug, error, warn};
 use super::transport::TransportHandle;
 use super::SdkIdentity;
 use crate::constants::{LIB_PROP, LIB_VERSION_PART_PROPS, LIB_VERSION_PROP};
-use crate::event::names_a_library;
+use crate::event::{names_a_library, IDENTIFY_STYLE_EVENTS};
 
 /// Cap on the number of `distinct_id` entries in the `$feature_flag_called`
 /// dedup cache. On overflow the entire map is reset (matches the JS SDK).
@@ -152,6 +152,19 @@ impl FeatureFlagEvaluationsHost for FlagEventHost {
     }
 }
 
+fn apply_super_properties(
+    event: &mut Event,
+    super_properties: &HashMap<String, serde_json::Value>,
+) {
+    let identity_event = IDENTIFY_STYLE_EVENTS.contains(&event.event_name());
+    for (key, value) in super_properties {
+        if identity_event && key == "$process_person_profile" {
+            continue;
+        }
+        event.insert_prop_default(key.clone(), value.clone());
+    }
+}
+
 fn apply_capture_defaults(event: &mut Event, defaults: &CaptureDefaults) {
     event.fill_personless_default();
     if defaults.disable_geoip {
@@ -171,6 +184,8 @@ pub(super) fn preprocess_capture_event(
     event.ensure_uuid();
     // SDK values fill only keys the caller left unset, and go in before the
     // hooks so `before_send` sees them and can change or remove them.
+    // Configured properties fill first so they win over the SDK's own values.
+    apply_super_properties(&mut event, &defaults.super_properties);
     apply_runtime_context(&mut event);
     apply_capture_defaults(&mut event, defaults);
     event.merge_groups_into_properties();
@@ -753,6 +768,7 @@ mod tests {
 
     fn defaults(disable_geoip: bool, is_server: bool) -> CaptureDefaults {
         CaptureDefaults {
+            super_properties: Default::default(),
             disable_geoip,
             is_server,
             identity: SdkIdentity::DEFAULT,

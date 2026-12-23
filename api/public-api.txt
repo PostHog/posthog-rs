@@ -800,6 +800,7 @@ pub fn posthog::ClientOptionsBuilder::retry_initial_backoff_ms(&mut self, u64) -
 pub fn posthog::ClientOptionsBuilder::retry_max_backoff_ms(&mut self, u64) -> &mut Self
 pub fn posthog::ClientOptionsBuilder::secret_key<VALUE: core::convert::Into<alloc::string::String>>(&mut self, VALUE) -> &mut Self
 pub fn posthog::ClientOptionsBuilder::shutdown_timeout_ms(&mut self, u64) -> &mut Self
+pub fn posthog::ClientOptionsBuilder::super_properties(&mut self, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>) -> &mut Self
 impl posthog::ClientOptionsBuilder
 pub fn posthog::ClientOptionsBuilder::before_send<F>(&mut self, F) -> &mut Self where F: core::ops::function::FnMut(posthog::Event) -> core::option::Option<posthog::Event> + core::marker::Send + 'static
 pub fn posthog::ClientOptionsBuilder::build(&self) -> core::result::Result<posthog::ClientOptions, posthog::ClientOptionsBuilderError>

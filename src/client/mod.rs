@@ -338,6 +338,13 @@ pub struct ClientOptions {
     /// Also applies to custom HTTP clients, replacing their request timeout even
     /// when that timeout is shorter. Capture, local-evaluation polling and other
     /// definition loads use `request_timeout_seconds`.
+    /// Properties added to every event this client captures, such as
+    /// `environment`. A property set on the event or by the request context wins
+    /// over a configured one, and a configured one wins over an SDK default.
+    /// `$process_person_profile` is not added to identity events.
+    #[builder(default)]
+    super_properties: std::collections::HashMap<String, serde_json::Value>,
+
     #[builder(default = "3")]
     feature_flags_request_timeout_seconds: u64,
 
@@ -474,6 +481,7 @@ pub(crate) struct CaptureDefaults {
     pub(crate) disable_geoip: bool,
     pub(crate) is_server: bool,
     pub(crate) identity: SdkIdentity,
+    pub(crate) super_properties: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl ClientOptions {
@@ -483,6 +491,7 @@ impl ClientOptions {
             disable_geoip: self.disable_geoip,
             is_server: self.is_server,
             identity: self.sdk_identity.clone(),
+            super_properties: self.super_properties.clone(),
         }
     }
 
