@@ -668,8 +668,7 @@ PostHogStatus posthog_event_set_timestamp_ms(struct PostHogEvent *event, int64_t
 PostHogStatus posthog_event_set_uuid(struct PostHogEvent *event, const char *uuid);
 
 /**
- * Adds `$feature/<key>` and `$active_feature_flags` from a snapshot without
- * another `/flags` request.
+ * Adds `$feature/<key>` from a snapshot without another `/flags` request.
  */
 PostHogStatus posthog_event_set_flags(struct PostHogEvent *event, const struct PostHogFlags *flags);
 

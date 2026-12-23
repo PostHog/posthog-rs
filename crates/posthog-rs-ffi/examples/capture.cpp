@@ -97,8 +97,8 @@ class Event {
     return *this;
   }
 
-  // Adds `$feature/<key>` and `$active_feature_flags` from a snapshot. The
-  // properties stay on this event for every later capture of it.
+  // Adds `$feature/<key>` from a snapshot. The properties stay on this event
+  // for every later capture of it.
   Event &set_flags(const Flags &flags);
 
   PostHogEvent *get() const { return handle_.get(); }

@@ -179,11 +179,6 @@ impl Client {
                 "$feature_flag_bootstrapped_response".into(),
                 serde_json::json!(flag_value_for(&bootstrap.record)),
             );
-            if let Some(payload) = &bootstrap.record.payload {
-                event
-                    .properties
-                    .insert("$feature_flag_bootstrapped_payload".into(), payload.clone());
-            }
         }
         event.properties.insert(
             "$used_bootstrap_value".into(),
@@ -517,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_events_include_cached_flag_defaults_without_overriding_caller() {
+    fn captured_events_include_cached_flag_values_without_overriding_caller() {
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
 
@@ -567,9 +562,18 @@ mod tests {
             client.capture(event),
             CaptureOutcome::Accepted { .. }
         ));
+        let mut caller_event = Capture::new("checkout");
+        caller_event.properties.insert(
+            "$active_feature_flags".into(),
+            serde_json::json!(["custom"]),
+        );
+        assert!(matches!(
+            client.capture(caller_event),
+            CaptureOutcome::Accepted { .. }
+        ));
 
         let events = captured.lock().unwrap();
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         let props = &events[0];
         assert_eq!(
             props.get("$feature/enabled-bool"),
@@ -587,9 +591,14 @@ mod tests {
             props.get("$feature/empty-variant"),
             Some(&serde_json::json!(""))
         );
+        assert!(!props.contains_key("$active_feature_flags"));
         assert_eq!(
-            props.get("$active_feature_flags"),
-            Some(&serde_json::json!(["enabled-bool", "variant-flag"]))
+            events[1].get("$active_feature_flags"),
+            Some(&serde_json::json!(["custom"]))
+        );
+        assert_eq!(
+            events[1].get("$feature/enabled-bool"),
+            Some(&serde_json::json!(true))
         );
         client.shutdown_blocking(None);
     }
