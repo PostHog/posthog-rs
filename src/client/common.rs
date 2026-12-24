@@ -116,15 +116,13 @@ fn flag_event_dedup_cache() -> FlagEventDedupCache {
 /// snapshots from that client share one dedup cache without sharing across
 /// clients.
 pub(super) struct FlagEventHost {
-    defaults: CaptureDefaults,
     transport: Option<Arc<TransportHandle>>,
     dedup_cache: FlagEventDedupCache,
 }
 
 impl FlagEventHost {
-    pub(super) fn new(defaults: CaptureDefaults, transport: Option<Arc<TransportHandle>>) -> Self {
+    pub(super) fn new(transport: Option<Arc<TransportHandle>>) -> Self {
         Self {
-            defaults,
             transport,
             dedup_cache: flag_event_dedup_cache(),
         }
@@ -138,9 +136,7 @@ impl FeatureFlagEvaluationsHost for FlagEventHost {
             return;
         }
 
-        if let (Some(transport), Some(event)) =
-            (&self.transport, flag_called_event(params, &self.defaults))
-        {
+        if let (Some(transport), Some(event)) = (&self.transport, flag_called_event(params)) {
             transport.enqueue(event);
         }
     }
@@ -334,7 +330,7 @@ fn pct(s: &str) -> String {
         .replace(';', "%3B")
 }
 
-fn flag_called_event(params: FlagCalledEventParams, defaults: &CaptureDefaults) -> Option<Event> {
+fn flag_called_event(params: FlagCalledEventParams) -> Option<Event> {
     let mut event = Event::new("$feature_flag_called".to_string(), params.distinct_id);
     if params.minimal {
         // Marks the event so the capture pipeline trims it to the minimal
@@ -349,18 +345,12 @@ fn flag_called_event(params: FlagCalledEventParams, defaults: &CaptureDefaults) 
     for (group_name, group_id) in &params.groups {
         event.add_group(group_name, group_id);
     }
-    // A per-call value is the event's own, so it fills before the context; client
-    // defaults are SDK values, so the context beats them.
+    // A per-call value is the event's own, so it fills before the context. The client
+    // defaults fill later, in `preprocess_capture_event`, under the super properties.
     if let Some(disable_geoip) = params.disable_geoip {
         event.insert_prop_default("$geoip_disable", serde_json::Value::Bool(disable_geoip));
     }
     params.context.apply_to_event(&mut event);
-    if params.disable_geoip.is_none() && defaults.disable_geoip {
-        event.insert_prop_default("$geoip_disable", serde_json::Value::Bool(true));
-    }
-    if defaults.is_server {
-        event.insert_prop_default("$is_server", serde_json::Value::Bool(true));
-    }
     Some(event)
 }
 
@@ -993,6 +983,15 @@ mod tests {
         }
     }
 
+    /// The event as `before_send` would see it, after the client defaults fill.
+    fn processed_flag_called_event(
+        params: FlagCalledEventParams,
+        defaults: &CaptureDefaults,
+    ) -> Event {
+        let event = flag_called_event(params).expect("valid flag-called event");
+        preprocess_capture_event(event, defaults, &[]).expect("no hook drops the event")
+    }
+
     #[test]
     fn dedup_key_canonicalizes_group_order_and_escapes_separators() {
         let first = build_dedup_key(
@@ -1026,15 +1025,14 @@ mod tests {
         properties.insert("$is_server".to_string(), json!(false));
         properties.insert("$geoip_disable".to_string(), json!(false));
 
-        let event = flag_called_event(
+        let event = processed_flag_called_event(
             flag_params(properties, groups(&[("organization", "org-a")]), Some(true)),
             &defaults(true, true),
-        )
-        .expect("valid flag-called event");
+        );
 
         assert_eq!(
-            event.groups().get("organization"),
-            Some(&"org-a".to_string())
+            event.properties().get("$groups"),
+            Some(&json!({"organization": "org-a"}))
         );
         assert_eq!(event.properties().get("$is_server"), Some(&json!(false)));
         assert_eq!(
@@ -1045,11 +1043,10 @@ mod tests {
 
     #[test]
     fn flag_called_event_adds_defaults_when_missing() {
-        let event = flag_called_event(
+        let event = processed_flag_called_event(
             flag_params(HashMap::new(), HashMap::new(), None),
             &defaults(true, true),
-        )
-        .expect("valid flag-called event");
+        );
 
         assert_eq!(event.properties().get("$is_server"), Some(&json!(true)));
         assert_eq!(event.properties().get("$geoip_disable"), Some(&json!(true)));
@@ -1067,8 +1064,8 @@ mod tests {
             (None, false, None),
         ] {
             let mut params = flag_params(HashMap::new(), HashMap::new(), per_call);
-            let event = flag_called_event(params.clone(), &defaults(client_default, true))
-                .expect("valid flag-called event");
+            let event =
+                processed_flag_called_event(params.clone(), &defaults(client_default, true));
             assert_eq!(
                 event.properties().get("$geoip_disable"),
                 expected.as_ref(),
@@ -1077,8 +1074,7 @@ mod tests {
 
             // The per-call value beats a context value; without one the context wins.
             params.context = context.clone();
-            let event = flag_called_event(params, &defaults(client_default, true))
-                .expect("valid flag-called event");
+            let event = processed_flag_called_event(params, &defaults(client_default, true));
             assert_eq!(
                 event.properties().get("$geoip_disable"),
                 Some(&json!(per_call.unwrap_or(true))),
@@ -1089,8 +1085,8 @@ mod tests {
 
     #[test]
     fn flag_event_hosts_keep_dedup_state_separate() {
-        let first = FlagEventHost::new(defaults(false, true), None);
-        let second = FlagEventHost::new(defaults(false, true), None);
+        let first = FlagEventHost::new(None);
+        let second = FlagEventHost::new(None);
         let params = flag_params(HashMap::new(), HashMap::new(), None);
 
         first.capture_flag_called_event_if_needed(params.clone());
@@ -1183,11 +1179,8 @@ mod tests {
 
     #[test]
     fn flag_called_event_leaves_runtime_context_to_capture_path() {
-        let event = flag_called_event(
-            flag_params(HashMap::new(), HashMap::new(), None),
-            &defaults(false, true),
-        )
-        .expect("valid flag-called event");
+        let event = flag_called_event(flag_params(HashMap::new(), HashMap::new(), None))
+            .expect("valid flag-called event");
 
         assert!(!event.properties().contains_key("$os"));
         assert!(!event.properties().contains_key("$os_version"));

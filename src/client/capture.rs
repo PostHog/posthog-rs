@@ -2039,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn super_properties_fill_every_event_and_lose_to_the_event_and_context() {
+    fn super_properties_fill_an_event_and_lose_to_its_own_values() {
         let opts = ClientOptionsBuilder::default()
             .api_key("k".to_string())
             .super_properties(HashMap::from([
