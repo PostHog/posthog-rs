@@ -338,13 +338,14 @@ The SDK sends option values unchanged, and PostHog validates them:
 
 ### Check property precedence
 
-An event's properties and options come from three layers. For the same key, a layer earlier in this list wins, except for `$lib`, `$lib_version`, and its version parts, which follow the rule in [Check SDK identity](#check-sdk-identity):
+An event's properties and options come from four layers. For the same key, a layer earlier in this list wins, except for `$lib`, `$lib_version`, and its version parts, which follow the rule in [Check SDK identity](#check-sdk-identity):
 
 1. Event values: what you set on the event with `insert_prop` and `insert_option`, or on `CaptureExceptionOptions`. For `$feature_flag_called` events, a per-call `disable_geoip` in `EvaluateFlagsOptions` counts as an event value.
 2. Request context: properties and options from `RequestContext`. They fill only the keys the event leaves unset.
-3. SDK values: `$lib`, `$lib_version` and its three version parts, `$os`, `$os_version`, and `$is_server` and `$geoip_disable` from the client settings, plus the `process_person_profile` option that `Event::new_anon` sets to `false`.
+3. Client-wide values: `ClientOptionsBuilder::super_properties` and `super_options` (added after 1.0). They fill only the keys the layers above leave unset, and `process_person_profile` is left off identity events.
+4. SDK values: `$lib`, `$lib_version` and its three version parts, `$os`, `$os_version`, and `$is_server` and `$geoip_disable` from the client settings, plus the `process_person_profile` option that `Event::new_anon` sets to `false`.
 
-`before_send` runs after all three and can change any value. The SDK has no client-wide layer for properties or options.
+`before_send` runs after all four and can change any value.
 
 A property set to `null` counts as set, so the request context doesn't fill it. A `null` option counts as unset.
 

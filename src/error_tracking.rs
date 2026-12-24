@@ -180,6 +180,10 @@ impl ErrorTrackingOptions {
         self.capture_panics
     }
 
+    pub(crate) fn disable_trace_context_provider(&mut self) {
+        self.trace_context_provider = TraceContextProvider::default();
+    }
+
     fn trace_context(&self) -> Option<TraceContext> {
         self.trace_context_provider.provide()
     }

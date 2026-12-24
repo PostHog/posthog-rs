@@ -738,6 +738,7 @@ mod tests {
 
         let defaults = CaptureDefaults {
             super_properties: Default::default(),
+            super_options: Default::default(),
             disable_geoip: true,
             is_server: true,
             identity: crate::client::SdkIdentity::DEFAULT,
@@ -966,6 +967,7 @@ mod tests {
         event.mark_minimal_flag_called();
         let defaults = CaptureDefaults {
             super_properties: Default::default(),
+            super_options: Default::default(),
             disable_geoip: false,
             is_server: false,
             identity: crate::client::SdkIdentity::DEFAULT,
@@ -1043,6 +1045,7 @@ mod tests {
 
         let defaults = CaptureDefaults {
             super_properties: Default::default(),
+            super_options: Default::default(),
             disable_geoip: false,
             is_server: false,
             identity: crate::client::SdkIdentity::DEFAULT,

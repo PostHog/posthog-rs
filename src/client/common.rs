@@ -22,7 +22,10 @@ use tracing::{debug, error, warn};
 
 use super::transport::TransportHandle;
 use super::SdkIdentity;
-use crate::constants::{LIB_PROP, LIB_VERSION_PART_PROPS, LIB_VERSION_PROP};
+use crate::constants::{
+    LIB_PROP, LIB_VERSION_PART_PROPS, LIB_VERSION_PROP, PROCESS_PERSON_PROFILE_OPT,
+    PROCESS_PERSON_PROFILE_PROP,
+};
 use crate::event::{names_a_library, IDENTIFY_STYLE_EVENTS};
 
 /// Cap on the number of `distinct_id` entries in the `$feature_flag_called`
@@ -148,16 +151,22 @@ impl FeatureFlagEvaluationsHost for FlagEventHost {
     }
 }
 
-fn apply_super_properties(
-    event: &mut Event,
-    super_properties: &HashMap<String, serde_json::Value>,
-) {
+/// Fill the configured super properties and options where the event and the
+/// request context left them unset. Person processing settings skip identity
+/// events, which PostHog drops or ignores with person processing off.
+fn apply_super_defaults(event: &mut Event, defaults: &CaptureDefaults) {
     let identity_event = IDENTIFY_STYLE_EVENTS.contains(&event.event_name());
-    for (key, value) in super_properties {
-        if identity_event && key == "$process_person_profile" {
+    for (key, value) in defaults.super_properties.iter() {
+        if identity_event && key == PROCESS_PERSON_PROFILE_PROP {
             continue;
         }
         event.insert_prop_default(key.clone(), value.clone());
+    }
+    for (key, value) in defaults.super_options.iter() {
+        if identity_event && key == PROCESS_PERSON_PROFILE_OPT {
+            continue;
+        }
+        event.insert_option_default(key.clone(), value.clone());
     }
 }
 
@@ -180,8 +189,8 @@ pub(super) fn preprocess_capture_event(
     event.ensure_uuid();
     // SDK values fill only keys the caller left unset, and go in before the
     // hooks so `before_send` sees them and can change or remove them.
-    // Configured properties fill first so they win over the SDK's own values.
-    apply_super_properties(&mut event, &defaults.super_properties);
+    // Configured values fill first so they win over the SDK's own values.
+    apply_super_defaults(&mut event, defaults);
     apply_runtime_context(&mut event);
     apply_capture_defaults(&mut event, defaults);
     event.merge_groups_into_properties();
@@ -759,6 +768,7 @@ mod tests {
     fn defaults(disable_geoip: bool, is_server: bool) -> CaptureDefaults {
         CaptureDefaults {
             super_properties: Default::default(),
+            super_options: Default::default(),
             disable_geoip,
             is_server,
             identity: SdkIdentity::DEFAULT,
