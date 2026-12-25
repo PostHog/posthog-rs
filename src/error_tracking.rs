@@ -253,7 +253,8 @@ impl ErrorTrackingOptionsBuilder {
     /// are caught and cause trace context to be omitted from that exception.
     /// The callback is skipped for an exception that sets a `$trace_id` or
     /// `$span_id` property or an explicit
-    /// [`CaptureExceptionOptions::trace_context`].
+    /// [`CaptureExceptionOptions::trace_context`], and for every exception when
+    /// the client's `super_properties` set either ID.
     pub fn trace_context_provider<F>(&mut self, provider: F) -> &mut Self
     where
         F: Fn() -> Option<TraceContext> + Send + Sync + 'static,

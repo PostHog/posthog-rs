@@ -347,7 +347,7 @@ An event's properties and options come from four layers. For the same key, a lay
 
 `before_send` runs after all four and can change any value.
 
-A property set to `null` counts as set, so the request context doesn't fill it. A `null` option counts as unset.
+A property set to `null` counts as set, so lower layers don't fill it. A `null` option counts as unset.
 
 - **System properties.** The SDK adds `$os`, `$os_version`, `$is_server`, and `$geoip_disable` only when the event doesn't already have the key, and it adds them before `before_send` runs. The hook sees them and can change or remove them, and the SDK doesn't add them again after the hook.
 - **System properties in 0.x.x.** The default 0.x.x path (V0) also added them before the hook. The 0.x.x `capture-v1` path added them while building the request, after the hook, so a hook couldn't see `$os` or remove any of them.
@@ -358,7 +358,7 @@ A property set to `null` counts as set, so the request context doesn't fill it. 
 - **Merged maps.** A `$set`, `$set_once`, `$groups`, or `$group_set` from the request context fills in only the keys the event's own value lacks. For example, a context `$set` of `{"plan": "free", "source": "web"}` and an event `$set` of `{"plan": "pro"}` send `{"plan": "pro", "source": "web"}`. In 0.x.x, the context value was used only when the event had none of that property. A `$set` in the request context sets those person properties on every event it reaches.
 - **Minimized flag events.** For a minimized `$feature_flag_called` event, the SDK trims the properties to its allowlist before `before_send` runs, so a property the hook adds is sent. In 0.x.x the trim ran after the hook and removed it.
 - **Flag events.** `$feature_flag_called` events now take a request context value over the client's `$is_server` and `$geoip_disable` defaults, as other events do. A per-call `disable_geoip` wins over both, and `Some(false)` sends `$geoip_disable: false`. In 0.x.x, `Some(false)` sent nothing, so a request context `$geoip_disable` applied.
-- **The `disable_geoip` default.** `disable_geoip` defaults to `false`, as in 0.x.x and unlike PostHog's other server SDKs, so PostHog adds GeoIP properties based on the IP address of your server. To turn this off, call `.disable_geoip(true)` on `ClientOptionsBuilder`. A `$geoip_disable` you set on the event or in the request context wins over that setting, `false` and `null` included: a `null` property counts as set, so the SDK adds no `true`.
+- **The `disable_geoip` default.** `disable_geoip` defaults to `false`, as in 0.x.x and unlike PostHog's other server SDKs, so PostHog adds GeoIP properties based on the IP address of your server. To turn this off, call `.disable_geoip(true)` on `ClientOptionsBuilder`. A `$geoip_disable` you set on the event, in the request context, or in `super_properties` wins over that setting, `false` and `null` included: a `null` property counts as set, so the SDK adds no `true`.
 
 ### Check request context
 
@@ -386,9 +386,9 @@ Each event's `$lib` and `$lib_version` properties name the library that produced
 
 The SDK also sends `posthog-rs/<version>` in the `posthog-sdk-info` request header. PostHog uses the header only to fill in what an event leaves unset: both properties when `$lib` isn't set, and the version when `$lib` is `posthog-rs` and `$lib_version` isn't set.
 
-You can set them on the event or in the request context. Like any other property, each one comes from the most specific place that sets it, so set both in the same place.
+You can set them on the event, in the request context, or in `super_properties`. Like any other property, each one comes from the most specific place that sets it, so set both in the same place.
 
-The SDK fills these properties after the event and request context values, and before `before_send` runs.
+The SDK fills these properties after the event, request context, and client-wide values, and before `before_send` runs.
 
 A `$lib` counts as set only when it's a non-empty string, so a missing, `null`, empty, or non-string `$lib` isn't set. The same goes for `$lib_version`.
 
@@ -455,7 +455,7 @@ Check any proxy or WAF in front of PostHog before you enable Brotli or Zstandard
 ### Check exceptions
 
 - **Debug images.** `$debug_images` lists only images with a debug ID that a sent stack frame points into. In 0.x.x it could also list an image that only a trimmed frame pointed into.
-- **Trace IDs.** A `$trace_id` or `$span_id` you set in the exception's properties now wins over the trace context provider. Setting either one stops the SDK adding both provider IDs.
+- **Trace IDs.** A `$trace_id` or `$span_id` you set in the exception's properties, or in `super_properties`, now wins over the trace context provider. Setting either one stops the SDK adding both provider IDs.
 - **The `trace_context` option.** `CaptureExceptionOptions::trace_context` still wins over both.
 
 ### Update error handling

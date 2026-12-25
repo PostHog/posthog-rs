@@ -92,7 +92,13 @@ fn sdk_default_overrides(host: String) -> (ClientOptions, Seen) {
 
 #[test]
 fn super_values_win_over_sdk_defaults_on_flag_called_events() {
-    for minimal in [false, true] {
+    for (minimal, disable_geoip) in [
+        (false, None),
+        (true, None),
+        // A per-call value counts as the event's own, so it wins over the super property.
+        (false, Some(true)),
+        (true, Some(true)),
+    ] {
         let server = MockServer::start();
         server.mock(|when, then| {
             when.method(POST).path("/flags/");
@@ -113,18 +119,25 @@ fn super_values_win_over_sdk_defaults_on_flag_called_events() {
         run!({
             let client = wait!(posthog::client(options));
             client.capture(Event::new("ordinary", "user-1"));
-            let flags =
-                wait!(client.evaluate_flags("user-1", EvaluateFlagsOptions::default())).unwrap();
+            let mut flag_options = EvaluateFlagsOptions::default();
+            flag_options.disable_geoip = disable_geoip;
+            let flags = wait!(client.evaluate_flags("user-1", flag_options)).unwrap();
             assert!(flags.is_enabled("plain"));
             wait!(client.flush());
         });
 
         let seen = seen.lock().unwrap();
-        for name in ["ordinary", "$feature_flag_called"] {
+        for (name, geoip_disable) in [
+            ("ordinary", false),
+            ("$feature_flag_called", disable_geoip.unwrap_or(false)),
+        ] {
             let event = &seen[name];
             let props = event.properties();
             assert_eq!(props["$is_server"], false, "{name}, minimal {minimal}");
-            assert_eq!(props["$geoip_disable"], false, "{name}, minimal {minimal}");
+            assert_eq!(
+                props["$geoip_disable"], geoip_disable,
+                "{name}, minimal {minimal}"
+            );
             assert_eq!(event.options()["cookieless_mode"], true, "{name}");
         }
         assert_eq!(seen["ordinary"].properties()["environment"], "production");
@@ -305,12 +318,14 @@ fn sent_without_region(req: &HttpMockRequest) -> bool {
 
 #[test]
 fn before_send_has_the_final_say_and_legacy_super_properties_are_hoisted() {
+    let uuid = uuid::Uuid::from_u128(1);
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
         when.method(POST)
             .path("/i/v1/analytics/events")
             .is_true(sent_without_region);
-        then.status(200).json_body(json!({"results": {}}));
+        then.status(200)
+            .json_body(json!({"results": {uuid.to_string(): {"result": "ok"}}}));
     });
     let options = ClientOptionsBuilder::default()
         .api_key("phc_test".to_string())
@@ -331,7 +346,11 @@ fn before_send_has_the_final_say_and_legacy_super_properties_are_hoisted() {
 
     run!({
         let client = wait!(posthog::client(options));
-        let _ = wait!(client.capture_immediate(Event::new("sent", "user-1")));
+        let mut event = Event::new("sent", "user-1");
+        event.set_uuid(uuid);
+        let summary = wait!(client.capture_immediate(event)).unwrap();
+        assert_eq!(summary.submitted(), 1);
+        assert!(summary.all_persisted());
     });
 
     mock.assert();
@@ -340,13 +359,11 @@ fn before_send_has_the_final_say_and_legacy_super_properties_are_hoisted() {
 #[cfg(feature = "error-tracking")]
 #[test]
 fn super_trace_ids_turn_off_the_trace_context_provider() {
-    for (super_properties, span_id) in [
-        (
-            map([("$trace_id", json!("super")), ("$span_id", json!("span"))]),
-            Some(json!("span")),
-        ),
-        // Never pairs the configured trace ID with the provider's span ID.
-        (map([("$trace_id", json!("super"))]), None),
+    for super_properties in [
+        map([("$trace_id", json!("super")), ("$span_id", json!("span"))]),
+        // Never pairs one configured ID with the provider's other ID.
+        map([("$trace_id", json!("super"))]),
+        map([("$span_id", json!("span"))]),
     ] {
         let (options, seen) = recording(
             ClientOptionsBuilder::default()
@@ -358,19 +375,33 @@ fn super_trace_ids_turn_off_the_trace_context_provider() {
                         .build()
                         .unwrap(),
                 )
-                .super_properties(super_properties),
+                .super_properties(super_properties.clone()),
         );
 
         run!({
             let client = wait!(posthog::client(options));
-            wait!(client.capture_exception(&std::io::Error::other("boom"))).unwrap();
+            let error = std::io::Error::other("boom");
+            wait!(client.capture_exception(&error)).unwrap();
+            wait!(client.flush());
+            {
+                let seen = seen.lock().unwrap();
+                let props = seen["$exception"].properties();
+                for key in ["$trace_id", "$span_id"] {
+                    assert_eq!(props.get(key), super_properties.get(key), "{key}");
+                }
+            }
+
+            // An explicit trace context on the call wins over both.
+            let explicit =
+                posthog::CaptureExceptionOptions::new().trace_context("explicit", "explicit");
+            wait!(client.capture_exception_with(&error, explicit)).unwrap();
             wait!(client.flush());
         });
 
         let seen = seen.lock().unwrap();
         let props = seen["$exception"].properties();
-        assert_eq!(props["$trace_id"], "super");
-        assert_eq!(props.get("$span_id"), span_id.as_ref());
+        assert_eq!(props["$trace_id"], "explicit");
+        assert_eq!(props["$span_id"], "explicit");
     }
 }
 
