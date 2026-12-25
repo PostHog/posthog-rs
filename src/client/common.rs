@@ -22,11 +22,8 @@ use tracing::{debug, error, warn};
 
 use super::transport::TransportHandle;
 use super::SdkIdentity;
-use crate::constants::{
-    LIB_PROP, LIB_VERSION_PART_PROPS, LIB_VERSION_PROP, PROCESS_PERSON_PROFILE_OPT,
-    PROCESS_PERSON_PROFILE_PROP,
-};
-use crate::event::{names_a_library, IDENTIFY_STYLE_EVENTS};
+use crate::constants::{LIB_PROP, LIB_VERSION_PART_PROPS, LIB_VERSION_PROP};
+use crate::event::names_a_library;
 
 /// Cap on the number of `distinct_id` entries in the `$feature_flag_called`
 /// dedup cache. On overflow the entire map is reset (matches the JS SDK).
@@ -152,20 +149,14 @@ impl FeatureFlagEvaluationsHost for FlagEventHost {
 }
 
 /// Fill the configured super properties and options where the event and the
-/// request context left them unset. Person processing settings skip identity
-/// events, which PostHog drops or ignores with person processing off.
+/// request context left them unset. An identify-style event already has its
+/// `process_person_profile` from [`Event::apply_identify_style_person_default`],
+/// unless the SDK generated its distinct ID.
 fn apply_super_defaults(event: &mut Event, defaults: &CaptureDefaults) {
-    let identity_event = IDENTIFY_STYLE_EVENTS.contains(&event.event_name());
     for (key, value) in defaults.super_properties.iter() {
-        if identity_event && key == PROCESS_PERSON_PROFILE_PROP {
-            continue;
-        }
         event.insert_prop_default(key.clone(), value.clone());
     }
     for (key, value) in defaults.super_options.iter() {
-        if identity_event && key == PROCESS_PERSON_PROFILE_OPT {
-            continue;
-        }
         event.insert_option_default(key.clone(), value.clone());
     }
 }

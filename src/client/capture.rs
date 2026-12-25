@@ -2063,26 +2063,4 @@ mod tests {
         assert_eq!(props["region"], "eu");
         assert_eq!(props["$is_server"], false);
     }
-
-    #[test]
-    fn super_properties_keep_person_processing_off_identity_events() {
-        let opts = ClientOptionsBuilder::default()
-            .api_key("k".to_string())
-            .super_properties(HashMap::from([(
-                "$process_person_profile".into(),
-                serde_json::json!(false),
-            )]))
-            .build()
-            .unwrap();
-        let defaults = opts.capture_defaults();
-
-        let identify =
-            preprocess_capture_event(Event::new("$identify", "user-1"), &defaults, &[]).unwrap();
-        let other = preprocess_capture_event(Event::new("test", "user-1"), &defaults, &[]).unwrap();
-
-        assert!(!identify
-            .properties()
-            .contains_key("$process_person_profile"));
-        assert_eq!(other.properties()["$process_person_profile"], false);
-    }
 }

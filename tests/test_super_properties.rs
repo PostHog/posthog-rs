@@ -34,6 +34,15 @@ macro_rules! run {
     }};
 }
 
+const IDENTITY_EVENTS: [&str; 6] = [
+    "$identify",
+    "$create_alias",
+    "$merge_dangerously",
+    "$groupidentify",
+    "$set",
+    "$set_once",
+];
+
 /// The last event `before_send` saw under each event name.
 type Seen = Arc<Mutex<HashMap<String, Event>>>;
 
@@ -138,15 +147,6 @@ fn super_values_reach_every_entry_path() {
             ]))
             .super_options(map([("cookieless_mode", json!(true))])),
     );
-    let identity_events = [
-        "$identify",
-        "$create_alias",
-        "$merge_dangerously",
-        "$groupidentify",
-        "$set",
-        "$set_once",
-    ];
-
     run!({
         let client = wait!(posthog::client(options));
         client.capture(Event::new("ordinary", "user-1"));
@@ -166,13 +166,13 @@ fn super_values_reach_every_entry_path() {
     let mut names = vec!["ordinary", "$ai_generation", "immediate"];
     #[cfg(feature = "error-tracking")]
     names.push("$exception");
-    names.extend(identity_events);
+    names.extend(IDENTITY_EVENTS);
     for name in names {
         let event = &seen[name];
         assert_eq!(event.properties()["environment"], "production", "{name}");
         assert_eq!(event.options()["cookieless_mode"], true, "{name}");
     }
-    for name in identity_events {
+    for name in IDENTITY_EVENTS {
         assert!(
             !seen[name]
                 .properties()
@@ -188,7 +188,35 @@ fn super_values_reach_every_entry_path() {
 }
 
 #[test]
-fn super_person_processing_option_skips_identity_events() {
+fn super_person_processing_option_reaches_only_personless_identity_events() {
+    let (options, seen) = recording(
+        ClientOptionsBuilder::default()
+            .super_options(map([("process_person_profile", json!(false))])),
+    );
+
+    run!({
+        let client = wait!(posthog::client(options));
+        client.capture(Event::new("ordinary", "user-1"));
+        client.alias("anon-1", "user-1");
+        client.group_identify("company", "acme", json!({})).unwrap();
+        for name in ["$identify", "$merge_dangerously", "$set", "$set_once"] {
+            client.capture(Event::new(name, "user-1"));
+        }
+        wait!(client.flush());
+    });
+
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen["ordinary"].options()["process_person_profile"], false);
+        for name in IDENTITY_EVENTS {
+            assert_eq!(
+                seen[name].options()["process_person_profile"],
+                true,
+                "{name}"
+            );
+        }
+    }
+
     let (options, seen) = recording(
         ClientOptionsBuilder::default()
             .super_options(map([("process_person_profile", json!(true))])),
@@ -201,10 +229,11 @@ fn super_person_processing_option_skips_identity_events() {
         wait!(client.flush());
     });
 
+    // The SDK generated both distinct IDs, so the configured option replaces the
+    // personless default on the identity event too.
     let seen = seen.lock().unwrap();
-    // A configured option replaces the personless default on an ordinary event only.
     assert_eq!(seen["anonymous"].options()["process_person_profile"], true);
-    assert_eq!(seen["$set"].options()["process_person_profile"], false);
+    assert_eq!(seen["$set"].options()["process_person_profile"], true);
 }
 
 #[test]

@@ -617,8 +617,10 @@ impl ClientOptionsBuilder {
     /// Properties added to every event this client captures, such as
     /// `environment`. A property set on the event or by the request context wins
     /// over a configured one, and a configured one wins over an SDK default.
-    /// `$process_person_profile` is not added to identity events. A `$trace_id`
-    /// or `$span_id` here turns off the error tracking trace context provider.
+    /// `$process_person_profile` does not apply to an identify-style event, such as
+    /// `$identify` or `$create_alias`, whose distinct ID the SDK did not generate. A
+    /// `$trace_id` or `$span_id` here turns off the error tracking trace context
+    /// provider.
     pub fn super_properties(
         &mut self,
         properties: std::collections::HashMap<String, serde_json::Value>,
@@ -630,7 +632,8 @@ impl ClientOptionsBuilder {
     /// Capture options added to every event this client captures, such as
     /// `cookieless_mode`. They follow the same precedence as
     /// [`super_properties`](Self::super_properties), except that a `null` option
-    /// counts as unset. `process_person_profile` is not added to identity events.
+    /// counts as unset. `process_person_profile` does not apply to an identify-style
+    /// event whose distinct ID the SDK did not generate.
     pub fn super_options(
         &mut self,
         options: std::collections::HashMap<String, serde_json::Value>,

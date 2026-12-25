@@ -342,7 +342,7 @@ An event's properties and options come from four layers. For the same key, a lay
 
 1. Event values: what you set on the event with `insert_prop` and `insert_option`, or on `CaptureExceptionOptions`. For `$feature_flag_called` events, a per-call `disable_geoip` in `EvaluateFlagsOptions` counts as an event value.
 2. Request context: properties and options from `RequestContext`. They fill only the keys the event leaves unset.
-3. Client-wide values: `ClientOptionsBuilder::super_properties` and `super_options` (added after 1.0). They fill only the keys the layers above leave unset, and `process_person_profile` is left off identity events.
+3. Client-wide values: `ClientOptionsBuilder::super_properties` and `super_options` (added after 1.0). They fill only the keys the layers above leave unset, and `process_person_profile` doesn't reach [identify-style events](#check-identify-style-events) whose distinct ID the SDK didn't generate.
 4. SDK values: `$lib`, `$lib_version` and its three version parts, `$os`, `$os_version`, and `$is_server` and `$geoip_disable` from the client settings, plus the `process_person_profile` option that `Event::new_anon` sets to `false`.
 
 `before_send` runs after all four and can change any value.
