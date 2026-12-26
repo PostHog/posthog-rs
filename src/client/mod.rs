@@ -341,6 +341,14 @@ pub struct ClientOptions {
     #[builder(default = "3")]
     feature_flags_request_timeout_seconds: u64,
 
+    /// See [`ClientOptionsBuilder::super_properties`].
+    #[builder(default, setter(custom))]
+    super_properties: Arc<std::collections::HashMap<String, serde_json::Value>>,
+
+    /// See [`ClientOptionsBuilder::super_options`].
+    #[builder(default, setter(custom))]
+    super_options: Arc<std::collections::HashMap<String, serde_json::Value>>,
+
     /// Maximum number of retries after a transient remote `/flags` failure
     /// (transport error or HTTP 502/504). Defaults to `1`. Set to `0` to
     /// disable retries.
@@ -474,6 +482,8 @@ pub(crate) struct CaptureDefaults {
     pub(crate) disable_geoip: bool,
     pub(crate) is_server: bool,
     pub(crate) identity: SdkIdentity,
+    pub(crate) super_properties: Arc<std::collections::HashMap<String, serde_json::Value>>,
+    pub(crate) super_options: Arc<std::collections::HashMap<String, serde_json::Value>>,
 }
 
 impl ClientOptions {
@@ -483,6 +493,8 @@ impl ClientOptions {
             disable_geoip: self.disable_geoip,
             is_server: self.is_server,
             identity: self.sdk_identity.clone(),
+            super_properties: Arc::clone(&self.super_properties),
+            super_options: Arc::clone(&self.super_options),
         }
     }
 
@@ -530,6 +542,14 @@ impl ClientOptions {
                 );
                 self.disabled = true;
             }
+        }
+        // A configured trace or span ID blocks the provider, so an event never
+        // mixes it with the other ID from an active span.
+        #[cfg(feature = "error-tracking")]
+        if self.super_properties.contains_key("$trace_id")
+            || self.super_properties.contains_key("$span_id")
+        {
+            self.error_tracking.disable_trace_context_provider();
         }
         self.host = Some(match self.host {
             Some(host) => {
@@ -591,6 +611,34 @@ impl ClientOptionsBuilder {
             name: name.into(),
             version: version.into(),
         });
+        self
+    }
+
+    /// Properties added to every event this client captures, such as
+    /// `environment`. A property set on the event or by the request context wins
+    /// over a configured one, and a configured one wins over an SDK default.
+    /// `$process_person_profile` does not apply to an identify-style event, such as
+    /// `$identify` or `$create_alias`, whose distinct ID the SDK did not generate. A
+    /// `$trace_id` or `$span_id` here turns off the error tracking trace context
+    /// provider.
+    pub fn super_properties(
+        &mut self,
+        properties: std::collections::HashMap<String, serde_json::Value>,
+    ) -> &mut Self {
+        self.super_properties = Some(Arc::new(properties));
+        self
+    }
+
+    /// Capture options added to every event this client captures, such as
+    /// `cookieless_mode`. They follow the same precedence as
+    /// [`super_properties`](Self::super_properties), except that a `null` option
+    /// counts as unset. `process_person_profile` does not apply to an identify-style
+    /// event whose distinct ID the SDK did not generate.
+    pub fn super_options(
+        &mut self,
+        options: std::collections::HashMap<String, serde_json::Value>,
+    ) -> &mut Self {
+        self.super_options = Some(Arc::new(options));
         self
     }
 
