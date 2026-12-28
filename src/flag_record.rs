@@ -11,7 +11,8 @@
 //! stays internal, as a [`FlagRecord`].
 
 use std::convert::TryFrom;
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
@@ -45,17 +46,15 @@ pub(crate) struct FlagRecord {
 
 /// Logs, once per client, that `/flags` answered without typed values.
 #[derive(Default)]
-pub(crate) struct UntypedFlagsLog(Once);
+pub(crate) struct UntypedFlagsLog(AtomicBool);
 
 impl UntypedFlagsLog {
     pub(crate) fn note(&self, untyped: bool) {
-        if untyped {
-            self.0.call_once(|| {
-                tracing::debug!(
-                    "The /flags response has no typed flag values, so the server may not \
-                     support /flags?v=4. Its flags are read as config version 1."
-                );
-            });
+        if untyped && !self.0.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                "The /flags response has no typed flag values, so the server may not \
+                 support /flags?v=4. Its flags are read as config version 1."
+            );
         }
     }
 }
