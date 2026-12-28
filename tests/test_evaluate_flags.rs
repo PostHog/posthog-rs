@@ -676,7 +676,7 @@ fn start_flaky_flags_server(success_body: String) -> FlakyFlagsServer {
                         continue;
                     }
 
-                    if request.starts_with("POST /flags/?v=2 ") {
+                    if request.starts_with("POST /flags/?v=4 ") {
                         thread_saw_flags_path.store(true, Ordering::SeqCst);
                     }
 
@@ -792,7 +792,7 @@ fn start_status_then_success_flags_server(
                         continue;
                     };
                     let attempt = thread_attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if request.starts_with("POST /flags/?v=2 ") {
+                    if request.starts_with("POST /flags/?v=4 ") {
                         thread_saw_flags_path.store(true, Ordering::SeqCst);
                     }
 
@@ -909,7 +909,7 @@ mod blocking {
     fn evaluate_flags_returns_snapshot_with_one_request() {
         let server = MockServer::start();
         let flags_mock = server.mock(|when, then| {
-            when.method(POST).path("/flags/").query_param("v", "2");
+            when.method(POST).path("/flags/").query_param("v", "4");
             then.status(200).json_body(flags_response_fixture());
         });
         let capture_mock = capture_path_mock(&server);

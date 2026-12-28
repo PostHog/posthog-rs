@@ -166,7 +166,7 @@ fn legacy_envelope_preserves_partial_request_and_reporting_metadata() {
 
 #[test]
 #[allow(deprecated)]
-fn decoder_validates_envelope_and_failed_markers_before_filtering() {
+fn decoder_validates_envelope_before_filtering() {
     for base in [json!({"flags":{}}), json!({"featureFlags":{}})] {
         for (key, bad) in [
             ("errorsWhileComputingFlags", json!("true")),
@@ -182,16 +182,65 @@ fn decoder_validates_envelope_and_failed_markers_before_filtering() {
             ));
         }
     }
-    for failed in [Value::Null, json!("true"), json!(1)] {
-        let response = json!({"flags":{"flag":{"key":"flag","enabled":false,"failed":failed}}});
-        assert!(matches!(
-            decode(&serde_json::to_vec(&response).unwrap()),
-            Err(LoadError::InvalidResponse)
-        ));
-    }
     let failed_only = decode(br#"{"flags":{"failed":{"failed":true}}}"#).unwrap();
     assert!(!failed_only.partial);
     assert!(failed_only.records.is_empty());
+}
+
+#[test]
+fn an_unreadable_record_is_disabled_alone_and_reports_an_invalid_response() {
+    for unreadable in [
+        json!({"key":"broken","enabled":true,"failed":"true"}),
+        json!({"key":"broken","value":[]}),
+        json!({"key":"broken","value":true,"metadata":{"id":"12"}}),
+    ] {
+        let response = json!({"flags":{
+            "broken":unreadable,
+            "healthy":{"key":"healthy","value":"blue"}
+        }});
+        let loaded = decode(&serde_json::to_vec(&response).unwrap()).unwrap();
+        assert!(!loaded.records["broken"].enabled);
+        assert_eq!(loaded.records["healthy"].variant.as_deref(), Some("blue"));
+        assert!(loaded.failed.is_empty());
+        assert!(loaded.invalid_payloads, "the application hears about it");
+    }
+}
+
+#[test]
+fn typed_records_decode_to_the_same_values_as_older_ones() {
+    let metadata = |payload: Value| json!({"id":12,"version":3,"payload":payload});
+    for (typed, older) in [
+        (
+            json!({"value":true,"metadata":metadata(json!("\"text\""))}),
+            json!({"enabled":true,"metadata":metadata(json!("\"text\""))}),
+        ),
+        (
+            json!({"value":null,"metadata":metadata(Value::Null)}),
+            json!({"enabled":false,"metadata":metadata(Value::Null)}),
+        ),
+        (
+            json!({"value":{"a":"1"},"metadata":metadata(Value::Null)}),
+            json!({"enabled":true,"metadata":metadata(json!("{\"a\":\"1\"}"))}),
+        ),
+        (
+            json!({"value":1.5,"metadata":metadata(Value::Null)}),
+            json!({"enabled":true,"metadata":metadata(json!("1.5"))}),
+        ),
+    ] {
+        let load = |record: Value| {
+            let response = json!({"flags":{"flag":record}});
+            decode(&serde_json::to_vec(&response).unwrap()).unwrap()
+        };
+        let (mut typed, mut older) = (load(typed), load(older));
+        assert!(!typed.untyped);
+        assert!(older.untyped);
+        assert!(!typed.invalid_payloads);
+        let mut typed = typed.records.remove("flag").unwrap();
+        let mut older = older.records.remove("flag").unwrap();
+        assert!(typed.record.take().is_some_and(|record| record.typed));
+        assert!(older.record.take().is_some_and(|record| !record.typed));
+        assert_eq!(typed, older);
+    }
 }
 
 #[test]
@@ -283,7 +332,7 @@ fn request_worker_coalesces_while_busy_and_keeps_event_admission_independent() {
     let flags = server.mock(|when, then| {
         when.method(POST)
             .path("/flags/")
-            .query_param("v", "2")
+            .query_param("v", "4")
             .json_body(json!({"distinct_id":"first"}));
         then.status(200)
             .json_body(json!({"featureFlags":{"ready":true}}));
@@ -416,7 +465,7 @@ fn request_wire_is_exact_and_diagnostics_omit_response_bodies() {
     let flags = server.mock(|when, then| {
         when.method(POST)
             .path("/flags/")
-            .query_param("v", "2")
+            .query_param("v", "4")
             .header("content-type", "application/json")
             .json_body(payload.clone());
         then.status(503).body("private server response");
@@ -449,7 +498,7 @@ fn flags_retry_policy_reuses_existing_status_rules_and_same_request_body() {
         let flags = server.mock(|when, then| {
             when.method(POST)
                 .path("/flags/")
-                .query_param("v", "2")
+                .query_param("v", "4")
                 .json_body(payload.clone());
             then.status(status);
         });

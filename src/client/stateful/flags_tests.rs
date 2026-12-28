@@ -68,7 +68,7 @@ impl Server {
                         stream.write_all(body).unwrap();
                         continue;
                     }
-                    assert!(header.starts_with("POST /flags/?v=2 HTTP/1.1\r\n"));
+                    assert!(header.starts_with("POST /flags/?v=4 HTTP/1.1\r\n"));
                     let length: usize = header
                         .lines()
                         .find_map(|line| {
@@ -147,6 +147,7 @@ fn record(payload: Option<Value>) -> EvaluatedFlagRecord {
         locally_evaluated: false,
         has_experiment: None,
         minimal_flag_called_events: false,
+        record: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn loaded(records: HashMap<String, EvaluatedFlagRecord>, partial: bool) -> flags
         partial,
         invalid_payloads: false,
         failed: Default::default(),
+        untyped: false,
     }
 }
 
@@ -567,8 +569,12 @@ fn partial_merge_preserves_record_provenance_through_a_restart() {
         serde_json::from_slice(&serde_json::to_vec(second.as_ref()).unwrap()).unwrap();
     assert_eq!(restored.flag_load.revision, 0);
     let restored = restored.flags.cache.as_ref().unwrap();
-    assert_eq!(restored.flags["a"], cache.flags["a"]);
-    assert_eq!(restored.flags["b"], cache.flags["b"]);
+    for key in ["a", "b"] {
+        let mut cached = cache.flags[key].clone();
+        // The internal `/flags` record isn't stored.
+        assert!(cached.record.record.take().is_some());
+        assert_eq!(restored.flags[key], cached);
+    }
     client.reload_feature_flags();
     server.request();
     server.respond();

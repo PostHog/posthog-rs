@@ -33,7 +33,7 @@ impl Endpoint {
         match self {
             Endpoint::Capture => CAPTURE_PATH,
             Endpoint::CaptureAi => CAPTURE_AI_PATH,
-            Endpoint::Flags => "/flags/?v=2",
+            Endpoint::Flags => "/flags/?v=4",
             Endpoint::LocalEvaluation => "/flags/definitions/?send_cohorts",
         }
     }
@@ -195,7 +195,7 @@ mod tests {
 
         assert_eq!(
             manager.build_url(Endpoint::Flags),
-            format!("{}/flags/?v=2", US_INGESTION_ENDPOINT)
+            format!("{}/flags/?v=4", US_INGESTION_ENDPOINT)
         );
     }
 

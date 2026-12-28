@@ -57,7 +57,7 @@ fn reload(
     let mut response = server.mock(|when, then| {
         when.method(POST)
             .path("/flags/")
-            .query_param("v", "2")
+            .query_param("v", "4")
             .json_body(json!({
                 "api_key":"phc_test", "distinct_id":id,
                 "$anon_distinct_id":"device", "$device_id":"device", "geoip_disable":false,
@@ -81,7 +81,7 @@ fn reset_flags_use_stable_device_and_rotated_anonymous_identity() {
     let response = server.mock(|when, then| {
         when.method(POST)
             .path("/flags/")
-            .query_param("v", "2")
+            .query_param("v", "4")
             .json_body(json!({
                 "api_key":"phc_test", "distinct_id":anonymous,
                 "$anon_distinct_id":anonymous, "$device_id":"device", "geoip_disable":false,

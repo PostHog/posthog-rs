@@ -31,6 +31,7 @@ fn with_cache(payload: Option<Value>) -> Snapshot {
                     locally_evaluated: false,
                     has_experiment: Some(false),
                     minimal_flag_called_events: true,
+                    record: None,
                 },
                 request_id: Some("first-request".into()),
                 evaluated_at: Some(123),
@@ -394,6 +395,7 @@ fn large_flag_sets_persist_each_context_once() {
                     locally_evaluated: false,
                     has_experiment: None,
                     minimal_flag_called_events: false,
+                    record: None,
                 },
             )
         })
@@ -408,6 +410,7 @@ fn large_flag_sets_persist_each_context_once() {
             partial: false,
             invalid_payloads: false,
             failed: Default::default(),
+            untyped: false,
         },
     )));
     let bytes = encode_snapshot(&snapshot).unwrap();
@@ -450,6 +453,7 @@ fn flags_from_one_response_share_request_id_in_memory_and_after_restore() {
                     locally_evaluated: false,
                     has_experiment: None,
                     minimal_flag_called_events: false,
+                    record: None,
                 },
             )
         })
@@ -464,6 +468,7 @@ fn flags_from_one_response_share_request_id_in_memory_and_after_restore() {
             partial: false,
             invalid_payloads: false,
             failed: Default::default(),
+            untyped: false,
         },
     )));
     let in_memory = snapshot.flags.cache.as_ref().unwrap();

@@ -349,17 +349,26 @@ fn flag_called_event(params: FlagCalledEventParams, defaults: &CaptureDefaults) 
     Some(event)
 }
 
-/// Normalised view of a `/flags?v=2` response surfacing the per-flag detail
+/// Normalised view of a detailed `/flags` response surfacing the per-flag detail
 /// shape needed by the snapshot path.
 pub(super) struct DetailedFlagsResponse {
     pub(super) flags: HashMap<String, FlagDetail>,
     pub(super) request_id: Option<String>,
     pub(super) errors_while_computing_flags: bool,
     pub(super) quota_limited: bool,
-    /// The `minimalFlagCalledEvents` gate as reported by this `/flags?v=2`
+    /// The `minimalFlagCalledEvents` gate as reported by this `/flags`
     /// response. Pinned here so it travels with the flags it evaluated, rather
     /// than being re-read from shared state when an event is later captured.
     pub(super) minimal_flag_called_events: bool,
+}
+
+impl DetailedFlagsResponse {
+    /// Whether a flag came without the typed value `/flags?v=4` sends.
+    pub(super) fn untyped(&self) -> bool {
+        self.flags
+            .values()
+            .any(|flag| !flag.record.as_ref().is_some_and(|record| record.typed))
+    }
 }
 
 pub(super) fn extract_flag_details(response: FeatureFlagsResponse) -> DetailedFlagsResponse {
@@ -403,6 +412,7 @@ pub(super) fn extract_flag_details(response: FeatureFlagsResponse) -> DetailedFl
                             payload: Some(payload),
                             has_experiment: None,
                         }),
+                        record: None,
                     },
                 );
             }
@@ -680,6 +690,7 @@ fn local_record(
         locally_evaluated: true,
         has_experiment,
         minimal_flag_called_events,
+        record: None,
     }
 }
 
@@ -692,8 +703,14 @@ pub(super) fn remote_record_from_detail(
         .reason
         .and_then(|r| r.description.or(Some(r.code)))
         .filter(|s| !s.is_empty());
-    let id = metadata.as_ref().map(|m| m.id);
-    let version = metadata.as_ref().map(|m| m.version);
+    // The public metadata reads an absent ID or version as 0; the record doesn't.
+    let (id, version) = match &detail.record {
+        Some(record) => (record.id, record.version),
+        None => (
+            metadata.as_ref().map(|m| m.id),
+            metadata.as_ref().map(|m| m.version),
+        ),
+    };
     let has_experiment = metadata.as_ref().and_then(|m| m.has_experiment);
     let payload = metadata.and_then(|m| m.payload).map(normalize_payload);
     EvaluatedFlagRecord {
@@ -706,10 +723,11 @@ pub(super) fn remote_record_from_detail(
         locally_evaluated: false,
         has_experiment,
         minimal_flag_called_events,
+        record: detail.record,
     }
 }
 
-/// `metadata.payload` from `/flags?v=2` is sometimes a JSON-encoded string
+/// `metadata.payload` from `/flags` is sometimes a JSON-encoded string
 /// (e.g. `"{\"color\":\"blue\"}"`) rather than already-parsed JSON. Try to
 /// parse a `String` payload as JSON and fall back to the raw string on
 /// failure so users can branch on a uniform [`serde_json::Value`].
@@ -810,6 +828,7 @@ mod tests {
                 payload: Some(json!({"source": "remote"})),
                 has_experiment: Some(true),
             }),
+            record: None,
         }
     }
 

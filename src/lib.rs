@@ -145,6 +145,7 @@ mod error_tracking;
 mod event;
 mod feature_flag_evaluations;
 mod feature_flags;
+mod flag_record;
 mod global;
 mod http_gzip;
 #[cfg(feature = "laravel")]

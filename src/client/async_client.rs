@@ -22,6 +22,7 @@ use crate::feature_flag_evaluations::{
     EvaluateFlagsOptions, FeatureFlagEvaluations, FeatureFlagEvaluationsHost,
 };
 use crate::feature_flags::{match_feature_flag, FeatureFlag, FeatureFlagsResponse, FlagValue};
+use crate::flag_record::UntypedFlagsLog;
 use crate::http_gzip::nonblocking as http_gzip;
 use crate::local_evaluation::{AsyncFlagPoller, FlagCache, LocalEvaluationConfig, LocalEvaluator};
 use crate::{Error, Event};
@@ -46,6 +47,7 @@ pub struct Client {
     local_evaluator: Option<LocalEvaluator>,
     flag_poller: Option<AsyncFlagPoller>,
     flag_event_host: OnceLock<Arc<dyn FeatureFlagEvaluationsHost>>,
+    untyped_flags_log: UntypedFlagsLog,
     /// Background analytics event transport. `None` for disabled clients.
     transport: Option<Arc<TransportHandle>>,
     /// Background AI event transport, spawned on the first `capture_ai*` call
@@ -180,6 +182,7 @@ pub async fn client<C: Into<ClientOptions>>(options: C) -> Client {
         local_evaluator,
         flag_poller,
         flag_event_host: OnceLock::new(),
+        untyped_flags_log: UntypedFlagsLog::default(),
         transport,
         ai_transport: OnceLock::new(),
         email_tracker: EmailTracker::default(),
@@ -1471,7 +1474,9 @@ impl Client {
                 return Err(err);
             }
         };
-        Ok(extract_flag_details(parsed))
+        let details = extract_flag_details(parsed);
+        self.untyped_flags_log.note(details.untyped());
+        Ok(details)
     }
 }
 
@@ -1747,6 +1752,7 @@ mod minimal_gate_tests {
             local_evaluator: Some(LocalEvaluator::new(cache)),
             flag_poller: None,
             flag_event_host: OnceLock::new(),
+            untyped_flags_log: UntypedFlagsLog::default(),
             transport: None,
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
@@ -1832,6 +1838,7 @@ mod local_payload_tests {
             local_evaluator: Some(LocalEvaluator::new(cache)),
             flag_poller: None,
             flag_event_host: OnceLock::new(),
+            untyped_flags_log: UntypedFlagsLog::default(),
             transport: None,
             ai_transport: OnceLock::new(),
             email_tracker: EmailTracker::default(),
