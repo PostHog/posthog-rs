@@ -142,7 +142,9 @@ impl FeatureStore for PostHogFeatureStore {
                 continue;
             };
             for feature in features {
-                if let Some(value) = flags.get_flag(feature) {
+                let value = flags.get_flag(feature);
+                // Without a readable value, the `#[flag]` function decides.
+                if let Some(value) = value.filter(|_| !flags.is_unreadable(feature)) {
                     values.insert(((*feature).to_string(), scope.clone()), to_json(&value));
                 }
             }

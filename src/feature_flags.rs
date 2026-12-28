@@ -1067,8 +1067,18 @@ where
     let flags = HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
     Ok(flags
         .into_iter()
-        .filter_map(|(key, raw)| Some((key.clone(), read_flag_detail(key, raw)?)))
+        .filter_map(|(key, raw)| {
+            let detail = read_flag_detail(&key, raw)?;
+            Some((key, detail))
+        })
         .collect())
+}
+
+impl FlagDetail {
+    /// The known field with the wrong JSON type that made the record unreadable.
+    pub(crate) fn unreadable_field(&self) -> Option<&'static str> {
+        self.record.as_ref()?.unreadable_field
+    }
 }
 
 impl FeatureFlagsResponse {

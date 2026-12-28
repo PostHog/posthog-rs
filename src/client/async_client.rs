@@ -1475,7 +1475,13 @@ impl Client {
             }
         };
         let details = extract_flag_details(parsed);
-        self.untyped_flags_log.note(details.untyped());
+        details.report_problems(
+            &self.untyped_flags_log,
+            &self.options.on_error,
+            &flags_endpoint,
+            distinct_id,
+            status,
+        );
         Ok(details)
     }
 }

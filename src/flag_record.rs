@@ -44,6 +44,13 @@ pub(crate) struct FlagRecord {
     pub(crate) forced_variant: Option<bool>,
 }
 
+impl FlagRecord {
+    /// Whether a flag came without the typed value `/flags?v=4` sends.
+    pub(crate) fn is_untyped(record: Option<&Arc<Self>>) -> bool {
+        !record.is_some_and(|record| record.typed)
+    }
+}
+
 /// Logs, once per client, that `/flags` answered without typed values.
 #[derive(Default)]
 pub(crate) struct UntypedFlagsLog(AtomicBool);
@@ -62,30 +69,35 @@ impl UntypedFlagsLog {
 /// The path of a known field with the wrong JSON type.
 type Unreadable = &'static str;
 
+/// Whether the server marked the record `failed`, so it has no value.
+pub(crate) fn is_failed(raw: &Value) -> bool {
+    raw.get("failed") == Some(&Value::Bool(true))
+}
+
 /// Reads the record stored under `key`, which is always the flag key.
 ///
 /// Returns `None` for a record the server marked `failed`: it has no value,
 /// whatever it carries. A known field with the wrong JSON type makes only this
 /// record unreadable, and it then reads as disabled.
-pub(crate) fn read_flag_detail(key: String, raw: Value) -> Option<FlagDetail> {
+pub(crate) fn read_flag_detail(key: &str, raw: Value) -> Option<FlagDetail> {
+    if is_failed(&raw) {
+        return None;
+    }
     let Value::Object(mut raw) = raw else {
         // This says nothing about the server's version.
         return Some(unreadable(key, true, "record"));
     };
-    if raw.get("failed") == Some(&Value::Bool(true)) {
-        return None;
-    }
     let typed = raw.contains_key("value");
-    Some(read_record(&key, typed, &mut raw).unwrap_or_else(|field| {
+    Some(read_record(key, typed, &mut raw).unwrap_or_else(|field| {
         // The value may be sensitive, so only the field is logged.
         tracing::debug!(flag = %key, field, "Unreadable flag record in the /flags response");
         unreadable(key, typed, field)
     }))
 }
 
-fn unreadable(key: String, typed: bool, field: Unreadable) -> FlagDetail {
+fn unreadable(key: &str, typed: bool, field: Unreadable) -> FlagDetail {
     FlagDetail {
-        key,
+        key: key.to_owned(),
         enabled: false,
         variant: None,
         reason: None,
@@ -104,11 +116,9 @@ fn read_record(
     raw: &mut Map<String, Value>,
 ) -> Result<FlagDetail, Unreadable> {
     // A `key` that differs from the map key is ignored, but must be a string.
-    string(raw, "key", "key")?;
-    boolean(raw, "failed", "failed")?;
-    let reason = object(raw, "reason", "reason")?
-        .map(read_reason)
-        .transpose()?;
+    string(raw, "key")?;
+    boolean(raw, "failed")?;
+    let reason = object(raw, "reason")?.map(read_reason).transpose()?;
     let mut record = FlagRecord {
         typed,
         reason_code: reason.as_ref().map(|reason| reason.code.clone()),
@@ -119,22 +129,17 @@ fn read_record(
         // An older record's rule context, if any, is not read.
         record.config_version = Some(1);
     }
-    let mut metadata = object(raw, "metadata", "metadata")?
+    let mut metadata = object(raw, "metadata")?
         .map(|raw| read_metadata(raw, &mut record))
         .transpose()?;
 
     let (enabled, variant) = if typed {
-        match raw.remove("value").unwrap_or_default() {
+        let value = raw.remove("value").unwrap_or_default();
+        let rendered = match &value {
             Value::Null => (false, None),
-            Value::Bool(enabled) => {
-                record.value = Some(Value::Bool(enabled));
-                (enabled, None)
-            }
-            Value::String(variant) => {
-                record.value = Some(Value::String(variant.clone()));
-                (true, Some(variant))
-            }
-            value @ (Value::Number(_) | Value::Object(_)) => {
+            Value::Bool(enabled) => (*enabled, None),
+            Value::String(variant) => (true, Some(variant.clone())),
+            Value::Number(_) | Value::Object(_) => {
                 // The value is its own payload. The server sends none with it,
                 // and one that is present is ignored.
                 metadata
@@ -146,14 +151,15 @@ fn read_record(
                         has_experiment: None,
                     })
                     .payload = Some(value.clone());
-                record.value = Some(value);
                 (true, None)
             }
             Value::Array(_) => return Err("value"),
-        }
+        };
+        record.value = Some(value).filter(|value| !value.is_null());
+        rendered
     } else {
-        let enabled = boolean(raw, "enabled", "enabled")?;
-        let variant = string(raw, "variant", "variant")?;
+        let enabled = boolean(raw, "enabled")?;
+        let variant = string(raw, "variant")?;
         record.value = match &variant {
             Some(variant) => Some(Value::String(variant.clone())),
             None => enabled.map(Value::Bool),
@@ -173,9 +179,9 @@ fn read_record(
 
 fn read_reason(mut raw: Map<String, Value>) -> Result<FlagReason, Unreadable> {
     Ok(FlagReason {
-        code: string(&mut raw, "code", "reason.code")?.unwrap_or_default(),
-        condition_index: integer(&raw, "condition_index", "reason.condition_index")?,
-        description: string(&mut raw, "description", "reason.description")?,
+        code: string(&mut raw, "reason.code")?.unwrap_or_default(),
+        condition_index: integer(&mut raw, "reason.condition_index")?,
+        description: string(&mut raw, "reason.description")?,
     })
 }
 
@@ -183,94 +189,83 @@ fn read_metadata(
     mut raw: Map<String, Value>,
     record: &mut FlagRecord,
 ) -> Result<FlagMetadata, Unreadable> {
-    record.id = integer(&raw, "id", "metadata.id")?;
-    record.version = integer(&raw, "version", "metadata.version")?;
+    record.id = integer(&mut raw, "metadata.id")?;
+    record.version = integer(&mut raw, "metadata.version")?;
     if record.typed {
-        record.config_version = integer(&raw, "config_version", "metadata.config_version")?;
-        record.rule_type = string(&mut raw, "rule_type", "metadata.rule_type")?;
-        record.rule_id = string(&mut raw, "rule_id", "metadata.rule_id")?;
-        record.variant_key = string(&mut raw, "variant_key", "metadata.variant_key")?;
-        record.forced_variant = boolean(&raw, "forced_variant", "metadata.forced_variant")?;
+        record.config_version = integer(&mut raw, "metadata.config_version")?;
+        record.rule_type = string(&mut raw, "metadata.rule_type")?;
+        record.rule_id = string(&mut raw, "metadata.rule_id")?;
+        record.variant_key = string(&mut raw, "metadata.variant_key")?;
+        record.forced_variant = boolean(&mut raw, "metadata.forced_variant")?;
         // Checked like every known field, but not kept: only config version 1
         // records carry one.
-        integer::<i64>(&raw, "experiment_id", "metadata.experiment_id")?;
+        integer::<i64>(&mut raw, "metadata.experiment_id")?;
     }
     Ok(FlagMetadata {
         id: record.id.unwrap_or_default(),
         version: record.version.unwrap_or_default(),
-        description: string(&mut raw, "description", "metadata.description")?,
+        description: string(&mut raw, "metadata.description")?,
         payload: raw.remove("payload").filter(|payload| !payload.is_null()),
-        has_experiment: boolean(&raw, "has_experiment", "metadata.has_experiment")?,
+        has_experiment: boolean(&mut raw, "metadata.has_experiment")?,
     })
 }
 
-// Each reader below reads an absent or null field as `None`, and fails with
-// `path` when the field has another JSON type.
+/// Takes the field at `path` out of the object that holds it. An absent or null
+/// field is `None`, and one that `read` refuses fails with `path`.
+fn field<T>(
+    raw: &mut Map<String, Value>,
+    path: Unreadable,
+    read: impl FnOnce(Value) -> Option<T>,
+) -> Result<Option<T>, Unreadable> {
+    let name = path.rsplit('.').next().unwrap_or(path);
+    match raw.remove(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => read(value).map(Some).ok_or(path),
+    }
+}
 
 fn object(
     raw: &mut Map<String, Value>,
-    name: &str,
     path: Unreadable,
 ) -> Result<Option<Map<String, Value>>, Unreadable> {
-    match raw.remove(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Object(object)) => Ok(Some(object)),
-        Some(_) => Err(path),
-    }
+    field(raw, path, |value| match value {
+        Value::Object(object) => Some(object),
+        _ => None,
+    })
 }
 
-fn string(
-    raw: &mut Map<String, Value>,
-    name: &str,
-    path: Unreadable,
-) -> Result<Option<String>, Unreadable> {
-    match raw.remove(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(string)) => Ok(Some(string)),
-        Some(_) => Err(path),
-    }
+fn string(raw: &mut Map<String, Value>, path: Unreadable) -> Result<Option<String>, Unreadable> {
+    field(raw, path, |value| match value {
+        Value::String(string) => Some(string),
+        _ => None,
+    })
 }
 
-fn boolean(
-    raw: &Map<String, Value>,
-    name: &str,
-    path: Unreadable,
-) -> Result<Option<bool>, Unreadable> {
-    match raw.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(boolean)) => Ok(Some(*boolean)),
-        Some(_) => Err(path),
-    }
+fn boolean(raw: &mut Map<String, Value>, path: Unreadable) -> Result<Option<bool>, Unreadable> {
+    field(raw, path, |value| value.as_bool())
 }
 
 /// JSON has one number type, so an integral number such as 2.0 is an integer.
 /// One that doesn't fit `T` is unreadable.
 fn integer<T: TryFrom<i128>>(
-    raw: &Map<String, Value>,
-    name: &str,
+    raw: &mut Map<String, Value>,
     path: Unreadable,
 ) -> Result<Option<T>, Unreadable> {
     // Beyond 2^53 a float no longer names one integer.
     const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
-    let number = match raw.get(name) {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Number(number)) => number,
-        Some(_) => return Err(path),
-    };
-    let integer = number
-        .as_i64()
-        .map(i128::from)
-        .or_else(|| number.as_u64().map(i128::from))
-        .or_else(|| {
-            number
-                .as_f64()
-                .filter(|float| float.fract() == 0.0 && float.abs() <= MAX_EXACT)
-                .map(|float| float as i128)
-        });
-    integer
-        .and_then(|integer| T::try_from(integer).ok())
-        .map(Some)
-        .ok_or(path)
+    field(raw, path, |value| {
+        let integer = value
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| value.as_u64().map(i128::from))
+            .or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|float| float.fract() == 0.0 && float.abs() <= MAX_EXACT)
+                    .map(|float| float as i128)
+            })?;
+        T::try_from(integer).ok()
+    })
 }
 
 #[cfg(test)]

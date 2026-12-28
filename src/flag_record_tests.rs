@@ -16,7 +16,7 @@ fn parse(json: &str) -> Value {
 }
 
 fn read(raw: Value) -> FlagDetail {
-    read_flag_detail("flag".into(), raw).expect("not marked failed")
+    read_flag_detail("flag", raw).expect("not marked failed")
 }
 
 fn record(detail: &FlagDetail) -> &FlagRecord {
@@ -57,10 +57,7 @@ fn contract_fixtures_are_unchanged() {
         ("readers.json", READERS),
         ("v2_value_evaluation.json", VALUES),
     ] {
-        let digest: String = Sha256::digest(contents.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let digest = format!("{:x}", Sha256::digest(contents.as_bytes()));
         assert_eq!(source["files"][name]["sha256"], digest, "{name}");
     }
 }
@@ -304,6 +301,6 @@ fn a_failed_record_has_no_value_whatever_it_carries() {
         json!({"failed": true, "value": [], "metadata": 1}),
         json!({"failed": true, "enabled": true, "variant": "blue"}),
     ] {
-        assert!(read_flag_detail("flag".into(), raw).is_none());
+        assert!(read_flag_detail("flag", raw).is_none());
     }
 }

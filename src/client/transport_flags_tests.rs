@@ -232,8 +232,8 @@ fn typed_records_decode_to_the_same_values_as_older_ones() {
             decode(&serde_json::to_vec(&response).unwrap()).unwrap()
         };
         let (mut typed, mut older) = (load(typed), load(older));
-        assert!(!typed.untyped);
-        assert!(older.untyped);
+        assert!(!typed.untyped());
+        assert!(older.untyped());
         assert!(!typed.invalid_payloads);
         let mut typed = typed.records.remove("flag").unwrap();
         let mut older = older.records.remove("flag").unwrap();

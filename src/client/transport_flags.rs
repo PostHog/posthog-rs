@@ -14,7 +14,7 @@ use crate::client::retry::{self, FeatureFlagsResponseStep, FeatureFlagsTransport
 use crate::endpoints::Endpoint;
 use crate::feature_flag_evaluations::EvaluatedFlagRecord;
 use crate::feature_flags::FeatureFlagsResponse;
-use crate::flag_record::UntypedFlagsLog;
+use crate::flag_record::{is_failed, FlagRecord, UntypedFlagsLog};
 use crate::http_gzip::blocking as http_gzip;
 use crate::Error;
 
@@ -45,8 +45,14 @@ pub(crate) struct LoadedFlags {
     /// Keys whose record was marked `failed`. A failed record supplies no
     /// value, only a diagnostic for reads that have none.
     pub(crate) failed: HashSet<String>,
-    /// Whether a flag came without the typed value `/flags?v=4` sends.
-    pub(crate) untyped: bool,
+}
+
+impl LoadedFlags {
+    fn untyped(&self) -> bool {
+        self.records
+            .values()
+            .any(|flag| FlagRecord::is_untyped(flag.record.as_ref()))
+    }
 }
 
 #[allow(deprecated)]
@@ -102,7 +108,7 @@ impl Task {
         if closed() {
             return None;
         }
-        untyped_log.note(result.as_ref().is_ok_and(|loaded| loaded.untyped));
+        untyped_log.note(result.as_ref().is_ok_and(LoadedFlags::untyped));
         let failure = match &result {
             Err(error) => Some(*error),
             Ok(loaded) if loaded.invalid_payloads => Some(LoadError::InvalidResponse),
@@ -354,31 +360,28 @@ fn decode(bytes: &[u8]) -> Result<LoadedFlags, LoadError> {
     }
     let envelope: Envelope =
         serde::Deserialize::deserialize(&value).map_err(|_| LoadError::InvalidResponse)?;
-    let mut failed = HashSet::new();
-    if let Some(flags) = value.get_mut("flags") {
-        let flags = flags.as_object_mut().ok_or(LoadError::InvalidResponse)?;
-        for (key, detail) in flags.iter() {
-            if detail.get("failed") == Some(&Value::Bool(true)) {
-                failed.insert(key.clone());
-            }
-        }
-    }
+    let failed = match value.get("flags") {
+        Some(flags) => flags
+            .as_object()
+            .ok_or(LoadError::InvalidResponse)?
+            .iter()
+            .filter(|(_, detail)| is_failed(detail))
+            .map(|(key, _)| key.clone())
+            .collect(),
+        None => HashSet::new(),
+    };
     let response: FeatureFlagsResponse =
         serde_json::from_value(value).map_err(|_| LoadError::InvalidResponse)?;
-    let legacy_response = matches!(&response, FeatureFlagsResponse::Legacy { .. });
     let details = extract_flag_details(response);
     if details.quota_limited {
         return Err(LoadError::QuotaLimited);
     }
-    let untyped = details.untyped();
     // An unreadable record is an ordinary disabled flag, but the application
     // hears about it.
-    let mut invalid_payloads = details.flags.values().any(|detail| {
-        detail
-            .record
-            .as_ref()
-            .is_some_and(|record| record.unreadable_field.is_some())
-    });
+    let mut invalid_payloads = details
+        .flags
+        .values()
+        .any(|detail| detail.unreadable_field().is_some());
     let minimal = envelope.minimal;
     let records = details
         .flags
@@ -403,11 +406,6 @@ fn decode(bytes: &[u8]) -> Result<LoadedFlags, LoadError> {
                 other => other,
             };
             let mut record = remote_record_from_detail(detail, minimal);
-            if legacy_response {
-                // Legacy normalization synthesizes metadata only to carry payloads.
-                record.id = None;
-                record.version = None;
-            }
             record.payload = payload;
             (key, record)
         })
@@ -419,7 +417,6 @@ fn decode(bytes: &[u8]) -> Result<LoadedFlags, LoadError> {
         partial: envelope.partial || details.errors_while_computing_flags,
         invalid_payloads,
         failed,
-        untyped,
     })
 }
 

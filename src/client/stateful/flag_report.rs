@@ -10,7 +10,7 @@ use sha1::{Digest, Sha1};
 use super::flag_state::CachedFlag;
 use super::producer::CaptureGuard;
 use super::{Capture, CaptureOutcome, Client, Snapshot};
-use crate::feature_flag_evaluations::{flag_called_properties, flag_value_for};
+use crate::feature_flag_evaluations::{flag_called_properties, flag_value_for, reported_value};
 use crate::FlagValue;
 
 const MAX_REPORTS: usize = 1024;
@@ -131,7 +131,7 @@ impl Client {
         let Ok(_guard) = CaptureGuard::enter(self) else {
             return;
         };
-        let response = flag.map(|flag| flag_value_for(&flag.record));
+        let response = flag.and_then(|flag| reported_value(&flag.record));
         let fingerprint = report_key(key, response.as_ref());
         let ticket = self.state.as_ref().unwrap().mutate(|current| {
             if current.distinct_id != snapshot.distinct_id {
@@ -513,6 +513,52 @@ mod tests {
             .map(|(_, distinct_id)| distinct_id.clone())
             .collect();
         assert_eq!(flag_called_users, vec!["person-1".to_owned()]);
+        client.shutdown_blocking(None);
+    }
+
+    #[test]
+    fn an_unreadable_flag_reports_no_value_even_after_a_restart() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let server = httpmock::MockServer::start();
+        server.mock(|when, then| {
+            when.path("/flags/");
+            then.status(200).json_body(serde_json::json!({
+                "flags": {"broken": {"value": true, "metadata": {"id": "5"}}}
+            }));
+        });
+        let (loaded_tx, loaded_rx) = mpsc::channel();
+        let mut config = super::super::Config::new("phc_test");
+        config.host = server.base_url();
+        config.persistence = super::super::Persistence::Memory;
+        config.on_feature_flags(move |_| {
+            let _ = loaded_tx.send(());
+        });
+        let called = Arc::new(Mutex::new(Vec::new()));
+        let called_hook = called.clone();
+        config.before_send(move |event| {
+            if event.event_name() == "$feature_flag_called" {
+                called_hook.lock().unwrap().push(event.properties().clone());
+            }
+            Some(event)
+        });
+        let client = Client::init_blocking(config);
+        loaded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("flags loaded");
+
+        assert!(!client.feature_flag("broken").is_enabled());
+        let called = called.lock().unwrap().clone();
+        assert_eq!(called.len(), 1);
+        assert_eq!(called[0]["$feature_flag_response"], serde_json::Value::Null);
+        assert_eq!(called[0]["$feature_flag_error"], "unknown_error");
+
+        // What the client stores still says that the flag has no value.
+        let snapshot = client.flag_snapshot().expect("snapshot");
+        let cached = &snapshot.flags.cache.as_ref().unwrap().flags["broken"].record;
+        let restored = serde_json::from_str(&serde_json::to_string(cached).unwrap()).unwrap();
+        assert_eq!(reported_value(&restored), None);
         client.shutdown_blocking(None);
     }
 
