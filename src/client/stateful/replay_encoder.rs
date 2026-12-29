@@ -31,117 +31,6 @@ pub(crate) trait ImageEncoder: Send + 'static {
 }
 struct Jpeg;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn jpeg_ignores_alpha_and_padding_without_resizing() {
-        let packed = FrameLayout {
-            width: 32,
-            height: 24,
-            row_stride_bytes: 128,
-            format: super::super::PixelFormat::Bgra8888,
-        };
-        let padded = FrameLayout {
-            row_stride_bytes: 144,
-            ..packed
-        };
-        let mut pixels = vec![0; 128 * 24];
-        let mut rows = vec![255; 144 * 24];
-        for y in 0..24 {
-            for x in 0..32 {
-                pixels[y * 128 + x * 4..][..4].copy_from_slice(&[255, 17, 3, 0]);
-                rows[y * 144 + x * 4..][..4].copy_from_slice(&[255, 17, 3, 255]);
-            }
-        }
-        assert_eq!(
-            Jpeg.encode(packed, &pixels, 65).unwrap(),
-            Jpeg.encode(padded, &rows, 65).unwrap()
-        );
-    }
-
-    #[test]
-    fn jpeg_decodes_dimensions_colors_rows_and_masked_pixels() {
-        let layout = FrameLayout {
-            width: 35,
-            height: 27,
-            row_stride_bytes: 35 * 4 + 12,
-            format: super::super::PixelFormat::Bgra8888,
-        };
-        let mut pixels = vec![255; layout.row_stride_bytes * layout.height as usize];
-        for y in 0..layout.height as usize {
-            for x in 0..layout.width as usize {
-                let color = match (x < 16, y < 16) {
-                    (true, true) => [255, 0, 0, 7],
-                    (false, true) => [0, 0, 255, 31],
-                    (true, false) => [0, 255, 0, 77],
-                    (false, false) => [0, 0, 0, 255],
-                };
-                let start = y * layout.row_stride_bytes + x * 4;
-                pixels[start..start + 4].copy_from_slice(&color);
-            }
-        }
-        let jpeg = Jpeg.encode(layout, &pixels, 65).unwrap();
-        let mut decoder = jpeg_decoder::Decoder::new(jpeg.as_slice());
-        let rgb = decoder.decode().unwrap();
-        let info = decoder.info().unwrap();
-        assert_eq!((info.width, info.height), (35, 27));
-        assert_eq!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24);
-        for (x, y, expected) in [
-            (4, 4, [0u8, 0, 255]),
-            (28, 4, [255, 0, 0]),
-            (4, 22, [0, 255, 0]),
-            (28, 22, [0, 0, 0]),
-        ] {
-            let start = (y * 35 + x) * 3;
-            let actual = &rgb[start..start + 3];
-            assert!(
-                actual
-                    .iter()
-                    .zip(expected)
-                    .all(|(a, b)| a.abs_diff(b) <= 25),
-                "pixel ({}, {}): {:?}, expected {:?}",
-                x,
-                y,
-                actual,
-                expected
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "local encoding throughput measurement"]
-    fn replay_codec_benchmark() {
-        for (width, height) in [(640, 360), (1280, 720), (1920, 1080)] {
-            let layout = FrameLayout {
-                width,
-                height,
-                row_stride_bytes: width as usize * 4,
-                format: super::super::PixelFormat::Bgra8888,
-            };
-            let mut pixels = vec![0; layout.row_stride_bytes * height as usize];
-            let mut seed = 47u32;
-            for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                if i % (width as usize) < width as usize / 2 {
-                    pixel.copy_from_slice(&[
-                        seed as u8,
-                        (seed >> 8) as u8,
-                        (seed >> 16) as u8,
-                        255,
-                    ]);
-                }
-            }
-            let start = Instant::now();
-            let mut output_bytes = 0;
-            for _ in 0..8 {
-                output_bytes += Jpeg.encode(layout, &pixels, 65).unwrap().len();
-            }
-            println!("replay_codec width={} height={} quality=65 frames=8 elapsed_us={} raw_capacity_bytes={} jpeg_bytes_mean={}", width, height, start.elapsed().as_micros(), pixels.capacity(), output_bytes / 8);
-        }
-    }
-}
-
 struct Bgra<'a> {
     layout: FrameLayout,
     pixels: &'a [u8],
@@ -467,4 +356,115 @@ fn encode(
     )
     .map_err(|_| "Screenshot envelope exceeds its byte or serialization limit")?;
     Ok(Some(frame.finish(body.bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn jpeg_ignores_alpha_and_padding_without_resizing() {
+        let packed = FrameLayout {
+            width: 32,
+            height: 24,
+            row_stride_bytes: 128,
+            format: super::super::PixelFormat::Bgra8888,
+        };
+        let padded = FrameLayout {
+            row_stride_bytes: 144,
+            ..packed
+        };
+        let mut pixels = vec![0; 128 * 24];
+        let mut rows = vec![255; 144 * 24];
+        for y in 0..24 {
+            for x in 0..32 {
+                pixels[y * 128 + x * 4..][..4].copy_from_slice(&[255, 17, 3, 0]);
+                rows[y * 144 + x * 4..][..4].copy_from_slice(&[255, 17, 3, 255]);
+            }
+        }
+        assert_eq!(
+            Jpeg.encode(packed, &pixels, 65).unwrap(),
+            Jpeg.encode(padded, &rows, 65).unwrap()
+        );
+    }
+
+    #[test]
+    fn jpeg_decodes_dimensions_colors_rows_and_masked_pixels() {
+        let layout = FrameLayout {
+            width: 35,
+            height: 27,
+            row_stride_bytes: 35 * 4 + 12,
+            format: super::super::PixelFormat::Bgra8888,
+        };
+        let mut pixels = vec![255; layout.row_stride_bytes * layout.height as usize];
+        for y in 0..layout.height as usize {
+            for x in 0..layout.width as usize {
+                let color = match (x < 16, y < 16) {
+                    (true, true) => [255, 0, 0, 7],
+                    (false, true) => [0, 0, 255, 31],
+                    (true, false) => [0, 255, 0, 77],
+                    (false, false) => [0, 0, 0, 255],
+                };
+                let start = y * layout.row_stride_bytes + x * 4;
+                pixels[start..start + 4].copy_from_slice(&color);
+            }
+        }
+        let jpeg = Jpeg.encode(layout, &pixels, 65).unwrap();
+        let mut decoder = jpeg_decoder::Decoder::new(jpeg.as_slice());
+        let rgb = decoder.decode().unwrap();
+        let info = decoder.info().unwrap();
+        assert_eq!((info.width, info.height), (35, 27));
+        assert_eq!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24);
+        for (x, y, expected) in [
+            (4, 4, [0u8, 0, 255]),
+            (28, 4, [255, 0, 0]),
+            (4, 22, [0, 255, 0]),
+            (28, 22, [0, 0, 0]),
+        ] {
+            let start = (y * 35 + x) * 3;
+            let actual = &rgb[start..start + 3];
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 25),
+                "pixel ({}, {}): {:?}, expected {:?}",
+                x,
+                y,
+                actual,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "local encoding throughput measurement"]
+    fn replay_codec_benchmark() {
+        for (width, height) in [(640, 360), (1280, 720), (1920, 1080)] {
+            let layout = FrameLayout {
+                width,
+                height,
+                row_stride_bytes: width as usize * 4,
+                format: super::super::PixelFormat::Bgra8888,
+            };
+            let mut pixels = vec![0; layout.row_stride_bytes * height as usize];
+            let mut seed = 47u32;
+            for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i % (width as usize) < width as usize / 2 {
+                    pixel.copy_from_slice(&[
+                        seed as u8,
+                        (seed >> 8) as u8,
+                        (seed >> 16) as u8,
+                        255,
+                    ]);
+                }
+            }
+            let start = Instant::now();
+            let mut output_bytes = 0;
+            for _ in 0..8 {
+                output_bytes += Jpeg.encode(layout, &pixels, 65).unwrap().len();
+            }
+            println!("replay_codec width={} height={} quality=65 frames=8 elapsed_us={} raw_capacity_bytes={} jpeg_bytes_mean={}", width, height, start.elapsed().as_micros(), pixels.capacity(), output_bytes / 8);
+        }
+    }
 }
