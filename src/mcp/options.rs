@@ -60,9 +60,12 @@ pub struct McpOptions {
     pub(crate) intent_fallback: Option<IntentFallback>,
     /// Conversation anchoring: advertise an optional `conversation_id`
     /// argument, hand the agent a handle on its first call, and group the
-    /// calls that echo it into one session (default: `true`). Without it,
-    /// every request of a stateless HTTP client is its own session, unless
-    /// its client names the conversation in `_meta`.
+    /// calls that echo it into one session (default: `true`). The handle is
+    /// added as a `conversation_id` key to a result that is exactly one text
+    /// block holding a JSON object without one, and otherwise sent as a text
+    /// block of its own after the tool's content. Without anchoring, every
+    /// request of a stateless HTTP client is its own session, unless its
+    /// client names the conversation in `_meta`.
     pub(crate) conversation_id: bool,
     /// Resolves the person each request acts for. Nothing else does: a
     /// distinct id in the host's request context, such as `PostHogLayer`'s

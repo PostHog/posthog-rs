@@ -255,7 +255,7 @@ fn captured_parameters(parameters: &Value) -> Value {
 }
 
 /// The text of the tool's own content, which never holds the handle: that is
-/// appended to the delivered copy only.
+/// added to the delivered copy only.
 fn reported_failure(result: &CallToolResult) -> Failure {
     let texts: Vec<&str> = result.content.iter().filter_map(text_of).collect();
     let message = texts.join(" ");
