@@ -1350,6 +1350,17 @@ fn shutdown_does_not_block_on_stalled_callback_and_suppresses_subsequent_callbac
         state.error_calls.fetch_add(1, Ordering::SeqCst);
     }
 
+    let server = MockServer::start();
+    let _config_mock = server.mock(|when, then| {
+        when.method(GET).path("/array/phc_test/config");
+        then.status(200)
+            .json_body(json!({"hasFeatureFlags": false, "sessionRecording": false}));
+    });
+    let _capture_mock = server.mock(|when, then| {
+        when.method(POST).path(CAPTURE_PATH);
+        then.status(200).json_body(json!({"results": {}}));
+    });
+
     let dir = TempDir::new();
     let storage = dir.path().to_string_lossy().into_owned();
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -1366,7 +1377,7 @@ fn shutdown_does_not_block_on_stalled_callback_and_suppresses_subsequent_callbac
     let (shutdown_status, exited_during_shutdown, worker_result) = unsafe {
         let cfg = posthog_stateful_config_new(c("phc_test").as_ptr());
         assert_eq!(
-            posthog_stateful_config_set_host(cfg, c("http://127.0.0.1:9").as_ptr()),
+            posthog_stateful_config_set_host(cfg, c(&server.base_url()).as_ptr()),
             PostHogStatus::POSTHOG_STATUS_OK
         );
         assert_eq!(
