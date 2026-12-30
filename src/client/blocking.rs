@@ -1109,10 +1109,8 @@ impl Client {
     fn flag_event_host(&self) -> Arc<dyn FeatureFlagEvaluationsHost> {
         self.flag_event_host
             .get_or_init(|| {
-                Arc::new(FlagEventHost::new(
-                    self.options.capture_defaults(),
-                    self.transport.clone(),
-                )) as Arc<dyn FeatureFlagEvaluationsHost>
+                Arc::new(FlagEventHost::new(self.transport.clone()))
+                    as Arc<dyn FeatureFlagEvaluationsHost>
             })
             .clone()
     }

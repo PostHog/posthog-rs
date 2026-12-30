@@ -737,6 +737,8 @@ mod tests {
         }
 
         let defaults = CaptureDefaults {
+            super_properties: Default::default(),
+            super_options: Default::default(),
             disable_geoip: true,
             is_server: true,
             identity: crate::client::SdkIdentity::DEFAULT,
@@ -964,6 +966,8 @@ mod tests {
         let mut event = Event::new("$feature_flag_called", "user-1");
         event.mark_minimal_flag_called();
         let defaults = CaptureDefaults {
+            super_properties: Default::default(),
+            super_options: Default::default(),
             disable_geoip: false,
             is_server: false,
             identity: crate::client::SdkIdentity::DEFAULT,
@@ -1040,6 +1044,8 @@ mod tests {
             .unwrap();
 
         let defaults = CaptureDefaults {
+            super_properties: Default::default(),
+            super_options: Default::default(),
             disable_geoip: false,
             is_server: false,
             identity: crate::client::SdkIdentity::DEFAULT,
@@ -2033,5 +2039,28 @@ mod tests {
         .unwrap();
         assert!(headers.get("content-encoding").is_none());
         assert!(String::from_utf8_lossy(&body).contains("\"event\":\"$pageview\""));
+    }
+
+    #[test]
+    fn super_properties_fill_an_event_and_lose_to_its_own_values() {
+        let opts = ClientOptionsBuilder::default()
+            .api_key("k".to_string())
+            .super_properties(HashMap::from([
+                ("environment".into(), serde_json::json!("production")),
+                ("region".into(), serde_json::json!("us")),
+                ("$is_server".into(), serde_json::json!(false)),
+            ]))
+            .build()
+            .unwrap();
+
+        let mut event = Event::new("test", "user-1");
+        event.insert_prop("region", "eu").unwrap();
+        let event =
+            preprocess_capture_event(event, &opts.capture_defaults(), &opts.before_send).unwrap();
+
+        let props = event.properties();
+        assert_eq!(props["environment"], "production");
+        assert_eq!(props["region"], "eu");
+        assert_eq!(props["$is_server"], false);
     }
 }

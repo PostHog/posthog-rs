@@ -804,6 +804,8 @@ impl posthog::ClientOptionsBuilder
 pub fn posthog::ClientOptionsBuilder::before_send<F>(&mut self, F) -> &mut Self where F: core::ops::function::FnMut(posthog::Event) -> core::option::Option<posthog::Event> + core::marker::Send + 'static
 pub fn posthog::ClientOptionsBuilder::build(&self) -> core::result::Result<posthog::ClientOptions, posthog::ClientOptionsBuilderError>
 pub fn posthog::ClientOptionsBuilder::on_error<F>(&mut self, F) -> &mut Self where F: core::ops::function::Fn(&posthog::PostHogError<'_>) + core::marker::Send + core::marker::Sync + 'static
+pub fn posthog::ClientOptionsBuilder::super_options(&mut self, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>) -> &mut Self
+pub fn posthog::ClientOptionsBuilder::super_properties(&mut self, std::collections::hash::map::HashMap<alloc::string::String, serde_json::value::Value>) -> &mut Self
 impl core::default::Default for posthog::ClientOptionsBuilder
 pub fn posthog::ClientOptionsBuilder::default() -> Self
 pub struct posthog::CodeBatch
