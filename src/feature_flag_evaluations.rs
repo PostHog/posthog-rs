@@ -8,8 +8,8 @@
 //! costs an HTTP round-trip per branch.
 //!
 //! The companion [`Event::with_flags`](crate::Event::with_flags) builder attaches
-//! the snapshot's flag state (`$feature/<key>` and `$active_feature_flags`) to a
-//! capture event without making another `/flags` call.
+//! the snapshot's flag values (`$feature/<key>`) to a capture event without
+//! making another `/flags` call.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -367,22 +367,12 @@ impl FeatureFlagEvaluations {
     }
 
     /// Build the property map for capture integration: `$feature/<key>` for
-    /// every flag, plus a sorted `$active_feature_flags` list of enabled keys.
+    /// every flag.
     pub(crate) fn event_properties(&self) -> HashMap<String, Value> {
-        let mut props: HashMap<String, Value> = HashMap::with_capacity(self.flags.len() + 1);
-        let mut active: Vec<String> = Vec::new();
-        for (key, flag) in &self.flags {
-            let value = flag_value_json(flag);
-            props.insert(format!("$feature/{key}"), value);
-            if flag.enabled {
-                active.push(key.clone());
-            }
-        }
-        if !active.is_empty() {
-            active.sort();
-            props.insert("$active_feature_flags".into(), json!(active));
-        }
-        props
+        self.flags
+            .iter()
+            .map(|(key, flag)| (format!("$feature/{key}"), flag_value_json(flag)))
+            .collect()
     }
 
     fn snapshot_accessed(&self) -> HashSet<String> {
@@ -488,9 +478,6 @@ pub(crate) fn flag_called_properties(
     }
 
     if let Some(flag) = flag {
-        if let Some(payload) = &flag.payload {
-            props.insert("$feature_flag_payload".into(), payload.clone());
-        }
         if let Some(id) = flag.id {
             if id != 0 {
                 props.insert("$feature_flag_id".into(), json!(id));
@@ -1019,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn event_properties_attaches_active_flags_sorted() {
+    fn event_properties_attaches_flag_values_without_active_flags() {
         let host = Arc::new(RecordingHost::default());
         let snap = build(
             Arc::clone(&host) as Arc<dyn FeatureFlagEvaluationsHost>,
@@ -1029,8 +1016,7 @@ mod tests {
         assert_eq!(props.get("$feature/alpha"), Some(&json!("test")));
         assert_eq!(props.get("$feature/beta"), Some(&json!(false)));
         assert_eq!(props.get("$feature/gamma"), Some(&json!(true)));
-        let active = props.get("$active_feature_flags").unwrap();
-        assert_eq!(active, &json!(["alpha", "gamma"]));
+        assert!(!props.contains_key("$active_feature_flags"));
     }
 
     #[test]

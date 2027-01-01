@@ -776,8 +776,7 @@ pub unsafe extern "C" fn posthog_event_set_uuid(
     })
 }
 
-/// Adds `$feature/<key>` and `$active_feature_flags` from a snapshot without
-/// another `/flags` request.
+/// Adds `$feature/<key>` from a snapshot without another `/flags` request.
 #[no_mangle]
 pub unsafe extern "C" fn posthog_event_set_flags(
     event: *mut PostHogEvent,

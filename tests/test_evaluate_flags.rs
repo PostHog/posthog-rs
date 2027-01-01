@@ -1174,6 +1174,39 @@ mod blocking {
         capture_mock.assert_calls(0);
     }
 
+    #[test]
+    fn flag_called_event_omits_payload() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(POST).path("/flags/");
+            then.status(200).json_body(flags_response_fixture());
+        });
+        let flag_called = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("\"$feature_flag\":\"variant-flag\"")
+                .body_includes("\"$feature_flag_response\":\"test\"")
+                .body_excludes("$feature_flag_payload");
+            then.status(200).json_body(json!({"results": {}}));
+        });
+        let unexpected_capture = capture_path_mock(&server);
+        let client = create_test_client(server.base_url());
+        let snapshot = client
+            .evaluate_flags("user-1", EvaluateFlagsOptions::default())
+            .unwrap();
+        assert_eq!(
+            snapshot.get_flag("variant-flag"),
+            Some(FlagValue::String("test".into()))
+        );
+        assert_eq!(
+            snapshot.get_flag_payload("variant-flag"),
+            Some(json!({"hello": "world"}))
+        );
+        client.flush();
+        flag_called.assert_calls(1);
+        unexpected_capture.assert_calls(0);
+    }
+
     fn assert_group_dedup(
         g1: std::collections::HashMap<String, String>,
         g2: std::collections::HashMap<String, String>,
@@ -2736,16 +2769,22 @@ mod async_tests {
             when.method(POST).path("/flags/");
             then.status(200).json_body(flags_response_fixture());
         });
-        let capture_mock = capture_events_mock(
-            &server,
-            vec![(
-                "checkout-started",
-                json!({
-                    "$feature/alpha": true, "$feature/beta": false, "$feature/variant-flag": "test",
-                    "$active_feature_flags": ["alpha", "variant-flag"]
-                }),
-            )],
-        );
+        let capture_mock = server.mock(|when, then| {
+            when.method(POST)
+                .path(CAPTURE_PATH)
+                .body_includes("\"$feature/alpha\":true")
+                .body_includes("\"$feature/beta\":false")
+                .body_includes("\"$feature/variant-flag\":\"test\"")
+                .body_excludes("$active_feature_flags")
+                .is_true(|request| {
+                    let Ok(body) = serde_json::from_slice::<Value>(request.body_ref()) else {
+                        return false;
+                    };
+                    matches!(body["batch"].as_array(), Some(batch)
+                        if batch.len() == 1 && batch[0]["event"] == "checkout-started")
+                });
+            then.status(200).json_body(json!({"results": {}}));
+        });
         let unexpected_capture = capture_path_mock(&server);
         let client = create_test_client(server.base_url()).await;
         let snapshot = client
