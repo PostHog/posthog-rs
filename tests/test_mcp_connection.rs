@@ -1027,6 +1027,63 @@ async fn a_payload_option_that_is_off_leaves_that_payload_off_every_event() {
 }
 
 #[tokio::test]
+async fn a_call_sends_the_size_of_the_tools_own_result() {
+    // The size with the response captured, then without it.
+    let cases = [
+        ("search_docs", json!({ "query": "flags" }), 54, 1024),
+        ("export", json!({}), 2 * 1024 * 1024 + 39, 2_098_176),
+    ];
+    for (tool, arguments, exact, rounded) in cases {
+        for (capture_responses, bytes) in [(true, exact), (false, rounded)] {
+            let recorder = Recorder::new().await;
+            let options = McpOptionsBuilder::default()
+                .capture_responses(capture_responses)
+                .build()
+                .unwrap();
+            let client = connect(&recorder, TestServer::new(), options).await;
+
+            call(&client, tool, arguments.clone()).await;
+
+            let event = recorder.only("$mcp_tool_call").await;
+            assert_eq!(
+                property(&event, "$mcp_response_bytes"),
+                &json!(bytes),
+                "{} with capture_responses {}",
+                tool,
+                capture_responses
+            );
+            assert_eq!(
+                event.properties().contains_key("$mcp_response"),
+                capture_responses
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_call_that_returned_a_result_sends_a_size() {
+    let recorder = Recorder::new().await;
+    let client = connect(&recorder, TestServer::new(), McpOptions::default()).await;
+
+    call(&client, "fetch_page", json!({ "url": "https://a.test" })).await;
+    let _ = client.call_tool(CallToolRequestParams::new("query")).await;
+
+    let calls = recorder.named("$mcp_tool_call").await;
+    assert_eq!(calls.len(), 2);
+    for event in &calls {
+        assert_eq!(
+            event.properties().contains_key("$mcp_response_bytes"),
+            text_property(event, "$mcp_tool_name") == "fetch_page",
+        );
+    }
+    let exceptions = recorder.named("$exception").await;
+    assert_eq!(exceptions.len(), 2);
+    for event in &exceptions {
+        assert!(!event.properties().contains_key("$mcp_response_bytes"));
+    }
+}
+
+#[tokio::test]
 async fn failures_keep_their_type_and_lose_their_message_when_error_messages_are_off() {
     let options = McpOptionsBuilder::default()
         .capture_error_messages(false)

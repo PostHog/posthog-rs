@@ -97,6 +97,14 @@
 //! an error`. The error type and `$mcp_is_error` are still sent. An option that
 //! is off leaves its payload out of the event.
 //!
+//! Each call that returns a result also sends its size as
+//! `$mcp_response_bytes`: the UTF-8 bytes of the result's `content` and
+//! `structuredContent` as JSON, before redaction and truncation. With
+//! `capture_responses` off the size is still sent, rounded up to the next
+//! multiple of 1,024 bytes. To leave it out, remove the property in
+//! [`McpOptionsBuilder::before_send`]. That removes the number from the event,
+//! not the work of measuring it.
+//!
 //! A panic inside a tool is covered only when it unwinds through the tool's own
 //! future, in the call's [`RequestContext`](crate::RequestContext). One in a
 //! task the tool starts with `spawn_blocking` or `tokio::spawn`, or in a fresh
