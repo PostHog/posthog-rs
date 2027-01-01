@@ -1,9 +1,10 @@
 name: "Build C bindings"
 
 # Builds and smoke-tests posthog-rs-ffi for each supported platform, and uploads
-# one archive per platform as a workflow artifact. release.yml calls it for a
-# posthog-rs-ffi release tag and attaches the archives to that GitHub Release. CI
-# calls it on pull requests, where it builds the PR's commit.
+# one archive per platform as a workflow artifact. release.yml calls it before
+# approval to build the release candidate, then attaches the archives to the
+# GitHub Release in the approved job. CI calls it on pull requests, where it
+# builds the PR's commit.
 on:
   workflow_call:
     inputs:
@@ -11,16 +12,31 @@ on:
         description: "posthog-rs-ffi version, used in the archive names"
         required: true
         type: string
-      release:
-        description: "Build the release tag posthog-rs-ffi-v<version>. Otherwise build the commit that triggered the run."
-        required: false
-        default: false
-        type: boolean
-      release-commit:
-        description: "With `release`, the commit the tag must point to. The build fails if it points anywhere else."
+      ref:
+        description: "Commit to build. Defaults to the commit that triggered the run."
         required: false
         default: ""
         type: string
+      patch-artifact:
+        description: "Artifact holding release.patch, applied on top of `ref` before building"
+        required: false
+        default: ""
+        type: string
+      patch-sha256:
+        description: "With `patch-artifact`, the patch's SHA-256"
+        required: false
+        default: ""
+        type: string
+      tree:
+        description: "Git tree the built source must have, after any patch. The build fails if it differs."
+        required: false
+        default: ""
+        type: string
+      retention-days:
+        description: "How long to keep the archives"
+        required: false
+        default: 7
+        type: number
 
 permissions:
   contents: read
@@ -272,19 +288,51 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release && format('refs/tags/posthog-rs-ffi-v{0}', inputs.version) || '' }}
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - name: Check the tag points to the release commit
-        if: inputs.release
+      - name: Download the release patch
+        if: inputs.patch-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.patch-artifact }}
+          path: ${{ runner.temp }}/release
+
+      - name: Apply the release patch
+        if: inputs.patch-artifact != ''
         env:
-          RELEASE_COMMIT: ${{ inputs.release-commit }}
-          VERSION: ${{ inputs.version }}
+          PATCH_FILE: ${{ runner.temp }}/release/release.patch
+          PATCH_SHA256: ${{ inputs.patch-sha256 }}
         working-directory: .
         run: |
-          actual=$(git rev-parse HEAD)
-          if [ -z "$RELEASE_COMMIT" ] || [ "$actual" != "$RELEASE_COMMIT" ]; then
-            echo "::error::Tag posthog-rs-ffi-v$VERSION points to $actual, not the release commit $RELEASE_COMMIT"
+          # Hash stdin: sha256sum prefixes the line with \ for a Windows path.
+          if command -v sha256sum >/dev/null; then
+            actual=$(sha256sum < "$PATCH_FILE" | cut -d' ' -f1)
+          else
+            actual=$(shasum -a 256 < "$PATCH_FILE" | cut -d' ' -f1)
+          fi
+          if [ "$actual" != "$PATCH_SHA256" ]; then
+            echo "::error::release.patch has SHA-256 $actual, not $PATCH_SHA256"
+            exit 1
+          fi
+          # Apply to a scratch index, so line-ending conversion in the working tree
+          # (on Windows) can't make the patch fail to apply.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/release-index"
+          git read-tree HEAD
+          git apply --cached "$PATCH_FILE"
+          tree=$(git write-tree)
+          unset GIT_INDEX_FILE
+          git read-tree -m -u HEAD "$tree"
+
+      - name: Check the source tree
+        if: inputs.tree != ''
+        env:
+          EXPECTED_TREE: ${{ inputs.tree }}
+        working-directory: .
+        run: |
+          actual=$(git write-tree)
+          if [ "$actual" != "$EXPECTED_TREE" ]; then
+            echo "::error::Building tree $actual, not the release candidate's tree $EXPECTED_TREE"
             exit 1
           fi
 
@@ -490,4 +538,4 @@ jobs:
             crates/posthog-rs-ffi/dist/${{ steps.package.outputs.archive }}
             crates/posthog-rs-ffi/dist/${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ inputs.retention-days }}
