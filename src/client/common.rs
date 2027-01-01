@@ -15,6 +15,7 @@ use crate::feature_flags::{
     FeatureFlagsResponse, FlagDetail, FlagMetadata, FlagValue, KnownAbsentProperties,
     UnresolvedFlagReason,
 };
+use crate::flag_record::{FlagRecord, UntypedFlagsLog};
 use crate::local_evaluation::LocalEvaluator;
 use crate::Error;
 use crate::Event;
@@ -354,17 +355,50 @@ fn flag_called_event(params: FlagCalledEventParams) -> Option<Event> {
     Some(event)
 }
 
-/// Normalised view of a `/flags?v=2` response surfacing the per-flag detail
+/// Normalised view of a detailed `/flags` response surfacing the per-flag detail
 /// shape needed by the snapshot path.
 pub(super) struct DetailedFlagsResponse {
     pub(super) flags: HashMap<String, FlagDetail>,
     pub(super) request_id: Option<String>,
     pub(super) errors_while_computing_flags: bool,
     pub(super) quota_limited: bool,
-    /// The `minimalFlagCalledEvents` gate as reported by this `/flags?v=2`
+    /// The `minimalFlagCalledEvents` gate as reported by this `/flags`
     /// response. Pinned here so it travels with the flags it evaluated, rather
     /// than being re-read from shared state when an event is later captured.
     pub(super) minimal_flag_called_events: bool,
+}
+
+impl DetailedFlagsResponse {
+    /// Logs a response without typed values, and reports one flag whose record
+    /// could not be read. Neither fails the response.
+    pub(super) fn report_problems(
+        &self,
+        untyped_log: &UntypedFlagsLog,
+        hooks: &[OnErrorHook],
+        endpoint: &str,
+        distinct_id: &str,
+        status: u16,
+    ) {
+        let mut flags = self.flags.values();
+        untyped_log.note(flags.any(|flag| FlagRecord::is_untyped(flag.record.as_ref())));
+        let unreadable = self
+            .flags
+            .iter()
+            .find_map(|(key, flag)| Some((key, flag.unreadable_field()?)));
+        if let Some((key, field)) = unreadable {
+            let error = Error::Serialization(format!(
+                "Failed to read the record of feature flag {key:?}: {field} has the wrong type"
+            ));
+            report_flags_error(
+                hooks,
+                endpoint,
+                Some(distinct_id),
+                Some(status),
+                None,
+                &error,
+            );
+        }
+    }
 }
 
 pub(super) fn extract_flag_details(response: FeatureFlagsResponse) -> DetailedFlagsResponse {
@@ -408,6 +442,7 @@ pub(super) fn extract_flag_details(response: FeatureFlagsResponse) -> DetailedFl
                             payload: Some(payload),
                             has_experiment: None,
                         }),
+                        record: None,
                     },
                 );
             }
@@ -622,6 +657,10 @@ impl EvaluationState {
                 }
                 let minimal_flag_called_events = response.minimal_flag_called_events;
                 for (key, detail) in response.flags {
+                    // An unreadable record has no value to fill the gap with.
+                    if detail.unreadable_field().is_some() && self.unresolved.contains_key(&key) {
+                        continue;
+                    }
                     // A successful local evaluation is authoritative. Remote
                     // evaluation only fills flags that local evaluation could
                     // not resolve.
@@ -685,6 +724,8 @@ fn local_record(
         locally_evaluated: true,
         has_experiment,
         minimal_flag_called_events,
+        unreadable: false,
+        record: None,
     }
 }
 
@@ -692,13 +733,16 @@ pub(super) fn remote_record_from_detail(
     detail: FlagDetail,
     minimal_flag_called_events: bool,
 ) -> EvaluatedFlagRecord {
+    let unreadable = detail.unreadable_field().is_some();
     let metadata = detail.metadata;
     let reason = detail
         .reason
         .and_then(|r| r.description.or(Some(r.code)))
         .filter(|s| !s.is_empty());
-    let id = metadata.as_ref().map(|m| m.id);
-    let version = metadata.as_ref().map(|m| m.version);
+    // The public metadata reads an absent ID or version as 0; the record doesn't.
+    let record = detail.record;
+    let id = record.as_ref().and_then(|record| record.id);
+    let version = record.as_ref().and_then(|record| record.version);
     let has_experiment = metadata.as_ref().and_then(|m| m.has_experiment);
     let payload = metadata.and_then(|m| m.payload).map(normalize_payload);
     EvaluatedFlagRecord {
@@ -711,10 +755,12 @@ pub(super) fn remote_record_from_detail(
         locally_evaluated: false,
         has_experiment,
         minimal_flag_called_events,
+        unreadable,
+        record,
     }
 }
 
-/// `metadata.payload` from `/flags?v=2` is sometimes a JSON-encoded string
+/// `metadata.payload` from `/flags` is sometimes a JSON-encoded string
 /// (e.g. `"{\"color\":\"blue\"}"`) rather than already-parsed JSON. Try to
 /// parse a `String` payload as JSON and fall back to the raw string on
 /// failure so users can branch on a uniform [`serde_json::Value`].
@@ -817,6 +863,11 @@ mod tests {
                 payload: Some(json!({"source": "remote"})),
                 has_experiment: Some(true),
             }),
+            record: Some(Arc::new(FlagRecord {
+                id: Some(id),
+                version: Some(7),
+                ..FlagRecord::default()
+            })),
         }
     }
 
@@ -952,6 +1003,28 @@ mod tests {
             .expect("unresolved flags make the snapshot worth returning");
         assert!(state.records.is_empty());
         assert!(state.errors_while_computing);
+    }
+
+    #[test]
+    fn an_unreadable_record_leaves_an_unresolved_flag_unresolved() {
+        let mut state =
+            EvaluationState::new("user-1".to_string(), EvaluateFlagsOptions::default(), None);
+        for key in ["broken", "healthy"] {
+            state
+                .unresolved
+                .insert(key.to_string(), UnresolvedFlagReason::ExperienceContinuity);
+        }
+        let response = serde_json::from_value(json!({"flags": {
+            "broken": {"value": true, "metadata": {"id": "5"}},
+            "healthy": {"value": true}
+        }}))
+        .unwrap();
+        state
+            .apply_remote_result(Ok(extract_flag_details(response)))
+            .unwrap();
+        assert!(!state.records.contains_key("broken"));
+        assert!(state.unresolved.contains_key("broken"));
+        assert!(state.records.contains_key("healthy"));
     }
 
     #[test]

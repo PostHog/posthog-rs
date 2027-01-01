@@ -5,7 +5,9 @@ use sha1::{Digest, Sha1};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::flag_record::{read_flag_detail, FlagRecord};
 
 /// Global cache for compiled regexes to avoid recompilation on every flag evaluation
 static REGEX_CACHE: OnceLock<Mutex<HashMap<String, CachedRegex>>> = OnceLock::new();
@@ -987,13 +989,14 @@ pub struct MultivariateVariant {
 
 /// Response from the PostHog feature flags API.
 ///
-/// Supports both the v2 API format (with detailed flag information) and the
+/// Supports the detailed API format, from `/flags/?v=4` and older servers, and the
 /// legacy format (simple flag values and payloads).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum FeatureFlagsResponse {
-    /// v2 API format from `/flags/?v=2` endpoint
+    /// Detailed API format from the `/flags/?v=4` endpoint, or from an older server's
+    /// `/flags/?v=2`
     V2 {
         /// Map of flag keys to their successful detailed evaluation results
         #[serde(deserialize_with = "deserialize_evaluated_flags")]
@@ -1053,26 +1056,29 @@ where
 
 // Filter at the shared wire boundary so normalization and snapshots cannot
 // interpret a failed placeholder as a decision, without changing FlagDetail's API.
+// Each record is read on its own, so one with a wrongly typed field doesn't fail
+// the others.
 fn deserialize_evaluated_flags<'de, D>(
     deserializer: D,
 ) -> Result<HashMap<String, FlagDetail>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    struct WireFlagDetail {
-        #[serde(default)]
-        failed: bool,
-        #[serde(flatten)]
-        detail: FlagDetail,
-    }
-
-    let flags = HashMap::<String, WireFlagDetail>::deserialize(deserializer)?;
+    let flags = HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
     Ok(flags
         .into_iter()
-        .filter(|(_, flag)| !flag.failed)
-        .map(|(key, flag)| (key, flag.detail))
+        .filter_map(|(key, raw)| {
+            let detail = read_flag_detail(&key, raw)?;
+            Some((key, detail))
+        })
         .collect())
+}
+
+impl FlagDetail {
+    /// The known field with the wrong JSON type that made the record unreadable.
+    pub(crate) fn unreadable_field(&self) -> Option<&'static str> {
+        self.record.as_ref()?.unreadable_field
+    }
 }
 
 impl FeatureFlagsResponse {
@@ -1124,8 +1130,9 @@ impl FeatureFlagsResponse {
 
 /// Detailed information about a feature flag evaluation result.
 ///
-/// Returned by the `/flags/?v=2` endpoint with extended information about why a
-/// flag evaluated to a particular value.
+/// Returned by the `/flags` endpoint with extended information about why a
+/// flag evaluated to a particular value. For a flag with a number or object value,
+/// `enabled` is `true` and the value is the payload in `metadata`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlagDetail {
@@ -1141,6 +1148,9 @@ pub struct FlagDetail {
     /// Additional metadata about the flag
     #[serde(default)]
     pub metadata: Option<FlagMetadata>,
+    /// The record as `/flags?v=4` sent it. Private until typed flag access ships.
+    #[serde(skip)]
+    pub(crate) record: Option<Arc<FlagRecord>>,
 }
 
 /// Explains why a feature flag evaluated to a particular value.
@@ -1161,16 +1171,16 @@ pub struct FlagReason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FlagMetadata {
-    /// Unique identifier for this flag
+    /// Unique identifier for this flag, or 0 when the response has none
     pub id: u64,
-    /// Version number of the flag definition
+    /// Version number of the flag definition, or 0 when the response has none
     pub version: u32,
     /// Optional description of what this flag controls
     pub description: Option<String>,
     /// Optional JSON payload associated with the flag
     pub payload: Option<serde_json::Value>,
     /// Whether the flag is linked to an experiment. Tri-state: `Some(true)`/
-    /// `Some(false)` when the `/flags?v=2` metadata reports it, `None` when it is
+    /// `Some(false)` when the `/flags` metadata reports it, `None` when it is
     /// absent (older server or degraded response). Drives the
     /// `$feature_flag_has_experiment` property and event minimization.
     #[serde(default)]

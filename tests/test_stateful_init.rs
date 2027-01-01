@@ -68,7 +68,7 @@ fn preload_setting_only_controls_startup_requests() {
         let flags = server.mock(|when, then| {
             when.method(httpmock::Method::POST)
                 .path("/flags/")
-                .query_param("v", "2");
+                .query_param("v", "4");
             then.status(200)
                 .json_body(serde_json::json!({"featureFlags":{}}));
         });

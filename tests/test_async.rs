@@ -13,7 +13,7 @@ async fn test_malformed_response() {
     let server = MockServer::start();
 
     let malformed_mock = server.mock(|when, then| {
-        when.method(POST).path("/flags/").query_param("v", "2");
+        when.method(POST).path("/flags/").query_param("v", "4");
         then.status(200).body("not json");
     });
 
@@ -49,7 +49,7 @@ async fn assert_disabled_client_is_noop(api_key: Option<&str>) {
             .json_body(json!({ "results": {} }));
     });
     let flags_mock = server.mock(|when, then| {
-        when.method(POST).path("/flags/").query_param("v", "2");
+        when.method(POST).path("/flags/").query_param("v", "4");
         then.status(200).json_body(json!({
             "featureFlags": {},
             "featureFlagPayloads": {}

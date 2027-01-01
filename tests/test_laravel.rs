@@ -947,6 +947,33 @@ async fn the_posthog_feature_store_reads_the_users_flags() {
 }
 
 #[laravel::test]
+async fn an_unreadable_flag_falls_back_to_its_function() {
+    use laravel::feature::HasFeatures;
+
+    let server = MockServer::start_async().await;
+    let _captured = capture(&server);
+    server.mock(|when, then| {
+        when.method(POST).path("/flags/");
+        then.status(200).json_body(serde_json::json!({
+            "flags": {
+                "local-only": {"value": false, "metadata": {"id": "5"}},
+                "new-checkout": {"value": true}
+            }
+        }));
+    });
+    let app = configure(&server)
+        .with_env("FEATURE_STORE", "posthog")
+        .create();
+
+    app.scope(async || {
+        let user = User { id: 42 };
+        assert!(user.features().active(local_only).await.unwrap());
+        assert!(user.features().active(new_checkout).await.unwrap());
+    })
+    .await;
+}
+
+#[laravel::test]
 async fn posthog_doctor_checks_the_configuration_without_a_network_request() {
     let server = MockServer::start_async().await;
     let ok = configure(&server).create();

@@ -53,6 +53,8 @@ fn bootstrap_cache(
                 locally_evaluated: false,
                 has_experiment: None,
                 minimal_flag_called_events: false,
+                unreadable: false,
+                record: None,
             },
         );
     }

@@ -2,7 +2,7 @@
 //!
 //! [`FeatureFlagEvaluations`] is the result of [`Client::evaluate_flags`] — a
 //! cache of evaluated flag values for a single `distinct_id` plus the rich
-//! metadata returned by `/flags?v=2` (request id, evaluated-at timestamp, per-flag
+//! metadata returned by `/flags` (request id, evaluated-at timestamp, per-flag
 //! id/version/reason/payload). Repeated `is_enabled`/`get_flag` calls on the same
 //! snapshot are deduplicated client-side, so server-side feature gating no longer
 //! costs an HTTP round-trip per branch.
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::feature_flags::{FlagValue, UnresolvedFlagReason};
+use crate::flag_record::FlagRecord;
 
 /// One evaluated flag inside a [`FeatureFlagEvaluations`] snapshot.
 ///
@@ -43,6 +44,14 @@ pub(crate) struct EvaluatedFlagRecord {
     /// the value tied to this flag's evaluation, never a later read of shared
     /// mutable client state.
     pub minimal_flag_called_events: bool,
+    /// Whether the flag's `/flags` record could not be read, so it has no value
+    /// and only reads as disabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+    /// The `/flags` record this value came from. `None` for a value that didn't
+    /// come from a detailed `/flags` record, or that was restored from storage.
+    #[serde(skip)]
+    pub record: Option<Arc<FlagRecord>>,
 }
 
 // Private cache encoding: an empty array means absent, a singleton preserves
@@ -293,6 +302,12 @@ impl FeatureFlagEvaluations {
         self.flags.get(key).and_then(|f| f.payload.clone())
     }
 
+    /// Whether the flag reads as disabled only because its record could not be read.
+    #[cfg(feature = "laravel")]
+    pub(crate) fn is_unreadable(&self, key: &str) -> bool {
+        self.flags.get(key).is_some_and(|flag| flag.unreadable)
+    }
+
     /// All flag keys present in this snapshot.
     #[must_use]
     pub fn keys(&self) -> Vec<String> {
@@ -422,7 +437,7 @@ impl FeatureFlagEvaluations {
         }
 
         let flag = self.flags.get(key);
-        let response = flag.map(flag_value_for);
+        let response = flag.and_then(reported_value);
         let properties = flag_called_properties(
             key,
             flag,
@@ -521,7 +536,8 @@ pub(crate) fn flag_called_properties(
     // Comma-joined `$feature_flag_error` matching the single-flag path's
     // granularity: response-level errors (errors-while-computing,
     // quota-limited) combine with per-flag errors (local-evaluation-inconclusive,
-    // evaluation-failed, or flag-missing) so consumers can filter by type.
+    // evaluation-failed, flag-missing, or unknown-error for an unreadable record)
+    // so consumers can filter by type.
     let mut errors: Vec<&str> = Vec::new();
     if errors_while_computing {
         errors.push("errors_while_computing_flags");
@@ -533,6 +549,8 @@ pub(crate) fn flag_called_properties(
         errors.push(error);
     } else if flag.is_none() {
         errors.push("flag_missing");
+    } else if flag.is_some_and(|flag| flag.unreadable) {
+        errors.push("unknown_error");
     }
     if !errors.is_empty() {
         props.insert("$feature_flag_error".into(), json!(errors.join(",")));
@@ -555,6 +573,12 @@ impl std::fmt::Debug for FeatureFlagEvaluations {
             .field("quota_limited", &self.quota_limited)
             .finish_non_exhaustive()
     }
+}
+
+/// The value `$feature_flag_called` reports. An unreadable record has none, so
+/// its event can't stand in for a later, real `false`.
+pub(crate) fn reported_value(flag: &EvaluatedFlagRecord) -> Option<FlagValue> {
+    (!flag.unreadable).then(|| flag_value_for(flag))
 }
 
 pub(crate) fn flag_value_for(flag: &EvaluatedFlagRecord) -> FlagValue {
@@ -614,6 +638,8 @@ mod tests {
             locally_evaluated,
             has_experiment: None,
             minimal_flag_called_events: false,
+            unreadable: false,
+            record: None,
         }
     }
 

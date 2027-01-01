@@ -1,5 +1,5 @@
 //! End-to-end coverage for minimized `$feature_flag_called` events over the
-//! remote `/flags?v=2` path: the server-controlled `minimalFlagCalledEvents`
+//! remote `/flags` path: the server-controlled `minimalFlagCalledEvents`
 //! gate plus each flag's `has_experiment` decide whether the captured event
 //! keeps its full property set or is trimmed to the strict allowlist.
 //!

@@ -385,6 +385,8 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         "log_capture",
         "generated_payloads",
         "fail_open",
+        "flags_response_v4",
+        "feature_flag_payloads",
     ]
     .map(String::from)
     .to_vec();
@@ -566,6 +568,31 @@ async fn get_feature_flag(
     Query(params): Query<TestIdParam>,
     Json(req): Json<FeatureFlagRequest>,
 ) -> impl IntoResponse {
+    read_feature_flag(state, params, req, |flags, key| {
+        serde_json::json!(flags.get_flag(key))
+    })
+    .await
+}
+
+async fn get_feature_flag_payload(
+    State(state): State<AppState>,
+    Query(params): Query<TestIdParam>,
+    Json(req): Json<FeatureFlagRequest>,
+) -> impl IntoResponse {
+    read_feature_flag(state, params, req, |flags, key| {
+        serde_json::json!(flags.get_flag_payload(key))
+    })
+    .await
+}
+
+/// Evaluate the requested flag and answer with what `read` returns for it. The
+/// client has no local definitions, so every evaluation requests `/flags`.
+async fn read_feature_flag(
+    state: AppState,
+    params: TestIdParam,
+    req: FeatureFlagRequest,
+    read: fn(&posthog::FeatureFlagEvaluations, &str) -> serde_json::Value,
+) -> axum::response::Response {
     let client = {
         let instances = state.instances.lock().await;
         match instances.get(params.key()).and_then(|s| s.client.clone()) {
@@ -590,7 +617,7 @@ async fn get_feature_flag(
 
     match evaluate_flags(&client, req.distinct_id, options).await {
         Ok(flags) => {
-            let value = flags.get_flag(&key);
+            let value = read(&flags, &key);
             Json(serde_json::json!({ "success": true, "value": value })).into_response()
         }
         Err(e) => {
@@ -737,6 +764,7 @@ async fn main() {
         .route("/capture", post(capture_event))
         .route("/capture_ai", post(capture_ai_event))
         .route("/get_feature_flag", post(get_feature_flag))
+        .route("/get_feature_flag_payload", post(get_feature_flag_payload))
         .route("/flush", post(flush))
         .route("/shutdown", post(shutdown))
         .route("/state", get(get_state))

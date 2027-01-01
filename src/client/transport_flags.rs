@@ -14,6 +14,7 @@ use crate::client::retry::{self, FeatureFlagsResponseStep, FeatureFlagsTransport
 use crate::endpoints::Endpoint;
 use crate::feature_flag_evaluations::EvaluatedFlagRecord;
 use crate::feature_flags::FeatureFlagsResponse;
+use crate::flag_record::{is_failed, FlagRecord, UntypedFlagsLog};
 use crate::http_gzip::blocking as http_gzip;
 use crate::Error;
 
@@ -39,10 +40,19 @@ pub(crate) struct LoadedFlags {
     pub(crate) request_id: Option<String>,
     pub(crate) evaluated_at: Option<i64>,
     pub(crate) partial: bool,
+    /// Whether a payload or a whole record could not be read.
     pub(crate) invalid_payloads: bool,
     /// Keys whose record was marked `failed`. A failed record supplies no
     /// value, only a diagnostic for reads that have none.
     pub(crate) failed: HashSet<String>,
+}
+
+impl LoadedFlags {
+    fn untyped(&self) -> bool {
+        self.records
+            .values()
+            .any(|flag| FlagRecord::is_untyped(flag.record.as_ref()))
+    }
 }
 
 #[allow(deprecated)]
@@ -88,6 +98,7 @@ impl Task {
         self,
         http: &reqwest::blocking::Client,
         options: &ClientOptions,
+        untyped_log: &UntypedFlagsLog,
         closed: &dyn Fn() -> bool,
     ) -> Option<Task> {
         let endpoint = options.endpoints().build_url(Endpoint::Flags);
@@ -97,6 +108,7 @@ impl Task {
         if closed() {
             return None;
         }
+        untyped_log.note(result.as_ref().is_ok_and(LoadedFlags::untyped));
         let failure = match &result {
             Err(error) => Some(*error),
             Ok(loaded) if loaded.invalid_payloads => Some(LoadError::InvalidResponse),
@@ -125,7 +137,7 @@ struct Pending {
 }
 
 #[derive(Default)]
-pub(crate) struct Slot(Mutex<Pending>);
+pub(crate) struct Slot(Mutex<Pending>, UntypedFlagsLog);
 
 impl Slot {
     pub(crate) fn enqueue(
@@ -202,7 +214,7 @@ impl Slot {
         }
         let mut next = Some(task);
         while let Some(task) = next.take() {
-            let Some(follow_up) = task.run(http, options, &|| self.is_closed()) else {
+            let Some(follow_up) = task.run(http, options, &self.1, &|| self.is_closed()) else {
                 break;
             };
             // A newer request already waiting supersedes the follow-up. Decide
@@ -327,7 +339,7 @@ struct Envelope {
 #[allow(deprecated)]
 fn decode(bytes: &[u8]) -> Result<LoadedFlags, LoadError> {
     let mut value: Value = serde_json::from_slice(bytes).map_err(|_| LoadError::InvalidResponse)?;
-    // Client v2 responses use product names; retain compatibility with the
+    // Detailed responses use product names; retain compatibility with the
     // boolean form understood by the existing Rust decoder. A quota-only
     // response need not contain flag maps.
     match value.get("quotaLimited") {
@@ -348,28 +360,28 @@ fn decode(bytes: &[u8]) -> Result<LoadedFlags, LoadError> {
     }
     let envelope: Envelope =
         serde::Deserialize::deserialize(&value).map_err(|_| LoadError::InvalidResponse)?;
-    let mut failed = HashSet::new();
-    if let Some(flags) = value.get_mut("flags") {
-        let flags = flags.as_object_mut().ok_or(LoadError::InvalidResponse)?;
-        for (key, detail) in flags.iter() {
-            match detail.get("failed") {
-                Some(Value::Bool(true)) => {
-                    failed.insert(key.clone());
-                }
-                Some(Value::Bool(false)) | None => {}
-                _ => return Err(LoadError::InvalidResponse),
-            }
-        }
-        flags.retain(|key, _| !failed.contains(key));
-    }
+    let failed = match value.get("flags") {
+        Some(flags) => flags
+            .as_object()
+            .ok_or(LoadError::InvalidResponse)?
+            .iter()
+            .filter(|(_, detail)| is_failed(detail))
+            .map(|(key, _)| key.clone())
+            .collect(),
+        None => HashSet::new(),
+    };
     let response: FeatureFlagsResponse =
         serde_json::from_value(value).map_err(|_| LoadError::InvalidResponse)?;
-    let legacy_response = matches!(&response, FeatureFlagsResponse::Legacy { .. });
     let details = extract_flag_details(response);
     if details.quota_limited {
         return Err(LoadError::QuotaLimited);
     }
-    let mut invalid_payloads = false;
+    // An unreadable record is an ordinary disabled flag, but the application
+    // hears about it.
+    let mut invalid_payloads = details
+        .flags
+        .values()
+        .any(|detail| detail.unreadable_field().is_some());
     let minimal = envelope.minimal;
     let records = details
         .flags
@@ -394,11 +406,6 @@ fn decode(bytes: &[u8]) -> Result<LoadedFlags, LoadError> {
                 other => other,
             };
             let mut record = remote_record_from_detail(detail, minimal);
-            if legacy_response {
-                // Legacy normalization synthesizes metadata only to carry payloads.
-                record.id = None;
-                record.version = None;
-            }
             record.payload = payload;
             (key, record)
         })

@@ -274,7 +274,7 @@ fn v2_rich_reads_preserve_disabled_values_and_decoded_payload_types_without_repa
         json!({"key":"bad","enabled":true,"metadata":{"id":11,"version":1,"payload":"{broken"}}),
     );
     let response = server.mock(|when, then| {
-        when.method(POST).path("/flags/").query_param("v", "2");
+        when.method(POST).path("/flags/").query_param("v", "4");
         then.status(200).json_body(json!({"flags":flags}));
     });
     let analytics = server.mock(|when, then| {

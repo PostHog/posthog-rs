@@ -858,7 +858,7 @@ async fn test_client_adds_distinct_id_for_local_evaluation_only() {
         then.status(200).json_body(mock_flags);
     });
     let flags_mock = server.mock(|when, then| {
-        when.method(POST).path("/flags/").query_param("v", "2");
+        when.method(POST).path("/flags/").query_param("v", "4");
         then.status(200).json_body(json!({
             "featureFlags": {"distinct-id-flag": false},
             "featureFlagPayloads": {}
