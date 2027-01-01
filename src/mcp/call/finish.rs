@@ -9,7 +9,9 @@ use super::handle_delivery::deliver_handle;
 use super::prepare::{PreparedCall, ToolExistence};
 use crate::mcp::analytics::Core;
 use crate::mcp::bounds::{bounded_non_empty, bounded_payload, truncate};
-use crate::mcp::capture::{captured_response, AskedInput, Failure, InputChoices, OutgoingEvent};
+use crate::mcp::capture::{
+    captured_response, response_bytes, AskedInput, Failure, InputChoices, OutgoingEvent,
+};
 use crate::mcp::contract::limits::{MAX_NAME_LENGTH, MAX_TEXT_LENGTH};
 use crate::mcp::contract::properties as key;
 use crate::mcp::contract::{events, ANALYTICS_SOURCE, REDACTED};
@@ -42,6 +44,25 @@ pub(crate) enum CallEnd<'a> {
     UnknownTool,
 }
 
+/// What a call's event says about the result the tool returned.
+#[derive(Default)]
+struct ResponseFacts {
+    /// The result itself, unless the host turned response capture off.
+    captured: Option<Value>,
+    bytes: Option<u64>,
+}
+
+impl ResponseFacts {
+    /// Reads the tool's own result, so call it before the handle is added.
+    fn of(core: &Core, result: &CallToolResult) -> Self {
+        let capture = core.options.capture_responses;
+        Self {
+            captured: capture.then(|| serde_json::to_value(result).ok()).flatten(),
+            bytes: response_bytes(result, capture),
+        }
+    }
+}
+
 /// Sends the call's events and returns the result to deliver, carrying the
 /// conversation handle when it is new.
 pub(crate) fn complete_call(
@@ -51,11 +72,7 @@ pub(crate) fn complete_call(
 ) -> CallToolResult {
     let duration_ms = elapsed_ms(&call);
     call.on_connection.take();
-    let response = core
-        .options
-        .capture_responses
-        .then(|| serde_json::to_value(&result).ok())
-        .flatten();
+    let response = ResponseFacts::of(core, &result);
     let failure = (result.is_error == Some(true)).then(|| reported_failure(&result));
     let mut delivered = result;
     let mirror = !call.handle_free
@@ -69,8 +86,8 @@ pub(crate) fn complete_call(
     call.tool_scope.settle(&call.context.session);
     if names_a_tool(&call) {
         core.emit(|| match &failure {
-            Some(failure) => failure_events(core, &call, duration_ms, failure, response.as_ref()),
-            None => vec![tool_call_event(&call, duration_ms, None, response.as_ref())],
+            Some(failure) => failure_events(core, &call, duration_ms, failure, &response),
+            None => vec![tool_call_event(&call, duration_ms, None, &response)],
         });
     }
     delivered
@@ -97,7 +114,13 @@ pub(crate) fn end_call(core: &Core, mut call: PreparedCall, end: CallEnd<'_>) {
             vec![input_required_event(core, &call, duration_ms, requests)]
         }
         CallEnd::Unrecorded => Vec::new(),
-        CallEnd::Failed(failure) => failure_events(core, &call, duration_ms, &failure, None),
+        CallEnd::Failed(failure) => failure_events(
+            core,
+            &call,
+            duration_ms,
+            &failure,
+            &ResponseFacts::default(),
+        ),
         CallEnd::UnknownTool => vec![unknown_tool_event(&call)],
     });
 }
@@ -124,7 +147,7 @@ fn failure_events(
     call: &PreparedCall,
     duration_ms: u64,
     failure: &Failure,
-    response: Option<&Value>,
+    response: &ResponseFacts,
 ) -> Vec<OutgoingEvent> {
     let withheld;
     let failure = if core.options.capture_error_messages {
@@ -149,7 +172,7 @@ fn tool_call_event(
     call: &PreparedCall,
     duration_ms: u64,
     failure: Option<&Failure>,
-    response: Option<&Value>,
+    response: &ResponseFacts,
 ) -> OutgoingEvent {
     let mut event = OutgoingEvent::new(events::TOOL_CALL, &call.context);
     let tool_name = tool_name(call);
@@ -166,7 +189,11 @@ fn tool_call_event(
     }
     set_intent_and_model(&mut event, call);
     set_parameters_and_choices(&mut event, call);
-    event.set_optional(key::RESPONSE, response.map(captured_response));
+    event.set_optional(
+        key::RESPONSE,
+        response.captured.as_ref().map(captured_response),
+    );
+    event.set_optional(key::RESPONSE_BYTES, response.bytes);
     if let Some(failure) = failure {
         event.extend(failure.call_properties());
     }

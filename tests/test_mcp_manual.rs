@@ -61,17 +61,22 @@ async fn a_manually_captured_call_matches_the_automatic_one() {
         manual.arguments(),
         arguments(json!({ "query": "flags" })).as_ref()
     );
-    manual.complete(CallToolResult::success(vec![ContentBlock::text(
+    let delivered = manual.complete(CallToolResult::success(vec![ContentBlock::text(
         "Found 3 results",
     )]));
 
     let events = recorder.named("$mcp_tool_call").await;
     assert_eq!(events.len(), 2);
+    // The delivered result also carries the handle, which is not the tool's.
+    let delivered = serde_json::to_string(&delivered).unwrap();
+    assert!(delivered.contains("conversation_id"), "{}", delivered);
+    assert_eq!(property(&events[1], "$mcp_response_bytes"), &json!(54));
     for key in [
         "$mcp_tool_name",
         "$mcp_intent",
         "$mcp_parameters",
         "$mcp_is_error",
+        "$mcp_response_bytes",
     ] {
         assert_eq!(
             property(&events[0], key),

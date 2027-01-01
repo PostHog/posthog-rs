@@ -103,7 +103,10 @@ pub struct McpOptions {
     /// Send the call's result as `$mcp_response`, successful calls included,
     /// and what an `input_required` round asks for as `$mcp_input_requests`
     /// (default: `true`). Without it, a round still says what kind of input it
-    /// asks for.
+    /// asks for, and a call still sends the size of its result as
+    /// `$mcp_response_bytes`, rounded up to the next multiple of 1,024 bytes.
+    /// Remove that property in `before_send` to keep the size out too; the SDK
+    /// still measures it.
     pub(crate) capture_responses: bool,
     /// Send the failure's message as `$mcp_error_message` and the
     /// `$exception` value (default: `true`). Without it both read `Tool
