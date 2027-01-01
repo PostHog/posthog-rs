@@ -193,10 +193,10 @@ copies of Laravel and fail to build with errors such as
 the newest Laravel Rust 0.x where you can: newer releases carry fixes that older ones
 lack, such as 0.2.0's limits on JSON key and validation error sizes. Until you can
 upgrade, pin `posthog`'s copy to the application's release. Name the copy by the
-newer minor in `Cargo.lock`, 0.3 in this example:
+newer minor in `Cargo.lock`, 0.7 in this example:
 
 ```bash
-cargo update -p laravel-rust@0.3 --precise 0.1.6
+cargo update -p laravel-rust@0.7 --precise 0.1.6
 ```
 
 ```toml
@@ -373,8 +373,10 @@ the PHP integration, with the same names and properties:
 | `laravel_job` | `name`, `outcome` (`success` or `failed`), `attempts`, `duration_ms` |
 
 Only routes matched in the `web` and `api` groups are captured, and their
-`distinct_id` is the logged-in user's when `IdentifyUser` runs. Laravel Rust 0.1 to 0.3 dispatch no login or logout
-events, so there are no auth events.
+`distinct_id` is the logged-in user's when `IdentifyUser` runs. There are no auth
+events: Laravel Rust dispatches login and logout events only from 0.4, and the
+integration also supports older releases. On 0.4 or later, listen for
+`laravel::auth::events::LoggedIn` and `LoggedOut` to capture your own.
 
 ### Delivery
 

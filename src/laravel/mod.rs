@@ -26,10 +26,10 @@
 //! possible: newer releases carry fixes that older ones lack, such as 0.2.0's
 //! limits on JSON key and validation error sizes. Until then, pin `posthog`'s
 //! copy to the application's release. Name the copy by the newer minor in
-//! `Cargo.lock`, 0.3 in this example:
+//! `Cargo.lock`, 0.7 in this example:
 //!
 //! ```text
-//! cargo update -p laravel-rust@0.3 --precise 0.1.6
+//! cargo update -p laravel-rust@0.7 --precise 0.1.6
 //! ```
 
 use std::collections::{HashMap, VecDeque};
@@ -299,7 +299,7 @@ impl ServiceProvider for PostHogServiceProvider {
         });
 
         // This tick only exists to flush when the server or worker stops.
-        // Laravel Rust 0.1 to 0.3 have no shutdown-only hook: a tick must have
+        // Laravel Rust 0.1 to 0.7 have no shutdown-only hook: a tick must have
         // an interval, and `run_on_shutdown` runs it once more on exit. The
         // 365-day interval keeps it from ever firing periodically, because a
         // forced flush retries failed batches before their backoff or
@@ -604,7 +604,7 @@ fn send_failure(client: &Client, error: &laravel::Error, boundary: Option<Captur
 }
 
 /// The type of the error Laravel makes of a caught panic. Laravel Rust 0.1 to
-/// 0.3 don't export their `Panic` error or the panic's location, and keep a trace
+/// 0.7 don't export their `Panic` error or the panic's location, and keep a trace
 /// only in debug mode, so a panic is recognized by this type name and matched
 /// to its recorded stack by its description (see [`describes`]). A Laravel
 /// release that changes either loses panics' stacks, which the integration
