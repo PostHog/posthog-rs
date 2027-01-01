@@ -1,4 +1,4 @@
-//! How many bytes of a tool's result the agent receives.
+//! The size of the result a tool returned, for `$mcp_response_bytes`.
 
 use std::convert::TryFrom;
 use std::io;
